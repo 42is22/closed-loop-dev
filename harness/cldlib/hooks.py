@@ -134,8 +134,8 @@ def session_start() -> int:
         text = statusmod.render(cfg, st, short=True)
     except Exception as e:  # noqa: BLE001 — 훅은 세션을 막지 않는다. 사유는 문맥으로 남긴다
         text = f"[closed-loop-dev] 상태를 읽지 못했다: {type(e).__name__}: {e}"
-    text += ("\n  폐루프: 마스터 플랜 → Phase 세션 프롬프트 → 구현 세션(인수인계 맨 위 항목) → 독립 검증 세션(인수인계에 기록)"
-             " → 마스터 플랜 · 다음 프롬프트. 규칙: .claude/rules/cld-*.md")
+    text += ("\n  폐루프: 마스터 세션(일정 · 프롬프트 · 결정) → 디벨롭 세션(프롬프트로 연다 · 한 Phase) → 독립 검증 세션(필요할 때만 · 출하 직전 필수)"
+             " → 마스터 세션. 프롬프트(cld-head) 없이 연 세션은 마스터 세션이다(스킬 cld-master). 규칙: .claude/rules/cld-*.md")
     _emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})
     return 0
 
