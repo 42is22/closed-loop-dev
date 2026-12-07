@@ -1836,5 +1836,800 @@ class TestRepoInvariants(unittest.TestCase):
         self.assertEqual(hits, [])
 
 
+# ───────────────────────────── S4 — 검증 장부 · check · ship check · status · handover check ─────────────────────────────
+
+VERDICT_SLOT = re.compile(r"\{\{판정 줄[^}]*\}\}")
+
+
+def _w(path: str, text: str) -> None:
+    """LF 로 쓴다(Path.write_text 는 Windows 에서 CRLF 로 쓴다)."""
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
+def _filled(text: str, sid: str, verdict: str | None = "출하 전으로 미룸", title: str = "제목") -> str:
+    """인수인계에 항목을 넣고 자리표시를 채운다. ``verdict`` 가 None 이면 판정 줄 자리도 «없음» 이다."""
+    new = handover.new_entry(text, sid, title, "2026-12-07", verdict_slot=True)
+    if verdict:
+        new = VERDICT_SLOT.sub(f"독립 검증: {verdict} — 시험", new)
+    return handover.PLACEHOLDER_RE.sub("없음", new)
+
+
+def _marks(out: str) -> dict[int, list[str]]:
+    """점검 출력의 항목 번호 → 표시 목록(ship check 2 는 ✓ 와 ℹ 둘일 수 있다)."""
+    m: dict[int, list[str]] = {}
+    for no, mark in re.findall(r"^  (\d) (✓|✗|⚠|ℹ) ", out, re.M):
+        m.setdefault(int(no), []).append(mark)
+    return m
+
+
+@unittest.skipUnless(shutil.which("git"), "git 이 없다")
+class _S4Repo(InitedRepo):
+    """init 문서 · 게이트 하나 · src/a.py · VERSION · 판정 줄이 든 인수인계 항목 P1 을 커밋한 임시 git 저장소."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.out = tempfile.mkdtemp(prefix="cld_s4out_")              # 저장소 밖 — 안에 두면 로그가 작업 트리를 더럽힌다
+        self.git = _git_repo(self.tmp)
+        cfg = self.cfg()
+        self.cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        self.ho, self.plan, self.cl = cfg.path(cfg.handover), cfg.path(cfg.master_plan), cfg.path(cfg.changelog)
+        with open(self.cfgp, "a", encoding="utf-8", newline="\n") as f:
+            f.write(_gate_toml("ok", "print('PASS')"))
+        os.makedirs(os.path.join(self.tmp, "src"))
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 1\n")
+        _w(os.path.join(self.tmp, "VERSION"), "0.1.0\n")
+        _w(self.ho, _filled(Path(self.ho).read_text(encoding="utf-8"), "P1"))
+        self.c1 = self.commit("base")
+        self.n = 0
+
+    def tearDown(self) -> None:
+        super().tearDown()
+        shutil.rmtree(self.out, ignore_errors=True)
+
+    def commit(self, msg: str) -> str:
+        subprocess.run(self.git + ["add", "-A"], check=True, timeout=60)
+        subprocess.run(self.git + ["commit", "-q", "-m", msg], check=True, timeout=60)
+        return subprocess.run(self.git + ["rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+
+    def gates(self, *args: str) -> str:
+        self.n += 1
+        out = os.path.join(self.out, f"g{self.n}")
+        r = _run(["gates", "run", "--out", out, *args], self.tmp, extra_env={"GIT_CEILING_DIRECTORIES": self.out})
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        return out
+
+    def edit(self, path: str, old: str, new: str) -> None:
+        text = Path(path).read_text(encoding="utf-8")
+        self.assertIn(old, text, path)
+        _w(path, text.replace(old, new, 1))
+
+    def append(self, path: str, add: str) -> None:
+        _w(path, Path(path).read_text(encoding="utf-8") + add)
+
+    def real_change(self) -> None:
+        """디벨롭 세션이 끝낼 때의 변경 — 코드 · 계획 행 상태 · CHANGELOG [Unreleased]."""
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 2\n")
+        self.edit(self.plan, "| 1 | 대기 |", "| 1 | 진행 |")
+        self.append(self.cl, "\n- S4 시험 변경: x 를 2 로\n")
+
+
+class TestCheck(_S4Repo):
+    """S4 `cld.py check` — 항목 일곱의 ✓ · ✗ · ⚠ · 공허 통과 멈춤 조건."""
+
+    def check(self, *args: str) -> tuple[int, dict[int, list[str]], str]:
+        r = _run(["check", *args], self.tmp)
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        return r.returncode, _marks(r.stdout), r.stdout
+
+    def test_unchanged_tree_is_not_vacuous(self):
+        """🔴 멈춤 조건: 아무것도 안 바꾼 트리에서 check 가 ✓ 만 내면 공허 통과다."""
+        rc, m, out = self.check("--gates", self.gates())
+        self.assertEqual(rc, 1, out)
+        self.assertEqual((m[1], m[2], m[3], m[4], m[5]), (["✓"], ["✓"], ["✗"], ["✗"], ["✓"]), out)
+        self.assertIn("HEAD 판과 같다", out)
+        rc, m, out = self.check()
+        self.assertEqual(m[5], ["✗"])
+        self.assertIn("게이트 증거 없음", out)
+
+    def test_real_change_passes_then_docs_after_gates_fail(self):
+        self.real_change()
+        g = self.gates()
+        rc, m, out = self.check("--gates", g)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual({k: v for k, v in m.items()}, {k: ["✓"] for k in range(1, 8)}, out)
+        self.assertIn("«대기» → «진행»", out)
+        self.append(self.ho, "\n추가 줄\n")                                     # 게이트 뒤에 저장소 안 문서를 고쳤다
+        rc, m, out = self.check("--gates", g)
+        self.assertEqual((rc, m[5]), (1, ["✗"]), out)
+        self.assertIn("게이트 뒤 작업 트리가 바뀌었다", out)
+
+    def test_criteria_and_size_warnings(self):
+        self.real_change()
+        os.makedirs(os.path.join(self.tmp, "tests"))
+        _w(os.path.join(self.tmp, "tests", "test_x.py"), "pass\n")
+        self.edit(self.cfgp, 'name = "ok"', 'name = "ok"\nexpect = "PASS"')
+        self.edit(self.plan, "| 1 | | |", "| 1 | 시험이 통과한다 | unittest |")      # «0.2 완료 기준» 절
+        self.append(self.cl, "- " + "가" * 3100 + "\n")
+        rc, m, out = self.check("--gates", self.gates())
+        self.assertEqual((rc, m[6], m[7]), (0, ["⚠"], ["⚠"]), out)              # ⚠ 는 exit 를 바꾸지 않는다
+        line6 = next(l for l in out.splitlines() if l.startswith("  6 "))
+        for want in ("판정 기준을 건드렸다", "tests/test_x.py", "게이트 ok(expect)", "완료 기준"):
+            self.assertIn(want, line6)
+        self.assertIn("CHANGELOG [Unreleased] 에 더한 글", out)
+        self.edit(self.cfgp, 'name = "ok"\nexpect = "PASS"', 'name = "ok2"')   # 이름이 바뀌면 +새 · -옛
+        self.assertIn("게이트 +ok2 · -ok", self.check()[2])
+
+    def test_verdict_entry_and_phase_failures(self):
+        _w(self.ho, _filled(Path(self.ho).read_text(encoding="utf-8"), "P2", verdict=None))   # 판정 줄 없는 맨 위 항목
+        rc, m, out = self.check()
+        self.assertEqual((m[1], m[2], m[3]), (["✓"], ["✗"], ["✗"]), out)
+        self.assertIn("Phase 표", out)                                           # P2 행이 없다
+        self.assertEqual(self.check("--phase", "P1")[1][2], ["✓"])
+        self.assertEqual(self.check("--phase", "P9")[1][1], ["✗"])
+        r = _run(["handover", "check"], self.tmp)                                # 틀 설정은 require_verdict = true
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("판정 줄이 없다", r.stdout)
+        self.edit(self.cfgp, "require_verdict = true", "")                        # 키가 없으면 0.2.x 와 같다
+        self.assertEqual(_run(["handover", "check"], self.tmp).returncode, 0)
+
+    def test_zero_selected_and_tree_evidence(self):
+        """S3 결정: --changed 로 고른 게이트 0 은 exit 0 이지만 check 는 ✓ 를 내지 않는다."""
+        self.real_change()
+        self.edit(self.cfgp, 'name = "ok"', 'name = "ok"\nwatches = ["nothing/*"]')
+        g = self.gates("--changed", "HEAD")
+        self.assertEqual(json.loads(Path(g, "summary.json").read_text(encoding="utf-8"))["gates"], [])
+        rc, m, out = self.check("--gates", g)
+        self.assertEqual(m[5], ["✗"])
+        self.assertIn("고른 게이트가 0", out)
+        self.edit(self.cfgp, '\nwatches = ["nothing/*"]', "")
+        self.assertIn("--overlay", self.check("--gates", self.gates("--tree", "HEAD"))[2])   # 커밋만 시험했다
+        rc, m, out = self.check("--gates", self.gates("--tree", "HEAD", "--overlay"))
+        self.assertEqual(m[5], ["✓"], out)
+
+    def test_external_plan_uses_its_own_repo(self):
+        """저장소 밖 문서는 그 문서가 든 git 저장소의 HEAD 와 대 본다. git 밖 문서는 ℹ 다."""
+        notes = tempfile.mkdtemp(prefix="cld_s4notes_")
+        self.addCleanup(shutil.rmtree, notes, True)
+        ext = os.path.join(notes, "plan.md")
+        shutil.copy(self.plan, ext)
+        rel = os.path.relpath(self.plan, self.tmp).replace("\\", "/")
+        self.edit(self.cfgp, f'"{rel}"', '"' + ext.replace("\\", "/") + '"')
+        self.real_change()
+        self.edit(ext, "| 1 | 대기 |", "| 1 | 진행 |")
+        self.assertEqual(self.check()[1][3], ["ℹ"])                              # git 밖
+        ngit = _git_repo(notes)
+        _w(ext, Path(ext).read_text(encoding="utf-8").replace("| 1 | 진행 |", "| 1 | 대기 |", 1))
+        subprocess.run(ngit + ["add", "-A"], check=True, timeout=60)
+        subprocess.run(ngit + ["commit", "-q", "-m", "notes"], check=True, timeout=60)
+        self.assertEqual(self.check()[1][3], ["✗"])                              # 그 저장소의 HEAD 와 같다
+        self.edit(ext, "| 1 | 대기 |", "| 1 | 진행 |")
+        self.assertEqual(self.check()[1][3], ["✓"])
+
+
+class TestEvidence(unittest.TestCase):
+    """S4 증거 판정 — 작업 트리의 증거(check 5) · 커밋의 증거(verify record · ship check 5)."""
+
+    def test_rules(self):
+        from cldlib import evidence, tree
+        S = lambda **kw: evidence.Summary(**{**dict(path="x", root=None, source_root=None, head="h", dirty=False, dirty_digest="d", state_error=None, tree=None,
+                                                    overlay=False, finished="t", selected_by="all",
+                                                    gates=(evidence.GateEv("a", True),), skipped=0), **kw})
+        now = tree.RepoState("h", False, "d")
+        wt = evidence.worktree_problem
+        self.assertIsNone(wt(S(), now))
+        for kw, want in ((dict(finished=None), "끝나지 않은"), (dict(gates=()), "고른 게이트가 0"),
+                         (dict(gates=(evidence.GateEv("a", False),)), "FAIL 1/1"), (dict(head="x"), "다른 커밋에서"),
+                         (dict(dirty_digest="e"), "게이트 뒤"), (dict(dirty_digest=None, state_error="손상"), "손상"),
+                         (dict(tree="x"), "다른 커밋을 시험")):
+            self.assertIn(want, wt(S(**kw), now) or "", kw)
+        self.assertIn("--overlay", wt(S(tree="h", dirty=True), tree.RepoState("h", True, "d")))
+        self.assertIsNone(wt(S(tree="h", overlay=True, dirty=True), tree.RepoState("h", True, "d")))
+        cp = evidence.commit_problem
+        self.assertIsNone(cp(S(), "h"))
+        self.assertIsNone(cp(S(tree="h", dirty=True), "h"))                      # --tree 는 작업 트리와 무관하게 커밋이다
+        for kw, want in ((dict(dirty=True), "깨끗하지 않은"), (dict(dirty=None), "모름"), (dict(tree="h", overlay=True), "--overlay"),
+                         (dict(head="x"), "다른 커밋")):
+            self.assertIn(want, cp(S(**kw), "h") or "", kw)
+        self.assertIsNone(cp(S(selected_by="changed:b"), "h"))
+        self.assertIn("전부 돈", cp(S(selected_by="changed:b"), "h", need_all=True))
+        self.assertEqual(S(selected_by="changed:b").tally, "1/1 · changed:b")
+        with self.assertRaises(evidence.EvidenceError):
+            evidence.load(tempfile.gettempdir() + "/cld_no_such_dir")
+
+
+class TestLedgerShip(_S4Repo):
+    """S4 검증 장부(verify record · ID · head 불일치 거부 · verify scope 기본 base) · ship check."""
+
+    def record(self, g: str, head: str = "HEAD", base: str = "HEAD", *extra: str) -> subprocess.CompletedProcess:
+        return _run(["verify", "record", "--base", base, "--head", head, "--gates", g, "--red", "0", "--yellow", "1",
+                     "--white", "2", "--lenses", "4", "--date", "2026-12-07", *extra], self.tmp)
+
+    def ledger_text(self) -> str:
+        return Path(self.tmp, "docs", "cld-verify-ledger.md").read_text(encoding="utf-8")
+
+    def test_record_ids_and_scope_default_base(self):
+        from cldlib import ledger
+        r = _run(["verify", "scope"], self.tmp)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("검증 장부가 없다", r.stderr)
+        r = self.record(self.gates(), "HEAD", "HEAD", "--carry", "T-1, T-2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = ledger.rows(self.ledger_text())
+        self.assertEqual([(x.id, x.base, x.head) for x in rows], [("V-01", self.c1[:7], self.c1[:7])])
+        self.assertIn(f"| V-01 | 2026-12-07 | {self.c1[:7]}..{self.c1[:7]} | 1/1 | 0 | 1 | 2 | 4 | T-1 · T-2 |", self.ledger_text())
+        c2 = self.commit("ledger")                                               # 문서만 바꾼 커밋
+        sc = _run(["verify", "scope"], self.tmp)
+        self.assertEqual(sc.returncode, 0, sc.stderr)
+        self.assertIn(f"# 검증 범위 {self.c1}..HEAD", sc.stdout)            # 장부 head 를 커밋 해시로 푼다
+        self.assertIn("ledger", sc.stdout)
+        self.assertIn("V-01", sc.stderr)
+        old = os.path.join(self.out, "g1")
+        r = self.record(old, c2, self.c1)                                         # 증거는 c1 의 것 — head 와 다르다
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("다른 커밋", r.stderr)
+        self.assertEqual(self.record(self.gates(), c2, self.c1).returncode, 0)
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 3\n")                    # 더러운 작업 트리의 증거는 커밋의 증거가 아니다
+        r = self.record(self.gates(), "HEAD", c2)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("깨끗하지 않은", r.stderr)
+        self.assertEqual(self.record(self.gates("--tree", "HEAD"), "HEAD", c2).returncode, 0)   # --tree 는 커밋의 증거다
+        self.assertEqual([x.id for x in ledger.rows(self.ledger_text())], ["V-01", "V-02", "V-03"])
+        ev = os.path.join(self.out, "evidence").replace("\\", "/")
+        self.edit(self.cfgp, "heavy_processes = []", f'heavy_processes = []\nevidence_dir = "{ev}"')
+        sc = _run(["verify", "scope"], self.tmp)
+        self.assertEqual(sc.returncode, 0, sc.stderr)
+        self.assertTrue(Path(ev, f"V-04_{c2[:7]}", "scope.md").is_file(), sc.stdout)
+
+    def test_record_refuses_bad_input(self):
+        self.assertEqual(self.record(self.gates(), "HEAD", "HEAD", "--carry", "a|b").returncode, 0)   # | 는 이스케이프한다
+        self.assertIn("a\\|b", self.ledger_text())
+        r = _run(["verify", "record", "--base", "HEAD", "--head", "HEAD", "--gates", self.out, "--red", "-1", "--yellow", "0",
+                  "--white", "0", "--lenses", "0"], self.tmp)
+        self.assertEqual(r.returncode, 2)
+        r = self.record(os.path.join(self.out, "none"))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("게이트 증거가 없다", r.stderr)
+        _w(os.path.join(self.tmp, "docs", "cld-verify-ledger.md"), "# 장부\n\n| ID | 범위 |\n|---|---|\n| V-01 | 엉뚱 |\n")
+        r = _run(["verify", "scope"], self.tmp)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("범위 칸", r.stderr)
+
+    def ship(self, version: str, g: str | None) -> tuple[int, dict[int, list[str]], str]:
+        r = _run(["ship", "check", version, *(["--gates", g] if g else [])], self.tmp)
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        return r.returncode, _marks(r.stdout), r.stdout
+
+    def test_ship_check(self):
+        self.append(self.cl, "\n## [0.1.0] - 2026-12-07\n\n- 첫 판\n")
+        c2 = self.commit("0.1.0")
+        g = self.gates()
+        rc, m, out = self.ship("0.1.0", g)
+        self.assertEqual((rc, m), (0, {1: ["✓"], 2: ["✓"], 3: ["✓"], 4: ["ℹ"], 5: ["✓"], 6: ["ℹ"]}), out)   # 장부 없음 · 태그 없음
+        self.assertIn('git tag -a v0.1.0 -m "<한 줄 요약>"', out)
+        self.assertEqual(self.record(g, c2, self.c1).returncode, 0)
+        self.commit("ledger V-01")                                                # 문서만 바꾼 커밋
+        rc, m, out = self.ship("0.1.0", self.gates())
+        self.assertEqual((rc, m[4]), (0, ["✓"]), out)
+        self.assertIn("코드(code_paths) 내용이 검증한 head 와 같다", out)
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 9\n")
+        self.commit("code")                                                       # 미검증 코드 커밋
+        g4 = self.gates()
+        rc, m, out = self.ship("0.1.0", g4)
+        self.assertEqual((rc, m[4], m[5]), (1, ["✗"], ["✓"]), out)
+        self.assertIn("미검증 코드 커밋 1개", out)
+        self.assertIn("code", out)
+        self.assertEqual(self.ship("0.1.0", os.path.join(self.out, "g2"))[1][5], ["✗"])    # 앞 커밋의 증거
+        self.assertIn("전부 돈", self.ship("0.1.0", self.gates("--changed", "HEAD"))[2])
+        subprocess.run(self.git + ["tag", "v0.1.0", c2], check=True, timeout=60)
+        self.assertEqual(self.ship("0.1.0", g4)[1][6], ["⚠"])                     # 태그가 HEAD 가 아니다
+        rc, m, out = self.ship("0.2.0", g4)
+        self.assertEqual((m[1], m[2]), (["✗"], ["✗"]), out)
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 10\n")
+        self.assertEqual(self.ship("0.1.0", g4)[1][3], ["✗"])
+        self.edit(self.cl, "## [Unreleased]\n", "## [Unreleased]\n\n- 다음\n")
+        self.assertEqual(self.ship("0.1.0", g4)[1][2], ["✓", "ℹ"])
+
+    def test_status_verification_line(self):
+        from cldlib import status
+        self.assertIn("검증 장부 없음", status.collect_repo(self.cfg()))
+        ctx = json.loads(_run(["hook", "session-start"], self.tmp, json.dumps({"cwd": self.tmp})).stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("검증 장부 없음", ctx)
+        self.assertEqual(self.record(self.gates()).returncode, 0)
+        self.commit("ledger")
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 5\n")
+        self.commit("code")
+        line = status.collect_repo(self.cfg())
+        self.assertEqual(line, f"검증: 직전 V-01(2026-12-07 · ..{self.c1[:7]}) 뒤 커밋 2개(코드 1개)")
+        self.assertIn(line, _run(["status"], self.tmp).stdout)
+
+
+class TestStatusSchedule(InitedRepo):
+    """S4 status — 일정 표의 목표일 지남 · 바깥 대기 표 · 판정 줄 값(오늘 날짜 주입)."""
+
+    PLAN_TAIL = """
+| 단계 | 예정 세션 | 목표일 | 실제(세션 · 날짜) | 차이 · 사유 |
+|---|---|---|---|---|
+| P1 | 1 | 2026-12-01 | 1 · 12-01 | |
+| **P2** | 1 | 12-03 | | |
+| P3 | 1 | 2026-12-20 | | |
+| 출하 | 1 | | | |
+
+| 무엇 | 누구에게서 | 막는 단계 | 요청일 | 처리 |
+|---|---|---|---|---|
+| 장비 | 현장 | P3 | 2026-11-20 | |
+| 승인 | 팀장 | P2 | 11-25 | 12-01 받음 |
+| 회신 | 협력사 | P3 | 12-02 | |
+| | | | | |
+"""
+
+    def test_late_and_waits(self):
+        import datetime
+        today = datetime.date(2026, 12, 7)
+        self.assertEqual(status.schedule_late(self.PLAN_TAIL, today), [("P2", 4)])
+        self.assertEqual(status.pending_waits(self.PLAN_TAIL, today), (2, "2026-11-20 «장비»"))
+        cfg = self.cfg()
+        st = status.collect(cfg, today)
+        self.assertEqual((st.late, st.waits), ((), (0, "")))                     # 틀은 빈 표 — 줄이 늘지 않는다
+        self.assertEqual(st.notes, ())
+        p = cfg.path(cfg.master_plan)
+        text = Path(p).read_text(encoding="utf-8")
+        sched = self.PLAN_TAIL.split("\n\n")[0].strip().split("\n")[2:]          # 틀의 일정 표(«목표일» 머리의 첫 표)를 채운다
+        text = text.replace("| P1 | 디벨롭 1 · 검증 0 | | | |", "\n".join(sched), 1)
+        text = text.replace("### 2.3 바깥 대기", "### 2.3 바깥 대기\n\n" + self.PLAN_TAIL.split("\n\n")[1], 1)
+        _w(p, text)
+        out = status.render(cfg, status.collect(cfg, today))
+        self.assertIn("⚠ 목표일 지남 4일: P2", out)
+        self.assertNotIn("P3", out.split("목표일 지남")[1].split("\n")[0])
+        self.assertIn("ℹ 바깥 대기 2건(처리 전) · 가장 오래된 요청 2026-11-20 «장비»", out)
+        self.assertEqual(status.collect(cfg, datetime.date(2026, 12, 2)).late, ())   # 주입한 오늘이 판정을 바꾼다
+
+    def test_verdict_in_status(self):
+        cfg = self.cfg()
+        _w(cfg.path(cfg.handover), _filled(Path(cfg.path(cfg.handover)).read_text(encoding="utf-8"), "P1", "지금 필요"))
+        self.assertIn("· 판정 «지금 필요»", status.render(cfg, status.collect(cfg)))
+        _w(cfg.path(cfg.handover), _filled(Path(cfg.path(cfg.handover)).read_text(encoding="utf-8"), "P2", None))
+        self.assertIn("· 판정 줄 없음", status.render(cfg, status.collect(cfg)))
+
+
+class TestHandoverS4(InitedRepo):
+    """S4 handover check — 판정 줄 · 필수 줄 · 글자 수 · 머리 길이."""
+
+    def test_check_options(self):
+        text = Path(self.cfg().path(self.cfg().handover)).read_text(encoding="utf-8")
+        ok = _filled(text, "P1", "출하 전으로 미룸")
+        r = handover.check(ok)
+        self.assertEqual((r.ok, r.verdict, r.warnings), (True, "출하 전으로 미룸", ()))
+        none = _filled(text, "P1", None)
+        self.assertTrue(handover.check(none).ok)                                  # 함수 기본은 옛 동작
+        self.assertIsNone(handover.check(none).verdict)
+        self.assertTrue(any("판정 줄이 없다" in p for p in handover.check(none, require_verdict=True).problems))
+        moved = none.replace("### 되돌리는 법\n\n없음", "### 되돌리는 법\n\n독립 검증: 지금 필요", 1)   # 다른 칸의 판정 줄은 세지 않는다
+        self.assertIsNone(handover.check(moved).verdict)
+        r = handover.check(ok, required_lines=(r"^워크플로: ", r"독립 검증"))
+        self.assertEqual(len(r.problems), 1)
+        self.assertIn("^워크플로: ", r.problems[0])
+        r = handover.check(ok, max_chars=100, max_head=10)
+        self.assertEqual(len(r.warnings), 2)
+        self.assertTrue(r.ok and r.chars > 100 and r.head_chars > 10)
+
+    def test_cli_uses_config(self):
+        cfg = self.cfg()
+        _w(cfg.path(cfg.handover), _filled(Path(cfg.path(cfg.handover)).read_text(encoding="utf-8"), "P1"))
+        r = _run(["handover", "check"], self.tmp)
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+        cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        good = Path(cfgp).read_text(encoding="utf-8")
+        _w(cfgp, good.replace("require_verdict = true", "require_verdict = true\nmax_section_chars = 50\nrequired_lines = ['^워크플로']", 1))
+        r = _run(["handover", "check"], self.tmp)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("있어야 하는 줄이 없다", r.stdout)
+        self.assertIn("max_section_chars", r.stdout)
+
+
+class TestS4Config(InitedRepo):
+    """S4 설정 키 — 모두 선택 · 꼴 검사 · 모르는 키 ℹ 없음 · 틀."""
+
+    def test_keys(self):
+        cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        good = Path(cfgp).read_text(encoding="utf-8")
+        cfg = self.cfg()
+        self.assertEqual((cfg.handover_require_verdict, cfg.notes), (True, ()))  # 틀은 true
+        _w(cfgp, good.replace("require_verdict = true", "", 1))
+        cfg = self.cfg()
+        self.assertEqual((cfg.handover_require_verdict, cfg.handover_max_chars, cfg.handover_max_head, cfg.handover_required_lines,
+                          cfg.ledger, cfg.evidence_dir, cfg.criteria_paths, cfg.ship_version_file, cfg.prompt_total_warn_lines),
+                         (False, 3000, 200, (), "docs/cld-verify-ledger.md", "", ("tests/**", "**/test_*.py", "test_*.py", "baseline/**"),
+                          "VERSION", 200))
+        full = (good.replace("header_max_lines = 10", "header_max_lines = 10\ntotal_warn_lines = 150", 1)
+                .replace("require_verdict = true", "require_verdict = false\nmax_section_chars = 10\nmax_head_chars = 5\nrequired_lines = ['x']", 1)
+                .replace("heavy_processes = []", 'heavy_processes = []\nledger = "L.md"\nevidence_dir = "E"\ncriteria_paths = ["t/*"]', 1)
+                .replace("[ship]", '[ship]\nversion_file = "V"', 1))
+        _w(cfgp, full)
+        cfg = self.cfg()
+        self.assertEqual(cfg.notes, ())
+        self.assertEqual((cfg.prompt_total_warn_lines, cfg.handover_max_chars, cfg.handover_max_head, cfg.handover_required_lines,
+                          cfg.ledger, cfg.evidence_dir, cfg.criteria_paths, cfg.ship_version_file),
+                         (150, 10, 5, ("x",), "L.md", "E", ("t/*",), "V"))
+        bad = {"참 · 거짓 아님": ("require_verdict = true", 'require_verdict = "yes"'),
+               "수": ("require_verdict = true", "require_verdict = 1"),
+               "목록 자리 문자열": ("require_verdict = true", "required_lines = 'x'"),
+               "틀린 정규식": ("require_verdict = true", "required_lines = ['(']"),
+               "criteria 문자열": ("heavy_processes = []", 'heavy_processes = []\ncriteria_paths = "tests/**"')}
+        for what, (old, new) in bad.items():
+            _w(cfgp, good.replace(old, new, 1))
+            with self.assertRaises(config.ConfigError, msg=what):
+                self.cfg()
+
+    def test_prompt_warnings(self):
+        cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        _w(cfgp, Path(cfgp).read_text(encoding="utf-8").replace("header_max_lines = 10", "header_max_lines = 10\ntotal_warn_lines = 5", 1))
+        p = _run(["prompt", "build", "P1"], self.tmp)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("조립본이", p.stderr)
+        self.assertNotIn("커밋 안 된 변경", p.stderr)                             # git 밖 문서는 보지 않는다
+
+
+class TestPromptDocsDirty(_S4Repo):
+    def test_uncommitted_docs_warned(self):
+        p = _run(["prompt", "build", "P1"], self.tmp)
+        self.assertNotIn("커밋 안 된 변경", p.stderr)
+        self.append(self.ho, "\n고침\n")
+        p = _run(["prompt", "build", "P1"], self.tmp)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("커밋 안 된 변경", p.stderr)
+        self.assertIn(os.path.basename(self.ho), p.stderr)
+
+
+@unittest.skipUnless(shutil.which("git"), "git 이 없다")
+class TestLensesT04(InitedRepo):
+    """T-04: required_lenses = [] 면 0.2.0 과 같다 — 이름이 같은 glob 관점 둘을 다 낸다."""
+
+    def test_name_dedup_only_against_required(self):
+        from cldlib import verify
+        git = _git_repo(self.tmp)
+        subprocess.run(git + ["add", "-A"], check=True, timeout=60)
+        subprocess.run(git + ["commit", "-q", "-m", "base"], check=True, timeout=60)
+        os.makedirs(os.path.join(self.tmp, "src"))
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 1\n")
+        subprocess.run(git + ["add", "-A"], check=True, timeout=60)
+        subprocess.run(git + ["commit", "-q", "-m", "src"], check=True, timeout=60)
+        cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        good = Path(cfgp).read_text(encoding="utf-8")
+        two = '"src/*" = "정합성 — 하나"\n"src/a*" = "정합성 — 둘"\n"*.py" = "정합성 — 하나"\n"src/**" = "게이트가 타지 않는 입구 — 다른 설명"\n'
+
+        def lenses(required: str) -> tuple[str, ...]:
+            _w(cfgp, good.replace("[verify.lenses]", required + "[verify.lenses]\n" + two, 1))
+            return verify.scope(config.load(self.tmp), "HEAD~1", "HEAD").lenses
+
+        self.assertEqual(lenses("required_lenses = []\n"),
+                         ("정합성 — 하나", "정합성 — 둘", "게이트가 타지 않는 입구 — 다른 설명"))   # 0.2.0: 글이 같은 것만 한 번
+        self.assertEqual(lenses(""), config.DEFAULT_REQUIRED_LENSES + ("정합성 — 하나", "정합성 — 둘"))   # 필수와 이름이 같은 것만 뺀다
+
+
+class TestS4ReviewHandover(InitedRepo):
+    """S4 검토가 찾은 것 — 판정 줄 자리표시는 판정이 아니다 · 옛 설정의 handover new 는 그대로다."""
+
+    def test_slot_is_not_a_verdict(self):
+        text = Path(self.cfg().path(self.cfg().handover)).read_text(encoding="utf-8")
+        slot = handover.new_entry(text, "P1", "t", "2026-12-07", verdict_slot=True)
+        self.assertIn(handover.VERDICT_SLOT, slot)
+        r = handover.check(slot, require_verdict=True)
+        self.assertIsNone(r.verdict)
+        self.assertTrue(any("판정 줄이 없다" in p for p in r.problems))
+        bare = handover.PLACEHOLDER_RE.sub("없음", slot.replace(handover.VERDICT_SLOT, handover.VERDICT_SLOT[2:-2]))   # 중괄호만 지웠다
+        self.assertIsNone(handover.check(bare).verdict)
+        none = handover.PLACEHOLDER_RE.sub("없음", slot)
+        quoted = none.replace("### 🔴 다음 사람에게\n\n없음", "### 🔴 다음 사람에게\n\n«독립 검증: 지금 필요» 나 «독립 검증: 출하 전으로 미룸» 을 적는다", 1)
+        self.assertIsNone(handover.check(quoted).verdict)                         # 규칙 문장을 옮긴 줄
+        fenced = none.replace("### 🔴 다음 사람에게\n\n없음", "### 🔴 다음 사람에게\n\n```\n독립 검증: 지금 필요\n```", 1)
+        self.assertIsNone(handover.check(fenced).verdict)
+        old = handover.new_entry(text, "P1", "t", "2026-12-07")                    # 옛 설정(require_verdict 없음)의 틀은 0.2.x 와 같다
+        self.assertNotIn("판정 줄", old)
+        self.assertEqual(len(handover.PLACEHOLDER_RE.findall(old)) - len(handover.PLACEHOLDER_RE.findall(text)), 5)
+
+    def test_cli_new_follows_require_verdict(self):
+        cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        good = Path(cfgp).read_text(encoding="utf-8")
+        self.assertEqual(_run(["handover", "new", "--phase", "P1", "--title", "a"], self.tmp).returncode, 0)
+        self.assertIn(handover.VERDICT_SLOT, Path(self.cfg().path(self.cfg().handover)).read_text(encoding="utf-8"))
+        _w(cfgp, good.replace("require_verdict = true", "", 1))
+        self.assertEqual(_run(["handover", "new", "--phase", "P2", "--title", "b"], self.tmp).returncode, 0)
+        text = Path(self.cfg().path(self.cfg().handover)).read_text(encoding="utf-8")
+        self.assertEqual(text.count(handover.VERDICT_SLOT), 1)                    # P2(옛 설정)에는 없다
+
+
+class TestS4ReviewCheck(_S4Repo):
+    """S4 검토가 찾은 것 — check 3 · 4 · 5 · 6 의 공허 통과 · 거짓 경고."""
+
+    def check(self, *args: str) -> tuple[int, dict[int, list[str]], str]:
+        r = _run(["check", *args], self.tmp)
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        return r.returncode, _marks(r.stdout), r.stdout
+
+    def test_untracked_file_content_is_in_digest(self):
+        self.real_change()
+        _w(os.path.join(self.tmp, "src", "new.py"), "y = 1\n")                   # 커밋하지 않은 새 파일
+        g = self.gates()
+        self.assertEqual(self.check("--gates", g)[1][5], ["✓"])
+        _w(os.path.join(self.tmp, "src", "new.py"), "y = 2\n")                   # 게이트 뒤에 새 파일을 고쳤다
+        rc, m, out = self.check("--gates", g)
+        self.assertEqual(m[5], ["✗"], out)
+        self.assertIn("게이트 뒤 작업 트리가 바뀌었다", out)
+
+    def test_only_run_and_other_root_are_not_evidence(self):
+        self.real_change()
+        rc, m, out = self.check("--gates", self.gates("--only", "ok"))
+        self.assertEqual(m[5], ["✗"])
+        self.assertIn("--only 없이", out)
+        g = self.gates()
+        js = json.loads(Path(g, "summary.json").read_text(encoding="utf-8"))
+        js["root"] = js["source_root"] = os.path.join(self.tmp, "elsewhere")   # 같은 저장소의 다른 설정 루트가 쓴 증거
+        _w(os.path.join(g, "summary.json"), json.dumps(js, ensure_ascii=False))
+        rc, m, out = self.check("--gates", g)
+        self.assertEqual(m[5], ["✗"])
+        self.assertIn("다른 설정 루트", out)
+
+    def test_criteria_section_and_unverifiable_gates(self):
+        self.real_change()
+        self.edit(self.plan, "### 0.3 이 계획이 하지 않는 것\n", "### 0.3 이 계획이 하지 않는 것\n\n- 새 줄\n")   # §0.3 은 완료 기준이 아니다
+        rc, m, out = self.check()
+        self.assertEqual(m[6], ["✓"], out)
+        self.assertIn("완료 기준 절", out)
+        _w(os.path.join(self.tmp, ".gitignore"), ".cld/\n")                      # 설정을 추적하지 않는 저장소(자기 적용과 같다)
+        subprocess.run(self.git + ["rm", "-q", "--cached", ".cld/config.toml"], check=True, timeout=60)
+        self.commit("untrack config")
+        self.edit(self.plan, "| 1 | 진행 |", "| 1 | 진행 2 |")
+        self.edit(self.cfgp, 'name = "ok"', 'name = "ok"\nexpect = "PASS"')
+        rc, m, out = self.check()
+        self.assertEqual(m[6], ["ℹ"], out)                                       # 대 보지 못한 [[gates]] 를 ✓ 로 내지 않는다
+        self.assertIn("[[gates]] 는 HEAD 판과 대 보지 못했다", out)
+
+    def test_commit_step_falls_back_to_phase_row_and_blank_changelog(self):
+        _w(self.ho, _filled(Path(self.ho).read_text(encoding="utf-8"), "P1 C2"))
+        self.edit(self.plan, "| 1 | 대기 |", "| 1 | 진행 |")
+        rc, m, out = self.check()
+        self.assertEqual(m[3], ["✓"], out)                                       # «P1 C2» 항목 → «P1» 행
+        self.assertIn("P1 «대기» → «진행»", out)
+        self.append(self.cl, "\n\n\n")                                            # 빈 줄만 더했다
+        self.assertEqual(self.check()[1][4], ["✗"])
+
+
+class _ShipRepo(_S4Repo):
+    """장부 기록 · ship check 4 를 보는 도우미."""
+
+    def record(self, g: str, head: str = "HEAD", base: str = "HEAD", *extra: str) -> subprocess.CompletedProcess:
+        return _run(["verify", "record", "--base", base, "--head", head, "--gates", g, "--red", "0", "--yellow", "0",
+                     "--white", "0", "--lenses", "4", "--date", "2026-12-07", *extra], self.tmp)
+
+    def item4(self) -> tuple[str, str]:
+        r = _run(["ship", "check", "0.1.0", "--gates", self.out], self.tmp)
+        line = next(l for l in r.stdout.splitlines() if l.startswith("  4 "))
+        return line[4], line
+
+    def outside_ledger(self) -> None:
+        """장부를 저장소 밖에 둔다(장부 커밋 없이 head 를 옮겨 다닐 수 있게)."""
+        led = os.path.join(self.out, "ledger.md").replace("\\", "/")
+        self.edit(self.cfgp, "heavy_processes = []", f'heavy_processes = []\nledger = "{led}"')
+        self.commit("ledger outside")
+
+
+
+class TestS4ReviewShip(_ShipRepo):
+    """S4 검토가 찾은 것 — 장부 head · 조상 · squash · code_paths 없음 · 판 파일 인코딩 · 장부 입력."""
+
+    def test_moving_ref_in_ledger_is_refused(self):
+        led = os.path.join(self.tmp, "docs", "cld-verify-ledger.md")
+        _w(led, "# 장부\n\n| ID | 날짜 | 범위 | 게이트 | 🔴 | 🟡 | ⚪ | 관점 | 이월 | 증거 |\n|---|---|---|---|---|---|---|---|---|---|\n"
+                "| V-01 | 2026-11-01 | v0..HEAD | 1/1 | 0 | 0 | 0 | 4 | 없음 | 손 |\n")
+        self.commit("hand ledger")
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 7\n")
+        self.commit("code")
+        mark, line = self.item4()
+        self.assertEqual(mark, "✗", line)
+        self.assertIn("움직이는 ref", line)
+        self.assertIn("움직이는 ref", _run(["status"], self.tmp).stdout)
+        self.assertEqual(_run(["verify", "scope"], self.tmp).returncode, 2)
+        subprocess.run(self.git + ["tag", "v-hand", self.c1], check=True, timeout=60)   # 태그는 움직이지 않는다
+        _w(led, Path(led).read_text(encoding="utf-8").replace("v0..HEAD", "v0..v-hand"))
+        self.commit("hand ledger tag")
+        mark, line = self.item4()
+        self.assertEqual(mark, "✗", line)
+        self.assertIn("미검증 코드 커밋 1개", line)
+
+    def test_ancestor_squash_and_empty_code_paths(self):
+        self.outside_ledger()
+        base = subprocess.run(self.git + ["rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 2\n")
+        c2 = self.commit("fix")
+        self.assertEqual(self.record(self.gates(), c2, base).returncode, 0)
+        subprocess.run(self.git + ["checkout", "-q", "--detach", base], check=True, timeout=60)   # 검증 head 보다 앞 커밋
+        mark, line = self.item4()
+        self.assertEqual(mark, "✗", line)
+        self.assertIn("앞 커밋", line)
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 2\n")                     # squash 처럼 같은 내용을 다른 커밋으로
+        self.commit("squash")
+        mark, line = self.item4()
+        self.assertEqual(mark, "✓", line)
+        self.assertIn("자손이 아니지만", line)
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 3\n")
+        self.commit("diverge")
+        self.assertEqual(self.item4()[0], "✗")
+
+    def test_empty_code_paths_skips_ledger_commit(self):
+        self.edit(self.cfgp, 'code_paths = ["src"]', "code_paths = []")
+        c2 = self.commit("no code_paths")
+        self.assertEqual(self.record(self.gates(), c2, self.c1).returncode, 0)
+        self.commit("ledger V-01")                                                # 저장소 안 장부만 바꾼 커밋
+        mark, line = self.item4()
+        self.assertEqual(mark, "✓", line)
+        self.assertIn("장부 밖 전부", line)
+        from cldlib import status as st
+        self.assertIn("코드 0개 — code_paths 가 비어 장부 밖 전부", st.collect_repo(self.cfg()))
+
+    def test_version_file_encoding(self):
+        Path(self.tmp, "VERSION").write_bytes("0.2.0\n".encode("utf-16"))
+        r = _run(["ship", "check", "0.1.0"], self.tmp)
+        self.assertIn("1 ✗ 판 파일", r.stdout)
+        Path(self.tmp, "VERSION").write_bytes("﻿0.1.0\n".encode("utf-8"))
+        self.assertIn("1 ✓ 판 파일", _run(["ship", "check", "0.1.0"], self.tmp).stdout)
+        os.remove(os.path.join(self.tmp, "VERSION"))
+        self.assertIn("1 ℹ 판 파일", _run(["ship", "check", "0.1.0"], self.tmp).stdout)
+
+    def test_record_inputs(self):
+        g = self.gates()
+        self.assertEqual(self.record(g, "HEAD", "HEAD", "--date", "2026|12").returncode, 2)
+        self.assertEqual(self.record(g, "HEAD", "HEAD", "--carry", "a|b").returncode, 0)
+        from cldlib import ledger
+        raw, text = ledger.read(self.cfg())
+        row = ledger.rows(text)[0]
+        self.assertEqual((row.id, row.head), ("V-01", self.c1[:7]))              # \| 를 칸 경계로 읽지 않는다
+        self.assertEqual(ledger._cells(text.splitlines()[row.line])[8], "a|b")
+        self.assertEqual(_run(["verify", "scope"], self.tmp).returncode, 0)
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 4\n")
+        c2 = self.commit("code")
+        r = self.record(self.gates(), self.c1, c2)                                # 거꾸로 된 범위
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("거꾸로", r.stderr)
+        out = os.path.join(self.out, "scope_old_order.md")
+        r = _run(["verify", "--out", out, "scope", self.c1, c2], self.tmp)        # 0.2.x 의 옵션 자리
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.isfile(out))
+
+    def test_ledger_path_errors(self):
+        good = Path(self.cfgp).read_text(encoding="utf-8")
+        for bad in ('ledger = ""', "ledger = 5", 'version_file = ""'):
+            key_table = "[ship]" if "version" in bad else "heavy_processes = []"
+            _w(self.cfgp, good.replace(key_table, f"{key_table}\n{bad}", 1))
+            with self.assertRaises(config.ConfigError, msg=bad):
+                self.cfg()
+        _w(self.cfgp, good.replace("heavy_processes = []", 'heavy_processes = []\nledger = "docs"', 1))   # 폴더
+        r = _run(["verify", "scope"], self.tmp)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("검증 장부를 읽지 못했다", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+
+class TestS4Review2(_ShipRepo):
+    """S4 재검토가 찾은 것 — code_paths 공허 · 장부 빈 구간 · squash 다음 기록 · 장부를 덮는 code_paths · 머리 순서 · BOM ·
+    --tree 증거의 부른 루트 · 대소문자만 다른 문서 경로 · 완료 기준 절 · 날짜 · 쓸 수 없는 evidence_dir."""
+
+    def test_code_paths_must_match_tracked(self):
+        self.edit(self.cfgp, 'code_paths = ["src"]', 'code_paths = ["Src2"]')   # 틀 기본을 그대로 둔 저장소와 같은 꼴
+        c2 = self.commit("cfg")
+        self.assertEqual(self.record(self.gates(), c2, self.c1).returncode, 0)
+        self.commit("ledger")
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 8\n")
+        self.commit("code")
+        mark, line = self.item4()
+        self.assertEqual(mark, "✗", line)
+        self.assertIn("추적 파일에 하나도 맞지 않는다", line)
+        self.assertIn("⚠ 검증 장부", _run(["status"], self.tmp).stdout)
+
+    def test_record_gap_and_squash_base(self):
+        self.outside_ledger()
+        b0 = subprocess.run(self.git + ["rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(self.record(self.gates(), b0, self.c1).returncode, 0)   # V-01 ..b0
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 2\n")
+        c2 = self.commit("c2")
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 3\n")
+        c3 = self.commit("c3")
+        r = self.record(self.gates(), c3, c2)                                     # b0..c2 가 빠진다
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("검증 없이 빠진다", r.stderr)
+        self.assertEqual(self.record(self.gates(), c3, b0).returncode, 0)        # V-02 b0..c3
+        subprocess.run(self.git + ["checkout", "-q", "--detach", b0], check=True, timeout=60)
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 3\n")
+        sq = self.commit("squash")                                                # c3 의 자손이 아니고 코드는 같다
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 4\n")
+        z = self.commit("next")
+        r = self.record(self.gates(), z, c3)                                      # 장부 head(c3)를 base 로 — 조상은 아니다
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotEqual(sq, z)
+
+    def test_code_paths_covering_ledger_and_header_order(self):
+        self.edit(self.cfgp, 'code_paths = ["src"]', 'code_paths = ["src", "docs"]')
+        c2 = self.commit("cfg")
+        self.assertEqual(self.record(self.gates(), c2, self.c1).returncode, 0)
+        self.commit("ledger")                                                     # docs/ 안의 장부만 바꾼 커밋
+        self.assertEqual(self.item4()[0], "✓")
+        led = os.path.join(self.tmp, "docs", "cld-verify-ledger.md")
+        text = Path(led).read_text(encoding="utf-8")
+        _w(led, "﻿" + text)                                                # PowerShell 이 붙이는 BOM
+        from cldlib import ledger
+        self.assertEqual(len(ledger.rows(ledger.read(self.cfg())[1])), 1)        # BOM 을 떼고 읽는다
+        swapped = text.replace("| ID | 날짜 | 범위 |", "| ID | 범위 | 날짜 |", 1)  # 칸 순서가 다른 손 장부
+        with self.assertRaises(ledger.LedgerError):
+            ledger.append(swapped, tuple("x" * 10))
+
+    def test_tree_evidence_source_root_and_doc_case(self):
+        from cldlib import evidence
+        g = self.gates("--tree", "HEAD")
+        js = json.loads(Path(g, "summary.json").read_text(encoding="utf-8"))
+        self.assertTrue(evidence._same_dir(js["source_root"], self.tmp))
+        self.assertNotEqual(os.path.normcase(js["root"]), os.path.normcase(self.tmp))
+        js["source_root"] = os.path.join(self.tmp, "other")
+        _w(os.path.join(g, "summary.json"), json.dumps(js, ensure_ascii=False))
+        r = _run(["check", "--gates", g], self.tmp)
+        self.assertIn("다른 설정 루트", r.stdout)
+        r = _run(["ship", "check", "0.1.0", "--gates", g], self.tmp)
+        self.assertIn("5 ✗ 게이트 증거: 다른 설정 루트", r.stdout)
+        r = self.record(g)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("다른 설정 루트", r.stderr)
+        del js["source_root"]                                                     # S3 판의 --tree 증거
+        _w(os.path.join(g, "summary.json"), json.dumps(js, ensure_ascii=False))
+        self.assertIn("source_root 없음", _run(["check", "--gates", g], self.tmp).stdout)
+        self.assertTrue(evidence._same_dir(self.tmp, os.path.join(self.tmp, "src", "..")))
+        rel = os.path.relpath(self.cl, self.tmp).replace("\\", "/")
+        self.edit(self.cfgp, 'changelog = "CHANGELOG.md"', 'changelog = "changelog.md"')   # 대소문자만 다른 설정 철자
+        if os.path.exists(os.path.join(self.tmp, "changelog.md")):                         # 대소문자를 가리지 않는 파일 시스템
+            self.assertEqual(_marks(_run(["check"], self.tmp).stdout)[4], ["✗"])          # ℹ 가 아니라 HEAD 와 대 봤다
+        self.assertEqual(rel, "CHANGELOG.md")
+
+    def test_untracked_missing_file_keeps_digest(self):
+        import hashlib
+        from cldlib import tree
+        h = hashlib.sha256()
+        tree._hash_untracked(self.tmp, b"gone.txt\0sub/\0", h)                  # 목록 뒤 사라진 파일 · 안쪽 저장소
+        self.assertEqual(len(h.hexdigest()), 64)
+        self.assertTrue(tree.HEX_RE.fullmatch("a" * 64))                          # SHA-256 저장소의 전체 해시
+        subprocess.run(self.git + ["branch", "abcd1234"], check=True, timeout=60)   # 16진 글자로만 된 가지 이름
+        with self.assertRaises(tree.TreeError):
+            tree.fixed_commit(self.tmp, "abcd1234")
+        bad = os.path.join(self.tmp, "VERSION", "ev").replace("\\", "/")          # 파일 아래 폴더 — 만들 수 없다
+        self.edit(self.cfgp, "heavy_processes = []", f'heavy_processes = []\nevidence_dir = "{bad}"')
+        r = _run(["verify", "scope", self.c1], self.tmp)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("evidence_dir", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+
+class TestS4ReviewCriteria(_S4Repo):
+    def test_exact_completion_criteria_heading(self):
+        self.real_change()
+        self.append(self.plan, "\n## 9. 부록\n\n#### 완료 기준 측정 방법\n\n- 게이트로 잰다.\n")   # 더 깊은 «완료 기준» 머리
+        self.commit("deeper heading")
+        self.edit(self.plan, "| 1 | | |", "| 1 | 시험이 통과한다 | unittest |")       # §0.2 를 고쳤다
+        r = _run(["check"], self.tmp)
+        line6 = next(l for l in r.stdout.splitlines() if l.startswith("  6 "))
+        self.assertIn("⚠", line6)
+        self.assertIn("완료 기준", line6)
+
+
+class TestS4ReviewSchedule(unittest.TestCase):
+    """S4 검토가 찾은 것 — «실제» 칸 없는 표 · MM-DD 의 해 · «1-2일»."""
+
+    def test_dates(self):
+        import datetime
+        no_actual = "| 순번 | Phase | 무엇 | 목표일 | 상태 |\n|---|---|---|---|---|\n| ① | P1 | a | 11-01 | 완료 |\n"
+        self.assertEqual(status.schedule_late(no_actual, datetime.date(2026, 12, 7)), [])
+        t = ("| 단계 | 목표일 | 실제 |\n|---|---|---|\n| S5 | 01-05 | |\n| V2 | 착수 뒤 1-2일 | |\n| S9 | 12-20 | |\n")
+        self.assertEqual(status.schedule_late(t, datetime.date(2026, 12, 30)), [("S9", 10)])   # 01-05 는 내년이다
+        self.assertEqual(status.schedule_late(t, datetime.date(2027, 1, 7)), [("S5", 2), ("S9", 18)])   # 12-20 은 작년이다
+        glued = "| 단계 | 목표일 | 실제 |\n|---|---|---|\n| A | 12-01까지 | |\n| B | 2026-12-02(화) | |\n| C | 착수 뒤 10-12일 | |\n"
+        self.assertEqual(status.schedule_late(glued, datetime.date(2026, 12, 7)), [("A", 6), ("B", 5)])   # 붙은 한글 · 기간
+
+
 if __name__ == "__main__":
     unittest.main()

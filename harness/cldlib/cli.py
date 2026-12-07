@@ -6,10 +6,11 @@ import argparse
 import datetime as _dt
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 
-from . import __version__, copies, doctor
+from . import __version__, checks, copies, doctor, evidence, ledger
 from . import config as cfgmod
 from . import gates as gatesmod
 from . import handover as homod
@@ -117,7 +118,7 @@ def cmd_init(a) -> int:
 
 def cmd_status(a) -> int:
     cfg = _load(a.root)
-    print(status.render_all(cfg, status.collect_all(cfg, a.docset), short=a.short))
+    print(status.render_all(cfg, status.collect_all(cfg, a.docset), short=a.short, repo=status.collect_repo(cfg)))
     return 0
 
 
@@ -139,6 +140,14 @@ def cmd_prompt(a) -> int:
                      None if ds.default else ds.name)
     for n in b.notes:
         print(f"⚠ {n}", file=sys.stderr)          # 표준 출력은 프롬프트 본문이라 알림은 stderr 로 낸다
+    if b.total_lines > cfg.prompt_total_warn_lines:
+        print(f"⚠ 조립본이 {b.total_lines}줄이다(권고 {cfg.prompt_total_warn_lines} — 설정 prompt.total_warn_lines). "
+              "끝난 단계 · 이력 · 일화 · 중복을 뺀다", file=sys.stderr)
+    dirty = [rel for rel in dict.fromkeys((cfg.master_plan, cfg.session_prompts, cfg.handover))
+             if rel and tree.doc_dirty(cfg.path(rel))]
+    if dirty:
+        print(f"⚠ 문서 셋 문서에 커밋 안 된 변경이 있다: {' · '.join(dirty)} — 새 세션을 열기 전에 문서 변경을 커밋한다",
+              file=sys.stderr)
     if a.out:
         with open(a.out, "w", encoding="utf-8", newline="\n") as f:
             f.write(b.text)
@@ -160,11 +169,13 @@ def cmd_handover(a) -> int:
         if not a.phase or not a.title:
             print("handover new 는 --phase 와 --title 이 필요하다", file=sys.stderr)
             return 2
-        new = homod.new_entry(text, a.phase, a.title, a.date or _dt.date.today().isoformat())
+        new = homod.new_entry(text, a.phase, a.title, a.date or _dt.date.today().isoformat(),
+                              verdict_slot=cfg.handover_require_verdict)
         _write_keep_eol(path, new, raw)
         print(f"ok 항목 `## {mdtext.norm_id(a.phase)}. {a.title}` 을 맨 위에 넣었다({path}) — 자리표시({{{{…}}}})를 채운 뒤 `handover check`")
         return 0
-    r = homod.check(text, a.phase, cfg.handover_max_lines)
+    r = homod.check(text, a.phase, cfg.handover_max_lines, max_chars=cfg.handover_max_chars, max_head=cfg.handover_max_head,
+                    require_verdict=cfg.handover_require_verdict, required_lines=cfg.handover_required_lines)
     print(f"인수인계 항목 {r.section} · {r.lines}줄 · {'OK' if r.ok else 'FAIL'}")
     for p in r.problems:
         print(f"  ✗ {p}")
@@ -218,7 +229,8 @@ def cmd_gates(a) -> int:
         git_env = (("GIT_DIR", tree.git_dir(cfg.root)), ("GIT_WORK_TREE", run_cfg.root))
     changed = tree.changed_paths(cfg.root, a.changed, full, a.overlay) if a.changed else None
     sel = gatesmod.select(run_cfg, a.only.split(",") if a.only else None, changed, a.changed)
-    res = gatesmod.run(run_cfg, out, sel=sel, git_env=git_env, tree_rev=full, eol=a.eol, overlay=a.overlay, state=state)
+    res = gatesmod.run(run_cfg, out, sel=sel, git_env=git_env, tree_rev=full, eol=a.eol, overlay=a.overlay, state=state,
+                       source_root=cfg.root)
     for r in res:
         print(f"  [{'PASS' if r.ok else 'FAIL'}] {r.name} exit={r.exit} {r.seconds:.0f}s :: {r.note}")
     for g, why in sel.skipped:
@@ -241,19 +253,97 @@ def cmd_tree(a) -> int:
     return 0
 
 
+def _ledger_rows(cfg: cfgmod.Config) -> list[ledger.Row]:
+    """장부의 줄. 장부 파일이 없거나 비었으면 빈 목록."""
+    raw, text = ledger.read(cfg)
+    return ledger.rows(text) if raw is not None and text.strip() else []
+
+
 def cmd_verify(a) -> int:
     cfg = _load(a.root)
-    sc = verify.scope(cfg, a.base, a.head)
+    if a.action == "record":
+        return _verify_record(a, cfg)
+    base = a.base
+    if base is None:                              # 장부 마지막 검증의 head 부터(장부가 없거나 비었으면 ValueError → exit 2)
+        base, vid = verify.default_base(cfg)
+        print(f"ℹ base = 장부 {vid} 의 head {base}", file=sys.stderr)
+    sc = verify.scope(cfg, base, a.head)
     scratch = a.scratch or os.path.join(tempfile.gettempdir(), f"cld_verify_{a.head[:12]}")
     text = verify.render(sc, verify.agent_rules(cfg, scratch))
-    if a.out:
-        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-        with open(a.out, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
-        print(f"ok {a.out} · 커밋 {len(sc.commits)} · 파일 {len(sc.files)} · 관점 {len(sc.lenses)}")
+    out = a.out
+    if not out and cfg.evidence_dir:              # 증거 폴더를 두면 범위 문서가 V-NN_<head> 폴더로 간다
+        head7 = tree.resolve(cfg.root, a.head)[:7]
+        out = os.path.join(cfg.path(cfg.evidence_dir), f"{ledger.next_id(_ledger_rows(cfg))}_{head7}", "scope.md")
+    if out:
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+            with open(out, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+        except OSError as e:
+            where = "--out" if a.out else "설정 verify.evidence_dir"
+            raise ValueError(f"범위 문서를 쓰지 못했다({where}): path={out} error={e}") from None
+        print(f"ok {out} · 커밋 {len(sc.commits)} · 파일 {len(sc.files)} · 관점 {len(sc.lenses)}")
     else:
         sys.stdout.write(text)
     return 0
+
+
+def _verify_record(a, cfg: cfgmod.Config) -> int:
+    """검증 장부에 한 줄을 붙인다. 증거는 ``head`` 커밋의 것이어야 한다(evidence.commit_problem)."""
+    counts = {"--red": a.red, "--yellow": a.yellow, "--white": a.white, "--lenses": a.lenses}
+    bad = [f"{k}={v}" for k, v in counts.items() if v < 0]
+    if bad:
+        print(f"수는 0 이상이어야 한다: {' '.join(bad)}", file=sys.stderr)
+        return 2
+    if a.date and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", a.date):
+        print(f"--date 는 YYYY-MM-DD 다: {a.date!r}", file=sys.stderr)
+        return 2
+    base, head = tree.resolve(cfg.root, a.base), tree.resolve(cfg.root, a.head)
+    if base != head and tree.is_ancestor(cfg.root, head, base):   # 거꾸로 된 범위 — 다음 검증의 기점(장부 head)이 뒤로 간다
+        print(f"범위가 거꾸로다: --head({a.head} = {head[:12]})가 --base({a.base} = {base[:12]})의 조상이다 — 범위는 <base>..<head> 다",
+              file=sys.stderr)
+        return 2
+    path = cfg.path(cfg.ledger)
+    raw0, text = ledger.read(cfg)
+    rows = ledger.rows(text) if text.strip() else []
+    if rows:                                                   # 장부에 빈 구간을 만들지 않는다 — base 는 마지막 head 이거나 그 앞
+        last = tree.fixed_commit(cfg.root, rows[-1].head)
+        if not (tree.is_ancestor(cfg.root, base, last) or tree.same_content(cfg.root, base, last, ledger.code_pathspec(cfg))):
+            print(f"--base({base[:12]})가 장부 마지막 {rows[-1].id} 의 head({last[:12]}) 뒤다 — 그 사이 커밋이 검증 없이 빠진다. "
+                  f"--base 는 {last[:12]}(또는 그 앞)로 준다(`verify scope` 의 기본 base)", file=sys.stderr)
+            return 2
+    s = evidence.load(a.gates)
+    why = evidence.commit_problem(s, head, root=cfg.root)
+    if why:
+        print(f"기록하지 않았다 — {s.path}: {why}", file=sys.stderr)
+        return 1
+    raw = raw0 or b""
+    rid = ledger.next_id(rows)
+    carry = " · ".join(c.strip() for c in a.carry.split(",") if c.strip())
+    cells = (rid, a.date or _dt.date.today().isoformat(), f"{base[:7]}..{head[:7]}", s.tally,
+             str(a.red), str(a.yellow), str(a.white), str(a.lenses), carry, a.evidence or os.path.abspath(a.gates))
+    new = ledger.append(text, cells)
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        _write_keep_eol(path, new, raw)
+    except OSError as e:
+        raise ValueError(f"검증 장부를 쓰지 못했다: path={path} error={e}") from None
+    print(f"ok {rid} {base[:7]}..{head[:7]} · 게이트 {s.tally} · 🔴 {a.red} · 🟡 {a.yellow} · ⚪ {a.white} → {path}")
+    return 0
+
+
+def cmd_check(a) -> int:
+    cfg, ds = _view(a)
+    sid, items = checks.check(cfg, a.phase, a.gates)
+    print(checks.render(f"check — 문서 셋 {ds.name} · 항목 {sid}", items))
+    return checks.exit_code(items)
+
+
+def cmd_ship(a) -> int:
+    cfg = _load(a.root)
+    items = checks.ship_check(cfg, a.version, a.gates)
+    print(checks.render(f"ship check {a.version} — {cfg.project}", items))
+    return checks.exit_code(items)
 
 
 def cmd_doctor(a) -> int:
@@ -270,7 +360,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="cld.py", description=f"closed-loop-dev 하네스 {__version__}")
     p.add_argument("--root", default=".", help="저장소 안 아무 폴더(설정을 위로 찾는다)")
     p.add_argument("--set", dest="docset", default=None,
-                   help="문서 셋 이름([docsets.<이름>] · 기본 셋은 [docs] name). status · prompt · handover 가 쓴다")
+                   help="문서 셋 이름([docsets.<이름>] · 기본 셋은 [docs] name). status · prompt · handover · check 가 쓴다")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("init", help="대상 저장소에 틀을 깐다")
@@ -340,13 +430,40 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--subst", default="", help="Windows 짧은 드라이브(예: T:)")
     s.set_defaults(fn=cmd_tree)
 
-    s = sub.add_parser("verify", help="검증 범위")
-    s.add_argument("action", choices=["scope"])
-    s.add_argument("base")
-    s.add_argument("head")
-    s.add_argument("--out", default="")
-    s.add_argument("--scratch", default="")
-    s.set_defaults(fn=cmd_verify)
+    s = sub.add_parser("verify", help="검증 범위 · 검증 장부")
+    s.add_argument("--out", default="", help=argparse.SUPPRESS)        # 0.2.x 꼴 `verify --out F scope a b` 도 받는다
+    s.add_argument("--scratch", default="", help=argparse.SUPPRESS)
+    vs = s.add_subparsers(dest="action", required=True)
+    v = vs.add_parser("scope", help="커밋 · 바뀐 파일 · 제안 관점 · 에이전트 공통 규칙")
+    v.add_argument("base", nargs="?", default=None, help="기점(없으면 검증 장부 마지막 줄의 head)")
+    v.add_argument("head", nargs="?", default="HEAD")
+    v.add_argument("--out", default=argparse.SUPPRESS,
+                   help="쓸 파일(없으면 표준 출력 · [verify] evidence_dir 가 있으면 <그 폴더>/V-NN_<head>/scope.md)")
+    v.add_argument("--scratch", default=argparse.SUPPRESS)
+    v.set_defaults(fn=cmd_verify)
+    v = vs.add_parser("record", help="검증 장부([verify] ledger)에 한 줄을 붙인다")
+    v.add_argument("--base", required=True)
+    v.add_argument("--head", required=True)
+    v.add_argument("--gates", required=True, metavar="DIR", help="head 커밋에서 돈 gates run --out 폴더(summary.json)")
+    v.add_argument("--red", type=int, required=True)
+    v.add_argument("--yellow", type=int, required=True)
+    v.add_argument("--white", type=int, required=True)
+    v.add_argument("--lenses", type=int, required=True, help="띄운 관점(검토 에이전트) 수")
+    v.add_argument("--carry", default="", help="이월 과제(쉼표 — 예: T-12,T-13)")
+    v.add_argument("--evidence", default="", help="증거 경로(없으면 --gates 폴더)")
+    v.add_argument("--date", default="", help="YYYY-MM-DD(기본 오늘)")
+    v.set_defaults(fn=cmd_verify)
+
+    s = sub.add_parser("check", help="끝내기 점검(do-confirm · 읽기만) — 인수인계 · 판정 줄 · 계획 행 · CHANGELOG · 게이트 증거 · 판정 기준 · 크기")
+    s.add_argument("--phase", default=None, help="인수인계 항목 id(없으면 맨 위)")
+    s.add_argument("--gates", default=None, metavar="DIR", help="마지막 gates run --out 폴더(summary.json)")
+    s.set_defaults(fn=cmd_check)
+
+    s = sub.add_parser("ship", help="출하 점검(do-confirm · 읽기만)")
+    s.add_argument("action", choices=["check"])
+    s.add_argument("version")
+    s.add_argument("--gates", default=None, metavar="DIR", help="HEAD 에서 전부 돈 gates run --out 폴더(summary.json)")
+    s.set_defaults(fn=cmd_ship)
 
     s = sub.add_parser("doctor", help="설치 진단(읽기만) — 하네스 판 · 복사본 · 규칙 · 훅 · 문서 셋 · Python")
     s.set_defaults(fn=cmd_doctor)
@@ -368,7 +485,7 @@ def main(argv: list[str]) -> int:
     try:
         return a.fn(a)
     except (cfgmod.ConfigError, prompt.PromptError, homod.HandoverError, patch.PatchError, tree.TreeError,
-            FileNotFoundError, ValueError, RuntimeError) as e:
+            evidence.EvidenceError, ledger.LedgerError, FileNotFoundError, ValueError, RuntimeError) as e:
         if getattr(a, "cmd", "") == "hook":   # 훅은 세션을 막지 않는다
             return 0
         print(f"오류: {e}", file=sys.stderr)

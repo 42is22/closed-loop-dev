@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """커밋 하나를 깨끗한 트리로 푼다 — 독립 검증은 작업 트리가 아니라 커밋을 검증한다. 게이트 증거용 저장소 상태도 읽는다.
 
+``check`` · ``ship check`` · ``status`` 가 쓰는 git 읽기(문서의 HEAD 판 · 커밋 목록 · 태그)도 여기 둔다. 모두 읽기만 한다.
+
 ``git archive <rev>`` 의 tar 를 파이썬 tarfile 로 푼다(tar 명령이 없어도 된다). 추적하지 않는 파일(데이터 · 캐시 · 키)은
 들어가지 않는다 — 그것이 요점이다. 줄 끝은 두 가지다(S3 실측: ``git archive`` 는 체크아웃과 같은 줄 끝 규칙을 따른다).
 
@@ -18,6 +20,8 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import re
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -37,7 +41,8 @@ class RepoState:
 
     head: Optional[str]          # HEAD 커밋 해시
     dirty: Optional[bool]        # 작업 트리가 HEAD 와 다른가(추적 파일 변경 또는 추적 안 된 파일)
-    dirty_digest: Optional[str]  # sha256(`git diff HEAD --binary` 바이트 + NUL + 추적 안 된 파일 목록(NUL 구분)) — 저장소 전체
+    # sha256(`git diff HEAD --binary` 바이트 + NUL + 추적 안 된 파일 목록(NUL 구분) + 그 파일마다 lstat 크기 · 수정 시각) — 저장소 전체
+    dirty_digest: Optional[str]
     error: Optional[str] = None  # HEAD 는 읽었는데 diff · 목록을 읽지 못했으면 그 사유(dirty · dirty_digest 는 None)
 
 
@@ -150,15 +155,152 @@ def repo_state(repo: str) -> RepoState:
     try:
         nonempty = _hash_diff(repo, h)
         untracked = _git(repo, "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ":/")
+        h.update(b"\0" + untracked)
+        _hash_untracked(repo, untracked, h)
     except TreeError as e:
         return RepoState(head, None, None, str(e))
-    h.update(b"\0" + untracked)
     return RepoState(head, nonempty or bool(untracked), h.hexdigest())
+
+
+def _hash_untracked(repo: str, listing: bytes, h: "hashlib._Hash") -> None:
+    """추적 안 된 파일(``--full-name`` 목록 — 저장소 최상위 기준)마다 ``lstat`` 의 크기 · 수정 시각(ns)을 ``h`` 에 넣는다.
+
+    이름만 넣으면 게이트 뒤에 고친 새 파일을 지문이 보지 못한다(S4 검토). 내용을 읽지 않는 까닭: 잠긴 파일 · 폴더를 가리키는
+    링크 · 끊긴 링크 하나가 지문 전체를 «모름» 으로 만들고, 파일이 많으면 느리다(S4 재검토). 링크는 따라가지 않고 대상 글을
+    넣는다(git 이 링크를 보는 뜻과 같다). 목록 뒤 사라진 파일은 «없음» 표식을 넣는다. «sub/» 꼴(안쪽 저장소)은 이름만 든다.
+    """
+    if not listing:
+        return
+    top = _git(repo, "rev-parse", "--show-toplevel", timeout=60).decode("utf-8", "surrogateescape").strip()
+    for p in _paths(listing):
+        if p.endswith("/"):
+            continue
+        full = os.path.join(top, p)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            h.update(b"\0-")
+            continue
+        h.update(f"\0{st.st_size}:{st.st_mtime_ns}".encode("ascii"))
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                h.update(os.readlink(full).encode("utf-8", "surrogateescape"))
+            except OSError:
+                h.update(b"?")
 
 
 def resolve(repo: str, rev: str) -> str:
     """rev 의 커밋 해시. 커밋이 아니면 TreeError(«git 실패: rev=…»)."""
     return _git(repo, "rev-parse", "--verify", f"{rev}^{{commit}}", ctx=f"rev={rev}", timeout=60).decode("ascii").strip()
+
+
+def _tracked_name(d: str, name: str) -> str:
+    """``d`` 폴더에서 ``name`` 의 추적 철자. 대소문자만 다른 추적 파일 하나가 있으면 그 이름(Windows · macOS 에서 설정 철자와
+    추적 철자가 다를 수 있다 — S4 재검토), 아니면 ``name`` 그대로."""
+    try:
+        out = _paths(_git(d, "ls-files", "-z", "--", f":(icase,literal)./{name}", timeout=60))
+    except TreeError:
+        return name
+    hits = [p for p in out if "/" not in p]
+    return hits[0] if len(hits) == 1 else name
+
+
+def file_at_head(path: str) -> Optional[bytes]:
+    """파일이 든 git 저장소(저장소 밖 문서면 그 문서의 저장소)의 HEAD 판 바이트.
+
+    HEAD 에 그 경로가 없으면(새 파일 · 추적 안 함 · 커밋 없음) None 이다. 파일이 든 폴더가 git 작업 트리가 아니면 TreeError.
+    """
+    d, name = os.path.split(os.path.abspath(path))
+    _git(d, "rev-parse", "--is-inside-work-tree", ctx=f"git 밖 문서: {path}", timeout=60)
+    for n in dict.fromkeys((name, _tracked_name(d, name))):
+        try:
+            r = subprocess.run(["git", "-C", d, "show", f"HEAD:./{n}"], capture_output=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise TreeError(f"git 을 부르지 못했다: {e}") from None
+        if r.returncode == 0:
+            return r.stdout
+    return None
+
+
+def doc_dirty(path: str) -> Optional[bool]:
+    """파일이 그 git 저장소의 HEAD 와 다른가(고침 · 추적 안 함 — 대소문자 무시). 파일이 든 폴더가 git 작업 트리가 아니면 None."""
+    d, name = os.path.split(os.path.abspath(path))
+    try:
+        out = _git(d, "status", "--porcelain", "--untracked-files=all", "--", f":(icase,literal)./{name}", timeout=60)
+    except TreeError:
+        return None
+    return bool(out.strip())
+
+
+def tracked_any(repo: str, rev: str, paths: tuple[str, ...]) -> bool:
+    """``rev`` 에 ``paths``(설정 루트 기준 경로)에 맞는 추적 파일이 하나라도 있는가."""
+    out = _git(repo, "ls-tree", "-r", "--name-only", "-z", rev, "--", *paths, ctx=f"git ls-tree {rev[:12]}", timeout=120)
+    return bool(out.strip(b"\0"))
+
+
+def rev_list(repo: str, base: str, head: str = "HEAD", paths: tuple[str, ...] = ()) -> list[str]:
+    """``base..head`` 커밋 해시(최신이 먼저). ``paths`` 를 주면 그 경로(설정 루트 기준 pathspec)를 바꾼 커밋만."""
+    extra = ("--", *paths) if paths else ()
+    return _git(repo, "rev-list", f"{base}..{head}", *extra, ctx=f"git rev-list {base}..{head}", timeout=120).decode("ascii").split()
+
+
+def subject(repo: str, rev: str) -> str:
+    """커밋의 짧은 해시와 제목 한 줄."""
+    return _git(repo, "log", "-1", "--format=%h %s", rev, ctx=f"git log rev={rev}", timeout=60).decode("utf-8", "replace").strip()
+
+
+def tag_commit(repo: str, tag: str) -> Optional[str]:
+    """태그가 가리키는 커밋 해시. 태그가 없으면 None."""
+    try:
+        return _git(repo, "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}", timeout=60).decode("ascii").strip()
+    except TreeError:
+        return None
+
+
+HEX_RE = re.compile(r"[0-9a-fA-F]{4,64}")     # SHA-1(40) · SHA-256(64) 저장소
+
+
+def fixed_commit(repo: str, rev: str) -> str:
+    """움직이지 않는 rev(16진 해시 · 태그)의 커밋 해시. HEAD · 브랜치처럼 움직이는 ref 면 TreeError.
+
+    장부의 head 가 «HEAD» 면 늘 지금 HEAD 로 풀려 «미검증 커밋 0» 이 된다(S4 검토 — 공허 통과). 16진 글자로만 된 가지 이름은
+    풀린 해시가 그 글자로 시작하지 않으므로 거부한다.
+    """
+    if HEX_RE.fullmatch(rev):
+        try:
+            full = resolve(repo, rev)
+        except TreeError:
+            raise TreeError(f"장부 head «{rev}» 를 이 저장소에서 찾지 못했다 — squash 로 지운 가지의 커밋이면 그 커밋을 태그로 묶거나 "
+                            "squash 커밋을 head 로 하는 줄을 장부에 더한다") from None
+        if full.lower().startswith(rev.lower()):
+            return full
+    at = tag_commit(repo, rev)
+    if at is None:
+        raise TreeError(f"움직이는 ref 거나 없는 rev 다: {rev!r} — 장부의 범위 칸은 커밋 해시 또는 태그로 적는다")
+    return at
+
+
+def is_ancestor(repo: str, a: str, b: str) -> bool:
+    """``a`` 가 ``b`` 의 조상(같음 포함)인가."""
+    try:
+        r = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", a, b], capture_output=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise TreeError(f"git 을 부르지 못했다: {e}") from None
+    if r.returncode not in (0, 1):
+        raise TreeError(f"git 실패: git merge-base --is-ancestor {a[:12]} {b[:12]} error={r.stderr.decode('utf-8', 'replace').strip()[:200]}")
+    return r.returncode == 0
+
+
+def same_content(repo: str, a: str, b: str, paths: tuple[str, ...]) -> bool:
+    """두 커밋에서 ``paths``(설정 루트 기준 pathspec)의 내용이 같은가."""
+    try:
+        r = subprocess.run(["git", "-C", repo, "diff", "--quiet", "--no-ext-diff", "--no-textconv", a, b, "--", *paths],
+                           capture_output=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise TreeError(f"git 을 부르지 못했다: {e}") from None
+    if r.returncode not in (0, 1):
+        raise TreeError(f"git 실패: git diff --quiet {a[:12]} {b[:12]} error={r.stderr.decode('utf-8', 'replace').strip()[:200]}")
+    return r.returncode == 0
 
 
 def _overlay_tree(repo: str, full: str) -> str:

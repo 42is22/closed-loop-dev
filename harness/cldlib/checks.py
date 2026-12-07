@@ -1,0 +1,420 @@
+# -*- coding: utf-8 -*-
+"""끝내기 · 출하 do-confirm — ``cld.py check`` · ``cld.py ship check <version>``. 아무것도 고치지 않는다.
+
+항목마다 ✓ · ✗ · ⚠ · ℹ 를 찍는다. ✗ 가 하나라도 있으면 exit 1 이다(``exit_code``).
+
+``check``(디벨롭 세션이 끝낼 때 · 계획 §S4):
+    1 인수인계 항목이 ``handover check`` 를 통과한다(판정 줄은 2 가 본다)  2 «다음 사람에게» 에 판정 줄이 있다
+    3 마스터 플랜의 그 Phase 행 상태 칸이 HEAD 판과 다르다  4 CHANGELOG ``[Unreleased]`` 가 HEAD 판과 다르다
+    5 게이트 증거가 지금의 작업 트리의 것이고 전부 PASS 다(``evidence.worktree_problem``)
+    6 판정 기준(시험 · 게이트 정의 · 완료 기준)을 건드렸으면 ⚠  7 인수인계 항목 · 이번 변경이 [Unreleased] 에 더한 글이 크면 ⚠
+``ship check``(출하 직전):
+    1 판 파일  2 CHANGELOG 의 ``## [<version>]``  3 작업 트리가 깨끗하다  4 장부 마지막 검증 뒤 미검증 코드 커밋이 없다
+    5 HEAD 커밋의 증거 · 전부 돈 실행 · 전부 PASS  6 태그(없으면 ℹ 와 명령 — 태그는 사용자가 단다)
+
+«HEAD 판» 은 그 문서가 든 git 저장소의 HEAD 다. 저장소 밖 문서(다른 git 저장소)는 그 저장소의 HEAD 와 대 본다.
+git 밖 문서이거나 HEAD 에 없는 문서는 대 보지 못했다고 ℹ 로 적는다(✓ 를 내지 않는다).
+"""
+from __future__ import annotations
+
+import difflib
+import fnmatch
+import os
+import re
+import tomllib
+from dataclasses import dataclass
+from typing import Optional
+
+from . import evidence, handover, ledger, mdtext, tree
+from .config import CONFIG_REL, Config
+from .status import PhaseRow, phase_rows
+
+OK, FAIL, WARN, INFO = "✓", "✗", "⚠", "ℹ"
+UNRELEASED_RE = re.compile(r"^##\s*\[Unreleased\]", re.IGNORECASE)
+CRITERIA_TITLE = "완료 기준"      # 마스터 플랜의 완료 기준 절(``_criteria``)
+CRITERIA_EXACT_RE = re.compile(r"(?:[\d.]+\s*)?완료\s*기준")   # 번호를 뗀 제목이 «완료 기준» 인 머리(«0.2 완료 기준»)
+CRITERIA_MSG = "판정 기준을 건드렸다. 판정 줄을 «지금 필요»로 할지 검토한다"
+
+
+@dataclass(frozen=True)
+class Item:
+    """점검 한 항목. ``mark`` 는 ✓ · ✗ · ⚠ · ℹ."""
+
+    no: int
+    mark: str
+    title: str
+    detail: str
+
+
+def exit_code(items: list[Item]) -> int:
+    return 1 if any(i.mark == FAIL for i in items) else 0
+
+
+def render(head: str, items: list[Item]) -> str:
+    out = [head]
+    out += [f"  {i.no} {i.mark} {i.title}: {i.detail}" for i in items]
+    n = {m: sum(i.mark == m for i in items) for m in (FAIL, WARN)}
+    out.append(f"결과: ✗ {n[FAIL]} · ⚠ {n[WARN]} — {'통과' if not n[FAIL] else '실패'}(exit {exit_code(items)})")
+    return "\n".join(out)
+
+
+def _text(path: str) -> tuple[Optional[str], str]:
+    """(본문, 못 읽은 까닭). 줄 끝은 LF 로, 앞 BOM 은 뗀다."""
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8").replace("\r\n", "\n").lstrip("﻿"), ""
+    except FileNotFoundError:
+        return None, f"없다: {path}"
+    except UnicodeDecodeError:
+        return None, f"UTF-8 이 아니다: {path}"
+    except OSError as e:
+        return None, f"읽지 못했다: {path} error={e}"
+
+
+def _at_head(path: str) -> tuple[Optional[str], str]:
+    """(그 문서 저장소의 HEAD 판 본문, 못 읽은 까닭 — «HEAD 판과 대 보지 못했다(<까닭>)»). git 밖 · HEAD 에 없음 · UTF-8 아님이면 본문이 None."""
+    try:
+        raw = tree.file_at_head(path)
+    except tree.TreeError:
+        return None, f"HEAD 판과 대 보지 못했다(git 밖 문서: {os.path.basename(path)})"
+    if raw is None:
+        return None, f"HEAD 판과 대 보지 못했다(HEAD 에 {os.path.basename(path)} 가 없다 — 새 문서 · 추적 안 함)"
+    try:
+        return raw.decode("utf-8").replace("\r\n", "\n"), ""
+    except UnicodeDecodeError:
+        return None, f"HEAD 판과 대 보지 못했다(HEAD 판 {os.path.basename(path)} 가 UTF-8 이 아니다)"
+
+
+def _row(rows: list[PhaseRow], sid: str) -> Optional[PhaseRow]:
+    """Phase 표에서 ``sid`` 행 — 전체 id 로 먼저, 없으면 첫 토큰(커밋 단계 ``P4 C2`` 의 ``P4``)."""
+    for want in dict.fromkeys((sid, sid.split()[0])):
+        hit = next((r for r in rows if r.phase == want), None)
+        if hit:
+            return hit
+    return None
+
+
+def _section(text: str, is_head) -> Optional[list[str]]:
+    """``is_head(level, title)`` 가 참인 첫 머리 아래 줄(같거나 높은 단계의 다음 머리 앞까지 · 울타리 밖 머리만). 없으면 None."""
+    lines = mdtext.split_lines(text)
+    heads = [(i, len(m.group(1)), m.group(2)) for i, line in mdtext.unfenced(lines) if (m := mdtext.HEADING_RE.match(line))]
+    hit = next(((i, lv) for i, lv, t in heads if is_head(lv, t)), None)
+    if hit is None:
+        return None
+    start, level = hit
+    end = next((i for i, lv, _t in heads if i > start and lv <= level), len(lines))
+    return lines[start + 1:end]
+
+
+def unreleased(text: str) -> Optional[list[str]]:
+    """CHANGELOG 의 ``## [Unreleased]`` 절 본문 줄. 절이 없으면 None."""
+    return _section(text, lambda lv, t: lv == 2 and bool(UNRELEASED_RE.match("## " + t)))
+
+
+def _criteria(text: str) -> Optional[list[str]]:
+    """마스터 플랜의 완료 기준 절 — 번호를 뗀 제목이 «완료 기준» 인 첫 절(틀: «### 0.2 완료 기준»). 없으면 머리에 «완료 기준» 이
+    든 첫 절. «## 0. 목표와 완료 기준» 전체를 잡으면 §0.1 · §0.3 변경에 거짓 ⚠ 가 나고, 가장 깊은 머리를 고르면 아래 단계의
+    «완료 기준» 머리에 §0.2 변경을 놓친다(S4 검토 · 재검토)."""
+    exact = _section(text, lambda lv, t: bool(CRITERIA_EXACT_RE.fullmatch(t.strip())))
+    return exact if exact is not None else _section(text, lambda lv, t: CRITERIA_TITLE in t)
+
+
+def _solid(lines: list[str]) -> list[str]:
+    """빈 줄을 빼고 줄 끝 공백을 뗀 줄 — 빈 줄만 더하거나 지운 것은 바뀐 것이 아니다."""
+    return [l.rstrip() for l in lines if l.strip()]
+
+
+def _added_chars(old: list[str], new: list[str]) -> int:
+    """``old`` 에 없던 ``new`` 줄의 글자 수(줄 단위 diff 의 insert · replace 쪽)."""
+    sm = difflib.SequenceMatcher(None, old, new, autojunk=False)
+    return sum(len(l) for tag, _i1, _i2, j1, j2 in sm.get_opcodes() if tag in ("insert", "replace") for l in new[j1:j2])
+
+
+def _gate_changes(cfg: Config) -> tuple[list[str], str]:
+    """(HEAD 대비 바뀐 게이트 «이름(칸 · 칸)» · «+이름» · «-이름», 대 보지 못한 까닭)."""
+    path = os.path.join(cfg.root, CONFIG_REL)
+    now_t, why = _text(path)
+    if now_t is None:
+        return [], f"설정을 읽지 못했다({why})"
+    head_t, hwhy = _at_head(path)
+    if head_t is None:
+        return [], hwhy
+
+    def gates(t: str) -> dict[str, dict]:
+        out: dict[str, dict] = {}
+        try:
+            raw = tomllib.loads(t).get("gates", [])
+        except tomllib.TOMLDecodeError:
+            return {}
+        for k, g in enumerate(raw if isinstance(raw, list) else [], 1):
+            if isinstance(g, dict):
+                name = str(g.get("name") or f"gate{k}")
+                out[name if name not in out else f"{name}#{k}"] = g
+        return out
+
+    a, b = gates(head_t), gates(now_t)
+    ch = [f"+{n}" for n in b if n not in a] + [f"-{n}" for n in a if n not in b]
+    for n in (n for n in b if n in a):
+        keys = sorted(k for k in set(a[n]) | set(b[n]) if a[n].get(k) != b[n].get(k))
+        if keys:
+            ch.append(f"{n}({' · '.join(keys)})")
+    return ch, ""
+
+
+def check(cfg: Config, phase: Optional[str], gates_dir: Optional[str]) -> tuple[str, list[Item]]:
+    """끝내기 점검. ``cfg`` 는 고른 문서 셋을 가리키는 설정이다. (항목 id, 항목 목록)을 돌려준다."""
+    items: list[Item] = []
+    ho_path = cfg.path(cfg.handover)
+    ho, why = _text(ho_path)
+    res: Optional[handover.CheckResult] = None
+    sid = mdtext.norm_id(phase) if phase else None
+    # 1 · 2 인수인계 항목과 판정 줄
+    if ho is None:
+        items.append(Item(1, FAIL, "인수인계 항목", f"인수인계를 읽지 못했다 — {why}"))
+    else:
+        try:
+            sid = handover.entry(ho, sid).id
+            res = handover.check(ho, sid, cfg.handover_max_lines, max_chars=cfg.handover_max_chars, max_head=cfg.handover_max_head,
+                                 require_verdict=False, required_lines=cfg.handover_required_lines)
+            items.append(Item(1, OK if res.ok else FAIL, "인수인계 항목",
+                              f"{sid} · 네 칸 OK" if res.ok else f"{sid} · " + " · ".join(res.problems[:3])))
+        except handover.HandoverError as e:
+            items.append(Item(1, FAIL, "인수인계 항목", str(e)))
+    if res is None:
+        items.append(Item(2, FAIL, "판정 줄", "인수인계 항목을 읽지 못했다"))
+    elif res.verdict:
+        items.append(Item(2, OK, "판정 줄", f"독립 검증: {res.verdict}"))
+    else:
+        items.append(Item(2, FAIL, "판정 줄", "«다음 사람에게» 칸에 «독립 검증: 지금 필요» 또는 «독립 검증: 출하 전으로 미룸» 이 없다"))
+    items.append(_plan_row(cfg, sid))
+    items.append(_changelog(cfg))
+    items.append(_gates(cfg, gates_dir))
+    items.append(_criteria_item(cfg))
+    items.append(_size(cfg, res))
+    return sid or "?", items
+
+
+def _plan_row(cfg: Config, sid: Optional[str]) -> Item:
+    t = "계획 행"
+    if not sid:
+        return Item(3, FAIL, t, "Phase 를 모른다 — 인수인계 항목이 없으면 --phase 를 준다")
+    path = cfg.path(cfg.master_plan)
+    now, why = _text(path)
+    if now is None:
+        return Item(3, FAIL, t, f"마스터 플랜을 읽지 못했다 — {why}")
+    row = _row(phase_rows(now, cfg.plan_state_column, cfg.plan_done_regex), sid)
+    if row is None:
+        return Item(3, FAIL, t, f"Phase 표(«Phase · {cfg.plan_state_column}» 열)에 {sid} 행이 없다")
+    head, hwhy = _at_head(path)
+    if head is None:
+        return Item(3, INFO, t, f"{row.phase} 상태 «{row.state[:60]}» — {hwhy}")
+    old = _row(phase_rows(head, cfg.plan_state_column, cfg.plan_done_regex), sid)
+    if old is None:
+        return Item(3, OK, t, f"{row.phase} 새 행 · 상태 «{row.state[:60]}»")
+    if old.state == row.state:
+        return Item(3, FAIL, t, f"{row.phase} 상태 칸이 HEAD 판과 같다: «{row.state[:60]}» — 이 Phase 행의 상태를 고친다")
+    return Item(3, OK, t, f"{row.phase} «{old.state[:40]}» → «{row.state[:60]}»")
+
+
+def _changelog(cfg: Config) -> Item:
+    t = "CHANGELOG"
+    path = cfg.path(cfg.changelog)
+    now, why = _text(path)
+    if now is None:
+        return Item(4, FAIL, t, f"CHANGELOG 를 읽지 못했다 — {why}")
+    sec = unreleased(now)
+    if sec is None:
+        return Item(4, FAIL, t, "## [Unreleased] 절이 없다 — 이 변경을 그 절에 적는다")
+    head, hwhy = _at_head(path)
+    if head is None:
+        return Item(4, INFO, t, f"[Unreleased] {sum(1 for l in sec if l.strip())}줄 — {hwhy}")
+    old, new = _solid(unreleased(head) or []), _solid(sec)
+    added = _added_chars(old, new)
+    if old == new or added == 0:
+        what = "HEAD 판과 같다" if old == new else "HEAD 판에 없던 글이 없다(지우기만 했다)"
+        return Item(4, FAIL, t, f"[Unreleased] 가 {what} — 이 변경(무엇 · 왜 · 운용 영향 · 롤백 · 게이트)을 적는다")
+    return Item(4, OK, t, f"[Unreleased] 에 더한 글 {added}자")
+
+
+def _gates(cfg: Config, gates_dir: Optional[str]) -> Item:
+    t = "게이트 증거"
+    if not gates_dir:
+        return Item(5, FAIL, t, "게이트 증거 없음 — `gates run --out <폴더>` 를 마지막으로 돈 뒤 `check --gates <폴더>`")
+    try:
+        s = evidence.load(gates_dir)
+    except evidence.EvidenceError as e:
+        return Item(5, FAIL, t, str(e))
+    why = evidence.worktree_problem(s, tree.repo_state(cfg.root), cfg.root)
+    if why:
+        return Item(5, FAIL, t, why)
+    skip = f" · 건너뜀 {s.skipped}" if s.skipped else ""
+    return Item(5, OK, t, f"{s.tally} PASS{skip} · HEAD {str(s.head)[:12]} · 지문 같음")
+
+
+def _criteria_item(cfg: Config) -> Item:
+    """판정 기준 변경. 대 본 것만 «변경 없음» 에 적는다. 대 보지 못한 것이 있으면 ✓ 가 아니라 ℹ 다."""
+    t = "판정 기준 변경"
+    hits: list[str] = []
+    seen: list[str] = []
+    notes: list[str] = []
+    try:
+        changed = tree.worktree_changes(cfg.root)
+        hits += [f for f in changed if any(fnmatch.fnmatch(f, p) for p in cfg.criteria_paths)]
+        seen.append("criteria_paths")
+    except tree.TreeError as e:
+        notes.append(f"바뀐 파일을 git 으로 읽지 못했다({e})")
+    gch, gwhy = _gate_changes(cfg)
+    if gch:
+        hits.append("게이트 " + " · ".join(gch))
+    elif gwhy:
+        notes.append(f"[[gates]] 는 {gwhy}")
+    else:
+        seen.append("[[gates]]")
+    path = cfg.path(cfg.master_plan)
+    now, _ = _text(path)
+    crit = _criteria(now) if now is not None else None
+    if crit is None:
+        notes.append("마스터 플랜에 «완료 기준» 머리의 절이 없다")
+    else:
+        head, hwhy = _at_head(path)
+        if head is None:
+            notes.append(f"«완료 기준» 절은 {hwhy}")
+        elif _solid(_criteria(head) or []) != _solid(crit):
+            hits.append("마스터 플랜 «완료 기준» 절")
+        else:
+            seen.append("완료 기준 절")
+    tail = f" (ℹ {' · '.join(notes)})" if notes else ""
+    if hits:
+        shown = " · ".join(hits[:8]) + (f" 외 {len(hits) - 8}" if len(hits) > 8 else "")
+        return Item(6, WARN, t, f"{CRITERIA_MSG}: {shown}{tail}")
+    if notes:
+        return Item(6, INFO, t, f"대 본 것({' · '.join(seen) or '없음'})은 변경 없음 — " + " · ".join(notes))
+    return Item(6, OK, t, f"변경 없음({' · '.join(seen)})")
+
+
+def _size(cfg: Config, res: Optional[handover.CheckResult]) -> Item:
+    t = "크기"
+    over: list[str] = []
+    have: list[str] = []
+    if res is not None:
+        have.append(f"인수인계 {res.lines}줄 · {res.chars}자")
+        if res.lines > cfg.handover_max_lines:
+            over.append(f"인수인계 {res.lines}줄 > {cfg.handover_max_lines}")
+        if res.chars > cfg.handover_max_chars:
+            over.append(f"인수인계 {res.chars}자 > {cfg.handover_max_chars}")
+        if res.head_chars > cfg.handover_max_head:
+            over.append(f"인수인계 머리 {res.head_chars}자 > {cfg.handover_max_head}")
+    path = cfg.path(cfg.changelog)
+    now, _ = _text(path)
+    sec = unreleased(now) if now is not None else None
+    if sec is not None:
+        head, _ = _at_head(path)
+        added = _added_chars(_solid(unreleased(head) or []) if head is not None else [], _solid(sec))
+        have.append(f"CHANGELOG +{added}자")
+        if added > cfg.handover_max_chars:          # 사용자 결정 2026-12-07 — 이번 변경이 더한 글 · 인수인계와 같은 상한
+            over.append(f"CHANGELOG [Unreleased] 에 더한 글 {added}자 > {cfg.handover_max_chars}")
+    if over:
+        return Item(7, WARN, t, " · ".join(over) + " — 조사 · 측정 · 경위는 docs/RPT 로 보낸다")
+    return Item(7, OK, t, " · ".join(have) or "잴 것이 없다")
+
+
+def ship_check(cfg: Config, version: str, gates_dir: Optional[str]) -> list[Item]:
+    """출하 점검(아무것도 고치지 않는다 · 태그는 사용자가 단다)."""
+    items: list[Item] = []
+    vf = cfg.path(cfg.ship_version_file)
+    v, why = _text(vf)                                    # _text 가 BOM 을 뗀다(PowerShell 의 UTF-8 BOM)
+    if v is None and why.startswith("없다"):
+        items.append(Item(1, INFO, "판 파일", f"{cfg.ship_version_file} — {why}"))
+    elif v is None:                                       # 있는데 못 읽으면(UTF-16 등) 판을 대 보지 못한 것이다 — 넘기지 않는다
+        items.append(Item(1, FAIL, "판 파일", f"{why} — 판 파일은 UTF-8 로 쓴다"))
+    elif v.strip() == version:
+        items.append(Item(1, OK, "판 파일", f"{cfg.ship_version_file} = {version}"))
+    else:
+        items.append(Item(1, FAIL, "판 파일", f"{cfg.ship_version_file} 는 «{v.strip()[:40]}» 다(기대 {version})"))
+    cl, why = _text(cfg.path(cfg.changelog))
+    if cl is None:
+        items.append(Item(2, FAIL, "CHANGELOG", why))
+    else:
+        has = any(re.match(rf"^##\s*\[{re.escape(version)}\]", l) for _i, l in mdtext.unfenced(mdtext.split_lines(cl)))
+        items.append(Item(2, OK if has else FAIL, "CHANGELOG", f"## [{version}] 절이 {'있다' if has else '없다'}"))
+        rest = [l for l in unreleased(cl) or [] if l.strip()]
+        if rest:
+            items.append(Item(2, INFO, "CHANGELOG", f"[Unreleased] 가 비지 않았다({len(rest)}줄) — 출하할 판의 절로 옮겼는지 본다"))
+    state = tree.repo_state(cfg.root)
+    if state.head is None:
+        items.append(Item(3, FAIL, "작업 트리", "git 저장소 · 커밋이 아니다"))
+    elif state.dirty is None:
+        items.append(Item(3, FAIL, "작업 트리", f"깨끗한지 읽지 못했다 — {state.error}"))
+    elif state.dirty:
+        try:
+            shown = " · ".join(tree.worktree_changes(cfg.root)[:5])
+        except tree.TreeError:
+            shown = ""
+        items.append(Item(3, FAIL, "작업 트리", f"깨끗하지 않다 — {shown or '설정 루트 밖 변경'}"))
+    else:
+        items.append(Item(3, OK, "작업 트리", "깨끗하다"))
+    items.append(_verified(cfg, state.head))
+    items.append(_ship_gates(gates_dir, state.head, cfg.root))
+    items.append(_tag(cfg, version, state.head))
+    return items
+
+
+def _verified(cfg: Config, head: Optional[str]) -> Item:
+    """장부 마지막 검증 뒤 미검증 코드 커밋. 판정은 코드 pathspec 의 내용이다(``ledger.since``) —
+    검증한 head 와 HEAD 의 코드 내용이 같으면 그 사이 커밋 · squash · rebase 와 무관하게 검증된 코드다."""
+    t = "검증"
+    try:
+        raw, text = ledger.read(cfg)
+        if raw is None:
+            return Item(4, INFO, t, f"검증 장부가 없다({cfg.ledger}) — 출하 직전 독립 검증 뒤 `verify record` 가 만든다. 미검증 커밋을 대 보지 못했다")
+        rs = ledger.rows(text)
+    except ledger.LedgerError as e:
+        return Item(4, FAIL, t, str(e))
+    if not rs:
+        return Item(4, FAIL, t, f"검증 장부에 줄이 없다({cfg.ledger})")
+    if head is None:
+        return Item(4, FAIL, t, "HEAD 를 읽지 못했다")
+    last = rs[-1]
+    try:
+        s = ledger.since(cfg, last)
+        behind = not s.descendant and tree.is_ancestor(cfg.root, s.now, s.head)
+    except tree.TreeError as e:
+        return Item(4, FAIL, t, f"{last.id} 의 head «{last.head}» 를 쓰지 못했다 — {e}")
+    basis = "code_paths" if cfg.code_paths else "code_paths 가 비어 장부 밖 전부"
+    where = f"{last.id}({last.date} · ..{last.head})"
+    if s.same_code:
+        if s.head == s.now:
+            return Item(4, OK, t, f"{where} 이 HEAD 를 검증했다")
+        if s.descendant:
+            return Item(4, OK, t, f"{where} 뒤 커밋 {len(s.commits)}개 — 코드({basis}) 내용이 검증한 head 와 같다")
+        return Item(4, OK, t, f"HEAD 는 {where} 의 자손이 아니지만(squash · rebase) 코드({basis}) 내용이 같다")
+    if not s.descendant:
+        why = "HEAD 가 검증한 head 보다 앞 커밋이다" if behind else "HEAD 가 검증한 head 의 자손이 아니다"
+        return Item(4, FAIL, t, f"{why}({where}) — 코드({basis}) 내용이 다르다")
+    shown = " · ".join(tree.subject(cfg.root, c)[:60] for c in s.code[:5]) or "(경로 기록상 없음 — 병합 커밋을 본다)"
+    return Item(4, FAIL, t, f"미검증 코드 커밋 {len(s.code)}개({last.id} 뒤 · {basis}): {shown}")
+
+
+def _ship_gates(gates_dir: Optional[str], head: Optional[str], root: str) -> Item:
+    t = "게이트 증거"
+    if not gates_dir:
+        return Item(5, FAIL, t, "게이트 증거 없음 — HEAD 에서 전부 돈 `gates run --out <폴더>` 뒤 `ship check <판> --gates <폴더>`")
+    if head is None:
+        return Item(5, FAIL, t, "HEAD 를 읽지 못했다")
+    try:
+        s = evidence.load(gates_dir)
+    except evidence.EvidenceError as e:
+        return Item(5, FAIL, t, str(e))
+    why = evidence.commit_problem(s, head, need_all=True, root=root)
+    return Item(5, FAIL, t, why) if why else Item(5, OK, t, f"{s.tally} PASS · {head[:12]}")
+
+
+def _tag(cfg: Config, version: str, head: Optional[str]) -> Item:
+    t = "태그"
+    tag = f"v{version}"
+    at = tree.tag_commit(cfg.root, tag)
+    if at is None:
+        return Item(6, INFO, t, f"{tag} 가 없다 — 사용자가 단다: git tag -a {tag} -m \"<한 줄 요약>\"")
+    if head is not None and at != head:
+        return Item(6, WARN, t, f"{tag} 가 HEAD 가 아니라 {at[:12]} 를 가리킨다")
+    return Item(6, OK, t, f"{tag} = HEAD")

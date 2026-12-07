@@ -189,7 +189,7 @@ def _write_json(path: str, obj: dict) -> None:
 
 def run(cfg: Config, out_dir: str, only: Optional[list[str]] = None, *, sel: Optional[Selection] = None,
         git_env: tuple[tuple[str, str], ...] = (), tree_rev: Optional[str] = None, eol: Optional[str] = None,
-        overlay: bool = False, state: Optional[treemod.RepoState] = None) -> list[GateResult]:
+        overlay: bool = False, state: Optional[treemod.RepoState] = None, source_root: Optional[str] = None) -> list[GateResult]:
     """게이트를 돌려 결과 목록을 돌려준다.
 
     Args:
@@ -201,6 +201,7 @@ def run(cfg: Config, out_dir: str, only: Optional[list[str]] = None, *, sel: Opt
             환경에서 호출자의 ``GIT_LOCATING_ENV`` 를 먼저 지운다.
         tree_rev · eol · overlay: ``--tree`` 로 푼 커밋 · 줄 끝 · 덧씌움(summary.json ``tree`` · ``eol`` · ``overlay``).
         state: 저장소 상태(summary.json ``head`` · ``dirty`` · ``dirty_digest`` · ``state_error``). 없으면 ``cfg.root`` 에서 읽는다.
+        source_root: 게이트를 부른 설정 루트(summary.json ``source_root`` — ``--tree`` 면 ``root`` 는 풀린 트리다). 없으면 ``cfg.root``.
     """
     sel = sel or select(cfg, only)
     if not cfg.gates or (not sel.run and not sel.by.startswith("changed:")):   # --changed 로 고른 0개는 정당하다(cli 가 ⚠)
@@ -213,6 +214,7 @@ def run(cfg: Config, out_dir: str, only: Optional[list[str]] = None, *, sel: Opt
     evidence = {
         "harness": __version__,
         "root": cfg.root,
+        "source_root": source_root or cfg.root,
         "tree": tree_rev,
         "eol": (eol or "repo") if tree_rev else None,
         "overlay": overlay,

@@ -241,8 +241,12 @@ def session_start() -> int:
         return 0
     if not cfg.hook_session_start:
         return 0
+    try:                    # 장부 줄은 따로 읽는다 — 장부 · git 오류가 셋의 상태 문맥까지 지우지 않게
+        repo: Optional[str] = statusmod.collect_repo(cfg)
+    except Exception as e:  # noqa: BLE001 — 훅은 세션을 막지 않는다. 사유는 그 줄에 남긴다
+        repo = f"⚠ 검증 장부 줄을 읽지 못했다: {type(e).__name__}: {e}"
     try:
-        text = statusmod.render_all(cfg, statusmod.collect_all(cfg), short=True)
+        text = statusmod.render_all(cfg, statusmod.collect_all(cfg), short=True, repo=repo)
     except Exception as e:  # noqa: BLE001 — 훅은 세션을 막지 않는다. 사유는 문맥으로 남긴다
         text = f"[closed-loop-dev] 상태를 읽지 못했다: {type(e).__name__}: {e}"
     tail = ("\n  폐루프: 마스터 세션(일정 · 프롬프트 · 결정) → 디벨롭 세션(프롬프트로 연다 · 한 Phase) → 독립 검증 세션(필요할 때만 · 출하 직전 필수)"

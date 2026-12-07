@@ -30,11 +30,12 @@ KNOWN_KEYS: dict[str, tuple[str, ...]] = {
     "project": ("name", "lang"),
     "docs": ("master_plan", "session_prompts", "handover", "tasks_dir", "changelog", "name", "active"),
     "plan": ("state_column", "done_regex"),
-    "prompt": ("header_max_lines", "ultracode_keyword"),
-    "handover": ("max_section_lines",),
+    "prompt": ("header_max_lines", "ultracode_keyword", "total_warn_lines"),
+    "handover": ("max_section_lines", "max_section_chars", "max_head_chars", "require_verdict", "required_lines"),
     "guard": ("git_write", "extra_deny"),
     "hooks": ("session_start", "stop_reminder", "code_paths"),
-    "verify": ("heavy_processes", "required_lenses", "lenses"),
+    "verify": ("heavy_processes", "required_lenses", "lenses", "ledger", "evidence_dir", "criteria_paths"),
+    "ship": ("version_file",),
 }
 TOP_KEYS = (*KNOWN_KEYS, "docsets", "gates")
 SET_NAME_RE = re.compile(r"\w[\w.-]*")   # 셋 이름: 글자 · 숫자 · _ 로 시작하고 . · - 를 섞는 낱말(한글 가능 · 빈칸 · | · 앞 - 를 막는다)
@@ -44,6 +45,9 @@ DEFAULT_REQUIRED_LENSES = (
     "출력 값 밖 — 창 · 자원 · 예외 경로",
     "환경 · 툴체인 변화 — 잠금 파일 · 빌드 스크립트 · 인터프리터 판",
 )
+DEFAULT_LEDGER = "docs/cld-verify-ledger.md"     # [verify] ledger 기본값(저장소에 하나 — 검증 범위는 커밋이고 커밋은 셋을 가리지 않는다)
+# [verify] criteria_paths 기본값: `check` 가 «판정 기준을 건드렸다» 로 보는 경로(fnmatch — * 는 / 도 넘는다)
+DEFAULT_CRITERIA_PATHS = ("tests/**", "**/test_*.py", "test_*.py", "baseline/**")   # «test_*.py» — **/ 는 / 가 있어야 맞는다
 
 
 class ConfigError(RuntimeError):
@@ -119,6 +123,16 @@ class Config:
     set_name: str = DEFAULT_SET_NAME                             # 문서 필드가 가리키는 셋
     docsets: tuple[DocSet, ...] = ()                             # 기본 셋이 맨 앞
     notes: tuple[str, ...] = ()                                  # 읽지 않은 키(T-13) — 하네스 명령이 ℹ 로 알린다
+    # S4 — 모두 선택이다. 키가 없으면 0.2.x 와 같다(판정 줄 검사 끔 · 크기는 경고만)
+    prompt_total_warn_lines: int = 200                           # 조립본이 이 줄 수를 넘으면 prompt build 가 경고한다
+    handover_max_chars: int = 3000                               # 항목 글자 수 권고 상한(넘으면 경고 · check 7 의 CHANGELOG 상한도 이 값)
+    handover_max_head: int = 200                                 # 항목 머리 한 줄 글자 수 권고 상한(넘으면 경고)
+    handover_require_verdict: bool = False                       # 판정 줄(«독립 검증: …»)이 없으면 handover check 실패
+    handover_required_lines: tuple[str, ...] = ()                # 항목에 있어야 하는 줄의 정규식(없으면 실패)
+    ledger: str = DEFAULT_LEDGER                                 # 검증 장부(저장소 루트 기준 상대 경로 또는 절대 경로)
+    evidence_dir: str = ""                                       # 비지 않으면 verify scope 의 기본 --out 이 <여기>/V-NN_<head>/scope.md
+    criteria_paths: tuple[str, ...] = DEFAULT_CRITERIA_PATHS     # check 6 — 판정 기준 경로
+    ship_version_file: str = "VERSION"                           # ship check 1 — 판 파일
 
     def path(self, rel: str) -> str:
         """저장소 루트 기준 상대 경로를 절대 경로로. 절대 경로(저장소 밖 문서)는 그대로 둔다."""
@@ -225,9 +239,24 @@ def load(start: str = ".") -> Config:
     required = _str_list(d, "verify.required_lenses", list(DEFAULT_REQUIRED_LENSES), path)
     # 목록 자리의 문자열은 글자로 쪼개져 조용히 받아들여졌다("src" → s · r · c). 이제 설정 오류다(T-09)
     lists = {k: _str_list(d, k, [], path) for k in ("hooks.code_paths", "verify.heavy_processes")}
+    lists["verify.criteria_paths"] = _str_list(d, "verify.criteria_paths", list(DEFAULT_CRITERIA_PATHS), path)
+    lists["handover.required_lines"] = [_regex(p, "handover.required_lines", path)
+                                        for p in _str_list(d, "handover.required_lines", [], path)]
     git_write = _get(d, "guard.git_write", GUARD_GIT_DEFAULT)
     if not isinstance(git_write, bool):      # "" · [] · 0 을 거짓으로 읽으면 가드가 조용히 꺼진다(T-06)
         raise ConfigError(f"guard.git_write 는 true 또는 false 여야 한다: value={git_write!r} path={path}")
+    verdict = _get(d, "handover.require_verdict", False)
+    if not isinstance(verdict, bool):        # T-06 과 같은 꼴 — "" · 0 을 거짓으로 읽어 검사가 조용히 꺼지지 않게
+        raise ConfigError(f"handover.require_verdict 는 true 또는 false 여야 한다: value={verdict!r} path={path}")
+    # S4 키 — 꼴이 틀리면 검사가 조용히 꺼지거나(장부 «5» · 판 파일 «») 엉뚱한 경로를 본다. 읽을 때 막는다
+    for key, default in (("verify.ledger", DEFAULT_LEDGER), ("ship.version_file", "VERSION"), ("verify.evidence_dir", "")):
+        v = _get(d, key, default)
+        if not isinstance(v, str) or (key != "verify.evidence_dir" and not v.strip()):
+            raise ConfigError(f"{key} 는 {'' if key == 'verify.evidence_dir' else '비지 않은 '}문자열(경로)이어야 한다: value={v!r} path={path}")
+    for key in ("prompt.total_warn_lines", "handover.max_section_chars", "handover.max_head_chars"):
+        v = _get(d, key, 1)
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            raise ConfigError(f"{key} 는 0 이상의 정수여야 한다: value={v!r} path={path}")
     try:
         cfg = _build(d, root, gates_raw, lenses_raw, extra_deny, required, lists, path)
     except (TypeError, ValueError, AttributeError, OverflowError) as e:   # 값 꼴이 틀렸다(예: 정수 칸에 글자 · inf). 훅이 «설정 오류» 로 알 수 있게 바꾼다
@@ -362,4 +391,13 @@ def _build(d: dict, root: str, gates_raw: list, lenses_raw: dict, extra_deny: li
         required_lenses=tuple(required),
         plan_done_regex=_get(d, "plan.done_regex", DEFAULT_DONE_REGEX),
         set_name=str(_get(d, "docs.name", DEFAULT_SET_NAME)),
+        prompt_total_warn_lines=int(_get(d, "prompt.total_warn_lines", 200)),
+        handover_max_chars=int(_get(d, "handover.max_section_chars", 3000)),
+        handover_max_head=int(_get(d, "handover.max_head_chars", 200)),
+        handover_require_verdict=_get(d, "handover.require_verdict", False),
+        handover_required_lines=tuple(lists["handover.required_lines"]),
+        ledger=str(_get(d, "verify.ledger", DEFAULT_LEDGER)),
+        evidence_dir=str(_get(d, "verify.evidence_dir", "")),
+        criteria_paths=tuple(lists["verify.criteria_paths"]),
+        ship_version_file=str(_get(d, "ship.version_file", "VERSION")),
     )

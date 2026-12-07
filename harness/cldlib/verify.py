@@ -3,7 +3,9 @@
 
 관점 제안은 «필수 관점 + glob 적중» 이다. 필수 관점은 설정 ``[verify] required_lenses``(기본 셋 · [] 면 끈다)다.
 glob 적중은 ``[verify.lenses]`` 의 glob → 관점 이름 표를 바뀐 파일에 대 본 것이고, 적중이 없으면 기본 관점 넷을 낸다.
-이름(«—» 앞)이 같은 관점은 한 번만 낸다. 에이전트 공통 규칙은 검증 에이전트(에이전트는 세션 프롬프트를 못 본다)마다 넣을 문장이다.
+glob 적중끼리는 0.2.0 처럼 글이 같은 것만 한 번 낸다. 이름(«—» 앞) 겹침은 필수 관점과 그 뒤 관점 사이에서만 지운다(T-04 —
+``required_lenses = []`` 면 0.2.0 과 같다). 에이전트 공통 규칙은 검증 에이전트(에이전트는 세션 프롬프트를 못 본다)마다 넣을 문장이다.
+``base`` 가 없으면 검증 장부 마지막 줄의 head 를 쓴다(``default_base``).
 """
 from __future__ import annotations
 
@@ -11,6 +13,7 @@ import fnmatch
 import subprocess
 from dataclasses import dataclass
 
+from . import ledger, tree
 from .config import Config
 
 DEFAULT_LENSES = (
@@ -41,15 +44,30 @@ def _git(cfg: Config, *args: str) -> str:
 def scope(cfg: Config, base: str, head: str) -> Scope:
     commits = tuple(l for l in _git(cfg, "log", "--format=%h %ad %s", "--date=format:%m-%d %H:%M", f"{base}..{head}").splitlines() if l)
     files = tuple(l for l in _git(cfg, "diff", "--name-only", base, head).splitlines() if l)
-    hits = [lens for pat, lens in cfg.lenses if any(fnmatch.fnmatch(f, pat) for f in files)]
-    lenses: list[str] = []
-    seen: set[str] = set()
-    for lens in [*cfg.required_lenses, *(hits or DEFAULT_LENSES)]:
-        key = lens.split("—", 1)[0].strip()       # 이름이 같으면 겹친 것이다(설명이 달라도)
-        if key not in seen:
-            seen.add(key)
-            lenses.append(lens)
+    hits: list[str] = []
+    for pat, lens in cfg.lenses:                  # 0.2.0 과 같다 — 글이 같은 관점만 한 번
+        if any(fnmatch.fnmatch(f, pat) for f in files) and lens not in hits:
+            hits.append(lens)
+    name = lambda lens: lens.split("—", 1)[0].strip()   # noqa: E731 — 이름이 같으면 겹친 것이다(설명이 달라도)
+    required = list(dict.fromkeys(cfg.required_lenses))
+    taken = {name(l) for l in required}
+    # T-04: 이름 겹침은 필수 관점과 뒤 관점 사이에서만 지운다. 뒤 관점끼리는 0.2.0 처럼 둔다
+    lenses = required + [l for l in (hits or DEFAULT_LENSES) if name(l) not in taken]
     return Scope(base=base, head=head, commits=commits, files=files, lenses=tuple(lenses))
+
+
+def default_base(cfg: Config) -> tuple[str, str]:
+    """검증 장부 마지막 줄의 (head 커밋 해시, ID). 장부가 없거나 비었으면 ValueError(base 를 주라는 안내).
+
+    head 가 움직이는 ref(HEAD · 브랜치)면 TreeError 다 — 범위가 «HEAD..HEAD» 로 비지 않게 한다. 장부를 못 읽으면 LedgerError.
+    """
+    raw, text = ledger.read(cfg)
+    if raw is None:
+        raise ValueError(f"base 가 필요하다 — 검증 장부가 없다({cfg.ledger}). `verify scope <base>` 로 준다")
+    rs = ledger.rows(text)
+    if not rs:
+        raise ValueError(f"base 가 필요하다 — 검증 장부에 줄이 없다({cfg.ledger}). `verify scope <base>` 로 준다")
+    return tree.fixed_commit(cfg.root, rs[-1].head), rs[-1].id
 
 
 def agent_rules(cfg: Config, scratch: str) -> str:

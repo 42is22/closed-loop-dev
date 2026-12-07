@@ -30,9 +30,14 @@ state_column = "{{PLAN_STATE_COLUMN}}"      # 마스터 플랜 Phase 표에서 �
 [prompt]
 header_max_lines = 10          # 붙이는 머리(빈 줄 · 구분선 포함) 상한
 ultracode_keyword = "ultracode" # 🔴 세션 머리에만 들어가는 낱말(이 낱말이 모드를 켠다)
+# total_warn_lines = 200       # 조립본이 이 줄 수를 넘으면 prompt build 가 경고한다
 
 [handover]
 max_section_lines = 80         # 항목 하나의 비지 않은 줄 권고 상한(넘으면 경고 — 한 쪽)
+# max_section_chars = 3000     # 항목 글자 수 권고 상한(넘으면 경고 · `check` 의 CHANGELOG 상한도 이 값 — 제안값 · 시험 전)
+# max_head_chars = 200         # 항목 머리 한 줄 글자 수 권고 상한(넘으면 경고 — 제안값 · 시험 전)
+require_verdict = true         # «다음 사람에게» 에 «독립 검증: 지금 필요|출하 전으로 미룸» 이 없으면 handover check 실패(키가 없으면 끔)
+# required_lines = []          # 항목에 있어야 하는 줄의 정규식 목록(없으면 실패). 예: ['^워크플로: ']
 
 [guard]
 git_write = true               # 에이전트의 git commit · push · 태그 만들기 · reset · checkout … 을 훅이 거부한다(true · false 만)
@@ -41,14 +46,20 @@ extra_deny = []                # 더 막을 명령의 정규식(예: '\bpip\s+in
 [hooks]
 session_start = true           # 세션 시작 때 폐루프 상태를 문맥으로 넣는다
 stop_reminder = true           # 코드가 바뀌었는데 인수인계가 그대로면 멈출 때 알린다(막지 않는다)
-code_paths = ["src"]           # «코드» 로 볼 경로(문자열 목록 — "src" 하나여도 목록으로)
+code_paths = ["src"]           # «코드» 로 볼 경로(문자열 목록 — "src" 하나여도 목록으로). status · ship check 의 미검증 코드 커밋도 이 경로다
 
 [verify]
 heavy_processes = []           # 검증 에이전트가 띄우면 안 되는 것(빌드 · 서버 · 긴 게이트) — 에이전트 규칙 문장에 들어간다
 # required_lenses = ["…"]      # 늘 내는 관점(없으면 기본 셋: 게이트가 타지 않는 입구 · 출력 값 밖 · 환경 · 툴체인 변화). [] 면 끈다
+# ledger = "docs/cld-verify-ledger.md"   # 검증 장부(저장소에 하나 · `verify record` 가 줄을 붙인다 · 저장소 밖 절대 경로도 된다)
+# evidence_dir = ""            # 비지 않으면 `verify scope` 의 기본 --out 이 <여기>/V-NN_<head>/scope.md(저장소 밖 절대 경로도 된다)
+# criteria_paths = ["tests/**", "**/test_*.py", "test_*.py", "baseline/**"]   # `check` 가 «판정 기준을 건드렸다» 로 보는 경로(fnmatch)
 
 [verify.lenses]                # 바뀐 파일 glob → 검토 관점(필수 관점 뒤에 붙는다 · 적중이 없으면 기본 관점 넷)
 # "src/*" = "정합성 — 바뀐 코드가 주장대로 도는가"
+
+[ship]                         # `cld.py ship check <판>`(출하 점검)
+# version_file = "VERSION"     # 판 파일(없으면 그 항목은 ℹ)
 
 # 게이트 — 같은 group 은 동시에, group 은 오름차순. cmd 는 인자 목록(셸을 거치지 않는다).
 # 판정 순서: 시간 안 · exit 0 · reject 가 출력에 없다 · expect 가 출력에 있다 · count 로 뽑은 수가 count_min · count_eq 에 맞는다.

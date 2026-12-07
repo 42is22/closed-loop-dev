@@ -6,17 +6,26 @@
 상태 칸에 «완료» 가 있는데 끝난 행으로 세지 않은 행은 ℹ 로 알린다(정규식이 실사용 꼴과 어긋났을 수 있다).
 기존 문서에 붙인 저장소는 상태가 «내용» 칸 머리에 있을 수 있다 — 그때 ``state_column = "내용"``.
 문서 셋이 여럿이면 활성 셋마다 한 묶음을 낸다(``collect_all`` · ``render_all``).
+
+S4: 마스터 플랜의 일정 표(머리에 «목표일» 이 있는 첫 표 · «실제» 칸이 있어야 한다)에서 «실제» 칸이 비었는데 목표일이 오늘보다
+앞인 행을 ⚠ 로, 바깥 대기 표(머리에 «막는 단계» 가 있는 첫 표)에서 «처리» 칸이 빈 행 수와 가장 오래된 요청을 낸다. 날짜는
+``YYYY-MM-DD`` · ``MM-DD``(두 자리 · 오늘과 가장 가까운 해)다. 인수인계 맨 위 항목의 판정 줄 값도 보인다. 검증 장부(저장소에 하나)는
+셋과 무관하게 한 줄로 낸다(``collect_repo`` — 셈은 ``ship check`` 4 와 같은 ``ledger.since``).
 """
 from __future__ import annotations
 
+import datetime as _dt
 import re
 from dataclasses import dataclass
 from typing import Optional
 
-from . import handover, mdtext
+from . import handover, ledger, mdtext, tree
 from .config import DEFAULT_DONE_REGEX, Config
 
 DONE_WORD_RE = re.compile(r"(?<!미)완료|\bdone\b|✅", re.IGNORECASE)    # 끝난 것 같은데 세지 않은 행(«미완료» 만 뺀다 · «구현완료» 는 센다)
+# YYYY-MM-DD 또는 MM-DD(가까운 해) — 두 자리 꼴만(«1-2일» 은 날짜가 아니다 · «12-01까지» 는 날짜다). 뒤에 «일» 이 오면 기간이다
+DATE_RE = re.compile(r"(?<![\d-])(?:(\d{4})-)?(\d{2})-(\d{2})(?![\d-]|일)")
+LATE_SHOWN = 3                                                          # 목표일 지남 줄을 몇 개까지 보이나
 
 
 @dataclass(frozen=True)
@@ -57,6 +66,80 @@ def phase_rows(plan_text: str, state_col: str = "상태", done_regex: str = DEFA
     return []
 
 
+def _date(cell: str, today: _dt.date) -> Optional[_dt.date]:
+    """칸에서 처음 나오는 날짜. ``MM-DD`` 는 ``today`` 와 가장 가까운 해(작년 · 올해 · 내년)로 읽는다 —
+    12월에 적은 «01-10» 은 내년 1월이다. 없거나 틀린 날짜면 None."""
+    m = DATE_RE.search(cell)
+    if not m:
+        return None
+    years = (int(m.group(1)),) if m.group(1) else (today.year - 1, today.year, today.year + 1)
+    cands = []
+    for y in years:
+        try:
+            cands.append(_dt.date(y, int(m.group(2)), int(m.group(3))))
+        except ValueError:
+            continue
+    return min(cands, key=lambda d: abs((d - today).days)) if cands else None
+
+
+def _table_rows(text: str, want: str) -> Optional[tuple[list[str], list[list[str]]]]:
+    """머리 칸 가운데 하나가 ``want`` 를 담은 첫 표의 (머리, 행). 칸이 모두 빈 행(틀의 빈 줄)은 뺀다. 표가 없으면 None."""
+    lines = mdtext.split_lines(text)
+    for i, line in mdtext.unfenced(lines):
+        if not line.lstrip().startswith("|") or i + 1 >= len(lines):
+            continue
+        head = _cells(line)
+        if any(want in h for h in head) and re.fullmatch(r"\|?[-| :]+\|?", lines[i + 1].strip()):
+            rows: list[list[str]] = []
+            for row in lines[i + 2:]:
+                if not row.lstrip().startswith("|"):
+                    break
+                c = _cells(row) + [""] * len(head)
+                if any(x.strip() for x in c):
+                    rows.append(c[:len(head)])
+            return head, rows
+    return None
+
+
+def _col(head: list[str], *words: str) -> Optional[int]:
+    """머리에서 ``words`` 가운데 하나로 시작하는 첫 칸."""
+    return next((k for k, h in enumerate(head) if h.replace("*", "").strip().startswith(words)), None)
+
+
+def schedule_late(plan_text: str, today: _dt.date) -> list[tuple[str, int]]:
+    """일정 표에서 «실제» 칸이 비었는데 목표일이 오늘보다 앞인 행의 (단계, 지난 날 수).
+
+    «실제» 칸이 없는 표는 끝난 행을 가를 근거가 없어 판정하지 않는다. 단계는 «단계» · «Phase» 칸(없으면 첫 칸)이다.
+    """
+    t = _table_rows(plan_text, "목표일")
+    if t is None:
+        return []
+    head, rows = t
+    it, ia = _col(head, "목표일"), _col(head, "실제")
+    if it is None or ia is None:
+        return []
+    ist = next((k for k in (_col(head, "단계"), _col(head, "Phase")) if k is not None), 0)
+    out: list[tuple[str, int]] = []
+    for c in rows:
+        d = _date(c[it], today)
+        if d is not None and d < today and not c[ia].strip():
+            out.append((c[ist].replace("**", "").strip(), (today - d).days))
+    return out
+
+
+def pending_waits(plan_text: str, today: _dt.date) -> Optional[tuple[int, str]]:
+    """바깥 대기 표에서 «처리» 칸이 빈 행 수와 가장 오래된 요청(«날짜 «무엇»»). 표가 없으면 None."""
+    t = _table_rows(plan_text, "막는 단계")
+    if t is None:
+        return None
+    head, rows = t
+    idone, iask = _col(head, "처리"), _col(head, "요청")
+    open_rows = [c for c in rows if idone is None or not c[idone].strip()]
+    dated = [(d, c[0]) for c in open_rows if iask is not None and (d := _date(c[iask], today)) is not None]
+    oldest = min(dated) if dated else None
+    return len(open_rows), (f"{oldest[0].isoformat()} «{oldest[1][:30]}»" if oldest else "")
+
+
 @dataclass(frozen=True)
 class Status:
     rows: tuple[PhaseRow, ...]
@@ -66,6 +149,9 @@ class Status:
     prompt_section: Optional[bool]
     notes: tuple[str, ...]
     infos: tuple[str, ...] = ()
+    verdict: Optional[str] = None                       # 인수인계 맨 위 항목의 판정 값(없으면 None)
+    late: tuple[tuple[str, int], ...] = ()              # 일정 표 — 목표일이 지난 (단계, 날 수)
+    waits: Optional[tuple[int, str]] = None             # 바깥 대기 표 — (처리 전 행 수, 가장 오래된 요청)
 
 
 def _read(path: str) -> tuple[Optional[str], str]:
@@ -79,7 +165,9 @@ def _read(path: str) -> tuple[Optional[str], str]:
         return None, ""
 
 
-def collect(cfg: Config) -> Status:
+def collect(cfg: Config, today: Optional[_dt.date] = None) -> Status:
+    """한 셋의 상태. ``today`` 는 일정 판정의 오늘(시험에서 주입한다 · 없으면 오늘)."""
+    today = today or _dt.date.today()
     notes: list[str] = []
     plan, why = _read(cfg.path(cfg.master_plan)) if cfg.master_plan else (None, "")
     if plan is None:
@@ -93,7 +181,7 @@ def collect(cfg: Config) -> Status:
     if odd:
         infos.append(f"상태 칸에 «완료» 가 있는데 끝난 행으로 세지 않은 Phase {len(odd)}개: {' · '.join(odd[:3])} — "
                      "끝난 Phase 면 설정 done_regex 를 고친다")
-    top, ok = None, None
+    top, ok, verdict = None, None, None
     ho, why = _read(cfg.path(cfg.handover)) if cfg.handover else (None, "")
     if ho is None:
         notes.append(f"인수인계 문서를 읽지 못했다: {cfg.handover or '(설정 없음)'}{why}")
@@ -102,7 +190,8 @@ def collect(cfg: Config) -> Status:
             ents = handover.entries(ho)
             if ents:
                 top = f"{ents[0].id}. {ents[0].title}"
-                ok = handover.check(ho, None, cfg.handover_max_lines).ok
+                r = handover.check(ho, None, cfg.handover_max_lines)
+                ok, verdict = r.ok, r.verdict
             unread = handover.unread_heads(ho)
             if unread:
                 notes.append(f"인수인계: {handover.unread_warning(unread)}")
@@ -126,7 +215,32 @@ def collect(cfg: Config) -> Status:
         else:
             has_prompt = hit is not None
     return Status(rows=rows, next_phase=nxt, handover_top=top, handover_ok=ok, prompt_section=has_prompt, notes=tuple(notes),
-                  infos=tuple(infos))
+                  infos=tuple(infos), verdict=verdict, late=tuple(schedule_late(plan, today)) if plan else (),
+                  waits=pending_waits(plan, today) if plan else None)
+
+
+def collect_repo(cfg: Config) -> str:
+    """저장소 단위 한 줄 — 검증 장부의 마지막 검증 뒤 커밋 수(코드 커밋 수). 장부가 없으면 ℹ 안내.
+
+    읽지 못하면 그 까닭을 ⚠ 로 낸다(세션 시작 훅이 부르므로 예외를 내지 않는다 — 장부 · git 오류만 받는다).
+    """
+    try:
+        raw, text = ledger.read(cfg)
+        if raw is None:
+            return f"ℹ 검증 장부 없음({cfg.ledger}) — 독립 검증 뒤 `cld.py verify record` 가 만든다"
+        rs = ledger.rows(text)
+        if not rs:
+            return f"ℹ 검증 장부에 줄이 없다({cfg.ledger})"
+        s = ledger.since(cfg, rs[-1])
+    except (ledger.LedgerError, tree.TreeError) as e:
+        return f"⚠ 검증 장부: {e}"
+    where = f"직전 {s.row.id}({s.row.date} · ..{s.row.head})"
+    basis = "" if cfg.code_paths else " — code_paths 가 비어 장부 밖 전부"
+    if not s.descendant:                          # ship check 4 와 같은 판정: 코드 내용이 같으면 미검증 코드는 없다
+        if s.same_code:
+            return f"검증: HEAD 는 {where} 의 자손이 아니지만 코드 내용이 같다(미검증 코드 0{basis})"
+        return f"⚠ 검증: HEAD 가 {where} 의 자손이 아니고 코드 내용이 다르다{basis}"
+    return f"검증: {where} 뒤 커밋 {len(s.commits)}개(코드 {len(s.code)}개{basis})"
 
 
 def _phase_section_ids(doc_text: str) -> tuple[set[str], set[str]]:
@@ -186,7 +300,15 @@ def _body(cfg: Config, st: Status, short: bool) -> list[str]:
         out.append("  다음: 없음(모든 Phase 완료)")
     if st.handover_top:
         mark = "네 칸 OK" if st.handover_ok else "⚠ 네 칸 검사 실패 — `cld.py handover check`"
-        out.append(f"  인수인계 맨 위: {st.handover_top[:90]} · {mark}")
+        verdict = f"판정 «{st.verdict}»" if st.verdict else "판정 줄 없음"
+        out.append(f"  인수인계 맨 위: {st.handover_top[:90]} · {mark} · {verdict}")
+    for stage, days in st.late[:LATE_SHOWN]:
+        out.append(f"  ⚠ 목표일 지남 {days}일: {stage[:60]}")
+    if len(st.late) > LATE_SHOWN:
+        out.append(f"  ⚠ 목표일 지남 외 {len(st.late) - LATE_SHOWN}개 — 마스터 플랜 일정 표")
+    if st.waits and st.waits[0]:
+        oldest = f" · 가장 오래된 요청 {st.waits[1]}" if st.waits[1] else ""
+        out.append(f"  ℹ 바깥 대기 {st.waits[0]}건(처리 전){oldest}")
     for n in st.notes:
         out.append(f"  ⚠ {n}")
     for n in st.infos:
@@ -196,20 +318,23 @@ def _body(cfg: Config, st: Status, short: bool) -> list[str]:
     return out
 
 
-HARNESS_LINE = "  하네스: python .cld/harness/cld.py [--set <셋>] <status|prompt|handover|gates|patch|tree|verify|doctor>"
+HARNESS_LINE = "  하네스: python .cld/harness/cld.py [--set <셋>] <status|prompt|handover|check|ship|gates|patch|tree|verify|doctor>"
 
 
-def render(cfg: Config, st: Status, short: bool = False) -> str:
+def render(cfg: Config, st: Status, short: bool = False, repo: Optional[str] = None) -> str:
+    """한 셋의 상태. ``repo`` 는 ``collect_repo`` 의 저장소 단위 줄(없으면 내지 않는다)."""
     out = [f"[closed-loop-dev] {cfg.project} — 폐루프 상태", *_body(cfg, st, short)]
+    if repo:
+        out.append(f"  {repo}")
     if not short:
         out.append(HARNESS_LINE)
     return "\n".join(out)
 
 
-def render_all(cfg: Config, pairs: list[tuple[Config, Status]], short: bool = False) -> str:
-    """셋 묶음을 잇는다. 설정에 셋이 하나뿐이면 ``render`` 와 같다(옛 출력)."""
+def render_all(cfg: Config, pairs: list[tuple[Config, Status]], short: bool = False, repo: Optional[str] = None) -> str:
+    """셋 묶음을 잇는다. 설정에 셋이 하나뿐이면 ``render`` 와 같다(옛 출력). ``repo`` 는 셋 묶음 뒤에 한 번 낸다."""
     if len(cfg.docsets) <= 1 and len(pairs) == 1:
-        return render(pairs[0][0], pairs[0][1], short)
+        return render(pairs[0][0], pairs[0][1], short, repo)
     out = [f"[closed-loop-dev] {cfg.project} — 폐루프 상태"]
     if not pairs:
         out.append("  ⚠ 활성 문서 셋이 없다 — 셋을 보려면 `cld.py --set <이름> status`. 있는 셋: "
@@ -220,6 +345,8 @@ def render_all(cfg: Config, pairs: list[tuple[Config, Status]], short: bool = Fa
         tag += "" if ds.active else " (비활성)"
         out.append(f"  ■ 문서 셋 {ds.name}{tag}")
         out += ["  " + line for line in _body(view, st, short)]
+    if repo:
+        out.append(f"  {repo}")
     if not short:
         out.append(HARNESS_LINE)
     return "\n".join(out)
