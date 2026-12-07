@@ -75,9 +75,23 @@ python "<closed-loop-dev>/scripts/install.py" --target <저장소> --name "<프�
 | 넣는 곳 | 무엇 |
 |---|---|
 | `.claude/skills/cld-*` · `.claude/agents/cld-*.md` | 스킬 · 에이전트(플러그인과 같은 파일) |
-| `.claude/settings.json` | 훅 셋을 합친다(있는 설정 보존 · `.cldbak` 백업 · 다시 돌려도 한 번만 · 옛 판이 깐 matcher 는 새 판으로 고친다) |
+| `.claude/settings.json` | 훅 셋을 합친다(있는 설정 보존 · `.cldbak` 백업 · 다시 돌려도 한 번만 · 옛 판이 깐 matcher 는 새 판으로 고친다 · 남의 훅과 한 묶음이면 cld 훅만 새 묶음으로 뗀다) |
 | `.cursor/rules/cld-*.mdc` | `--cursor` 일 때 — 규칙은 항상 적용, 스킬은 요청 시 |
 | 나머지 | A 의 `init` 과 같다 |
+
+다시 돌리면(설정이 이미 있으면) 판 올리기로 본다. 문서 틀 · tasks · 규칙 · 설정은 다시 깔지 않는다. 하네스 사본(`.cld/harness`)은 판이 이 도구보다 낮을 때만 올린다. 있는 스킬 · 에이전트 사본은 덮지 않고, 원본과 다른 사본 수만 알린다.
+
+### 판 올리기 — 이미 깐 저장소
+
+```
+python "<새 closed-loop-dev>/harness/cld.py" --root <저장소> doctor                      # 무엇이 낡았나(읽기만)
+python "<새 closed-loop-dev>/harness/cld.py" init --target <저장소> --upgrade-harness --upgrade-copies [--force-rules]
+```
+
+- `doctor` 는 하네스 판 · 복사본(스킬 · 에이전트) · 규칙 · 훅 matcher · 문서 셋 · Python 을 표로 낸다. 줄 끝 차이는 무시한다.
+- `--upgrade-copies` 는 원본과 다른 스킬 · 에이전트 사본만 바꾸고 `<파일>.cldbak` 을 남긴다(다른 내용의 백업이 이미 있으면 `.cldbak.2` …). 사본이 깔린 저장소면 빠진 사본 파일과 빠진 사건의 cld 훅도 더한다. 옛 판이 깐 훅 matcher 는 고치고, 사용자가 바꾼 matcher 는 두므로 손으로 고친다. 규칙은 손으로 고친 흔적이 흔하므로 `--force-rules` 를 줄 때만 바꾼다.
+- 둘 다 도구(플러그인 · 클론)의 `harness/cld.py` 로 돈다. 대상 저장소의 `.cld/harness` 사본에는 원본(skills · agents · rules)이 없다. 대상 사본이 도구보다 새 판이면 `init --upgrade-*` 는 거부한다(낡은 도구로 내리지 않는다).
+- 설정은 자동으로 고치지 않는다. 문서 셋을 더하려면 `[docsets.<이름>]` 을 손으로 적는다(아래 «설정»).
 
 ### C. 기존 문서가 있는 저장소(도입)
 
@@ -115,14 +129,37 @@ Python 3.11+ 표준 라이브러리만 쓴다. 대상 저장소에서 `python .c
 
 | 명령 | 하는 일 |
 |---|---|
-| `status [--short]` | Phase 표(완료 · 다음) · 인수인계 맨 위 항목 · 다음 Phase 의 프롬프트 절 유무 |
-| `prompt build <id> [--mode 🔴\|🟡\|🟢] [--out f]` | 머리 + 공통 블록 + Phase 블록(+ 🔴 · 🟡 면 다중 에이전트 블록). 머리 열 줄 초과 · 🟢/🟡 의 울트라코드 낱말 · 블록 누락을 막는다. 머리 첫 줄의 모드 이모지가 고른 모드와 다르면 첫 줄을 고른 모드로 맞추고 알린다 |
-| `handover new --phase <id> --title <t>` · `handover check [--phase id]` | 맨 위에 네 칸 틀 · 네 칸 유무 · 순서 · 빈 칸 · 자리표시 · 길이 |
+| `--set <셋>` (명령 앞) | 문서 셋을 고른다. `status` · `prompt` · `handover` 가 쓴다. 없으면 기본 셋(`[docs]`) — `status` 는 활성 셋 전부 |
+| `status [--short]` | 셋마다 Phase 표(완료 · 다음) · 인수인계 맨 위 항목 · 다음 Phase 의 프롬프트 절 유무 · 못 읽는 머리 |
+| `prompt build <id> [--mode 🔴\|🟡\|🟢] [--out f]` | 머리 + 공통 블록 + Phase 블록(+ 🔴 · 🟡 면 다중 에이전트 블록). 머리 열 줄 초과 · 🟢/🟡 의 울트라코드 낱말 · 블록 누락을 막는다. 머리 첫 줄의 모드 이모지가 고른 모드와 다르면 첫 줄을 고른 모드로 맞추고 알린다. 기본 셋이 아니면 기본 머리에 셋 안내 줄을 넣는다 |
+| `handover new --phase <id> --title <t>` · `handover check [--phase id]` | 맨 위에 네 칸 틀 · 네 칸 유무 · 순서 · 빈 칸 · 자리표시 · 길이 · 못 읽는 머리. 커밋 단계는 `--phase "P4 C2"` |
+| `doctor` | 설치 진단(읽기만) — 하네스 판 · 복사본 · 규칙 · 훅 matcher · 문서 셋 · Python. 설정을 읽으면 경고가 있어도 exit 0. 도구의 `cld.py` 로 돈다 |
+| `init --target <저장소> --upgrade-harness` · `--upgrade-copies [--force-rules]` | 하네스 사본 · 스킬 · 에이전트 사본 · 훅 matcher(· 규칙)를 새 판으로(`.cldbak` 백업). 도구의 `cld.py` 로 돈다. 대상 사본이 도구보다 새 판이면 거부한다 |
 | `gates list` · `gates run [--out d] [--only a,b]` | `[[gates]]` 를 group 순서로(같은 group 은 동시) · 로그 · `summary.txt` · 하나라도 실패면 exit 1 |
 | `patch <spec.json> [--check]` | 정확한 자리 치환 — 자리는 정확히 N번 · 줄 끝(CRLF · LF) 보존 · 전부 또는 전무 |
 | `tree <rev> --out d [--subst T:]` | 커밋을 깨끗한 트리로(`git archive` · 추적 파일만) · Windows 긴 경로면 짧은 드라이브 |
 | `verify scope <base> <head> [--out f]` | 커밋 · 바뀐 파일 · 제안 관점 · 에이전트 공통 규칙 문장 |
 | `hook session-start\|pre-bash\|stop` | 훅 진입점(stdin JSON). 설정이 없는 저장소에서는 아무것도 하지 않는다 |
+
+문서 셋을 둘 이상 둔 설정의 예:
+
+```toml
+[docs]                    # 기본 셋(옛 형식 그대로) + 저장소 공통
+name = "jobchange"
+master_plan = "docs/PLN-a.md"
+session_prompts = "docs/GDE-a_prompts.md"
+handover = "docs/GDE-a_handover.md"
+tasks_dir = "tasks"
+changelog = "CHANGELOG.md"
+active = false            # 끝난 셋
+
+[docsets.autocal]
+master_plan = "docs/PLN-b.md"
+session_prompts = "docs/GDE-b_prompts.md"
+handover = "C:/notes/b_handover.md"   # 저장소 밖 문서도 된다
+```
+
+`cld.py status` 는 활성 셋(`autocal`)을, `cld.py --set jobchange status` 는 그 셋을 보인다.
 
 `patch` 스펙:
 
@@ -132,20 +169,21 @@ Python 3.11+ 표준 라이브러리만 쓴다. 대상 저장소에서 `python .c
 
 ## 문서 형식의 약속
 
-- 절은 `## <id>. <제목>` 이다. id 는 공백 · 마침표가 없는 토큰(`P1` · `7E` · `4M-C1`).
-- 세션 프롬프트의 조각은 정보 문자열 붙은 울타리 블록이다: `cld-common`(하나) · `cld-multi`(하나) · Phase 절 안의 `cld-head`(선택) · `cld-body`. 모드는 Phase 절의 `권고 모드: 🔴|🟡|🟢` 한 줄이다.
-- 인수인계 새 항목은 `<!-- cld:handover-insert -->` 표식 바로 아래(맨 위)에 들어간다.
-- 마스터 플랜 Phase 표는 머리에 `Phase` 와 `상태` 열이 있는 첫 표다. 상태의 첫 낱말이 `완료` 면 끝난 행이다.
+- 절은 `## <id>. <제목>` 이다. id 는 공백 · 마침표가 없는 토큰(`P1` · `7E` · `4M-C1`)이다. 커밋 단계는 토큰 뒤에 빈칸과 `C<숫자><영숫자>` 를 붙인다(`## P4 C2.` · `## P5 C1b.` — id 는 `P4 C2`). id 는 빈칸 하나로 정규화해 비교한다.
+- 세션 프롬프트의 조각은 정보 문자열 붙은 울타리 블록이다: `cld-common`(하나) · `cld-multi`(하나) · Phase 절 안의 `cld-head`(선택) · `cld-body`. Phase 절은 `cld-body` 를 가진 절이다(그래서 Phase `0` · `1` 이 틀의 `## 0.` · `## 1.` 절과 부딪치지 않는다). 모드는 Phase 절의 `권고 모드: 🔴|🟡|🟢` 한 줄이다.
+- 인수인계 새 항목은 `<!-- cld:handover-insert -->` 표식 바로 아래(맨 위)에 들어간다. 커밋 단계마다 항목 하나를 두고, 같은 커밋 단계를 다시 하면 그 항목을 고친다. 표식 뒤의 `## ` 머리 가운데 id 를 읽지 못한 것(`## 변경 이력` 빼고)은 `status` · `handover check` 가 경고한다.
+- 마스터 플랜 Phase 표는 머리에 `Phase` 와 `상태` 열이 있는 첫 표다. 상태 칸(볼드 뗌)이 `done_regex`(기본: 첫 낱말이 `완료`)에 맞으면 끝난 행이다. «완료» 가 있는데 끝난 행으로 세지 않은 행은 `status` 가 ℹ 로 알린다.
 
 ## 설정 `.cld/config.toml`
 
 | 표 | 키 | 뜻 |
 |---|---|---|
-| `[docs]` | `master_plan` · `session_prompts` · `handover` · `tasks_dir` · `changelog` | 문서 경로(저장소 루트 기준) |
-| `[plan]` | `state_column`(«상태») | Phase 표에서 상태를 읽는 열 |
+| `[docs]` | `master_plan` · `session_prompts` · `handover` · `tasks_dir` · `changelog` · `name`(«main») · `active`(true) | 기본 문서 셋과 저장소 공통 경로. 경로는 저장소 루트 기준 상대 경로이거나 절대 경로(저장소 밖 문서)다 |
+| `[docsets.<이름>]` | `master_plan` · `session_prompts` · `handover`(필수) · `state_column` · `done_regex` · `active` | 더 두는 문서 셋. `tasks_dir` · `changelog` 는 두지 않는다(저장소 공통). 끝난 셋은 `active = false`. 셋 이름(과 `[docs] name`)은 글자 · 숫자 · `_` 로 시작하고 `.` · `-` 를 섞는 낱말이다(한글 가능 · 빈칸 없음) |
+| `[plan]` | `state_column`(«상태») · `done_regex`(`^\W*(완료\|done\|✅)`) | Phase 표에서 상태를 읽는 열 · 끝난 행 판정(대소문자 무시 · 칸 어디든 search) |
 | `[prompt]` | `header_max_lines`(10) · `ultracode_keyword` | 머리 상한 · 🔴 에만 들어가는 낱말 |
 | `[handover]` | `max_section_lines`(80) | 항목 권고 상한(넘으면 경고) |
-| `[guard]` | `git_write`(true) · `extra_deny`(정규식 목록) | PreToolUse 가드 |
+| `[guard]` | `git_write`(true · 참 · 거짓만) · `extra_deny`(정규식 목록) | PreToolUse 가드 |
 | `[hooks]` | `session_start` · `stop_reminder` · `code_paths` | 훅 켜고 끄기 · «코드» 경로 |
 | `[verify]` | `heavy_processes` · `required_lenses` · `[verify.lenses]`(glob = 관점) | 에이전트 금지 프로세스 · 늘 내는 필수 관점(기본 셋 · `[]` 면 끈다) · 관점 제안(필수 + glob 적중, 적중이 없으면 필수 + 기본 넷) |
 | `[[gates]]` | `name` · `cmd`(인자 목록) · `group` · `expect`(정규식) · `timeout` · `cwd` · `env` | 게이트 |
@@ -153,7 +191,8 @@ Python 3.11+ 표준 라이브러리만 쓴다. 대상 저장소에서 `python .c
 ## 한계 · 주의
 
 - **git 가드는 실수 방지 가드레일이지 보안 경계가 아니다.** 명령 문자열을 토큰으로 볼 뿐이다. `bash -c` · `pwsh -Command` · `cmd /c` · `Invoke-Expression` 의 인자는 다시 보지만, `python -c` 나 스크립트 파일로 부르면 지나간다. 규칙(`cld-git.md`)이 우선이다. 여러 줄 명령은 명령 전체와 함께 줄마다 본다. 그래서 heredoc · here-string · 따옴표 안 여러 줄 글의 줄이 git 쓰기로 시작하면 거부될 수 있다(닫히는 쪽으로 틀린다). 그런 글은 Write 도구로 쓴다.
-- `.cld/config.toml` 이 깨지면 하네스 명령은 멈추고(exit 2), git 가드는 기본 규칙(`git_write = true` · `extra_deny` 없음)으로 돈다. 세션 시작 훅이 그 오류를 알린다. UTF-8 이 아닌 파일(Windows PowerShell 5.1 의 `Set-Content` · `Out-File` 기본값)도 깨진 설정이다.
+- `.cld/config.toml` 이 깨지면 하네스 명령은 멈추고(exit 2), git 가드는 기본 규칙(`git_write = true` · `extra_deny` 없음)으로 돈다. 세션 시작 훅이 그 오류를 알린다. UTF-8 이 아닌 파일(Windows PowerShell 5.1 의 `Set-Content` · `Out-File` 기본값)과 `git_write` 의 참 · 거짓이 아닌 값(`""` · `0`)도 깨진 설정이다.
+- 문서 셋이 여럿이면 세션 시작 훅은 활성 셋을 모두 보이고 4,000자에서 자른다. 멈출 때 훅은 활성 셋의 인수인계 가운데 하나라도 바뀌었으면 알리지 않는다. 저장소 밖 인수인계는 git 이 보지 못하므로 mtime 으로 본다(바뀐 코드 파일 가운데 가장 이른 mtime 보다 뒤면 고쳤다).
 - 훅은 `python` 을 부른다. PATH 에 Python 3.11+ 가 없으면 훅이 실패하고(막지 않는 오류) 가드가 열린다. Windows 에서 훅은 Git Bash 로 돈다.
 - 하네스는 문서 형식의 약속에 기댄다. 형식을 바꾸면 `templates/` 와 `harness/cldlib/mdtext.py` 를 함께 고친다.
 - 스킬 · 규칙은 한국어다.

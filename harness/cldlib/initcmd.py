@@ -49,8 +49,10 @@ def slugify(name: str) -> str:
 def plan(name: str, slug: str, date8: str, docs_dir: str, writing_rule: bool, adopt: Optional[Adopt] = None,
          rules: Optional[list[str]] = None) -> tuple[list[Planned], dict]:
     if adopt is not None:
-        names = {"MASTER_PLAN": adopt.master_plan, "SESSION_PROMPTS": adopt.session_prompts, "HANDOVER": adopt.handover,
-                 "TASKS_DIR": adopt.tasks_dir, "CHANGELOG": adopt.changelog, "PLAN_STATE_COLUMN": adopt.state_column}
+        # 경로는 TOML 기본 문자열에 들어간다 — Windows 의 \ 는 이스케이프로 읽혀 설정이 깨지므로 / 로 적는다(Windows 도 / 를 받는다)
+        names = {"MASTER_PLAN": adopt.master_plan.replace("\\", "/"), "SESSION_PROMPTS": adopt.session_prompts.replace("\\", "/"),
+                 "HANDOVER": adopt.handover.replace("\\", "/"), "TASKS_DIR": adopt.tasks_dir.replace("\\", "/"),
+                 "CHANGELOG": adopt.changelog.replace("\\", "/"), "PLAN_STATE_COLUMN": adopt.state_column}
     else:
         names = {
         "MASTER_PLAN": f"{docs_dir}/PLN-{slug}_master_plan-{date8}.md",

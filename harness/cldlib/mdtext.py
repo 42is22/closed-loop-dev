@@ -3,8 +3,11 @@
 
 문서 형식의 약속(templates/ 가 SSOT):
     - 절은 ``## <id>. <제목>`` 이다. id 는 공백 · 마침표가 없는 토큰이다(예: ``P1`` · ``7E`` · ``4M-C1``).
+      커밋 단계는 토큰 뒤에 빈칸과 ``C<숫자><영숫자>`` 를 붙인다(예: ``## P4 C2.`` · ``## P5 C1b.`` — id 는 ``P4 C2``).
+      id 는 빈칸 하나로 정규화해 비교한다(``norm_id``).
     - 세션 프롬프트 문서의 조각은 정보 문자열이 붙은 울타리 블록이다:
       ```cld-common``` · ```cld-multi``` · 각 Phase 절 안의 ```cld-head``` · ```cld-body```.
+      Phase 절은 ```cld-body``` 를 가진 절이다(틀의 ``## 0.`` · ``## 1.`` 절과 Phase ``0`` · ``1`` 을 가른다).
     - 권고 모드는 Phase 절 안의 ``권고 모드: 🔴|🟡|🟢`` 한 줄이다.
 """
 from __future__ import annotations
@@ -14,7 +17,7 @@ from dataclasses import dataclass
 from typing import Iterator, Optional
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
-SECTION_RE = re.compile(r"^##\s+(?P<id>[^\s.]+)\.\s+(?P<title>.*?)\s*$")
+SECTION_RE = re.compile(r"^##\s+(?P<id>[^\s.]+(?:\s+C\d+[0-9A-Za-z]*)?)\.\s+(?P<title>.*?)\s*$")
 FENCE_RE = re.compile(r"^(?P<fence>`{3,}|~{3,})\s*(?P<info>[^\s`]*)\s*$")
 MODE_RE = re.compile(r"권고\s*모드\s*[:：]\s*(🔴|🟡|🟢)")
 
@@ -33,6 +36,11 @@ class Section:
     title: str
     start: int
     end: int
+
+
+def norm_id(sid: str) -> str:
+    """절 id 를 빈칸 하나로 정규화한다(``P4  C2`` → ``P4 C2``)."""
+    return " ".join(sid.split())
 
 
 def split_lines(text: str) -> list[str]:
@@ -69,7 +77,7 @@ def sections(text: str) -> list[Section]:
     for i, line in unfenced(lines):
         if line.startswith("## "):
             sm = SECTION_RE.match(line)
-            heads.append((i, sm.group("id") if sm else "", sm.group("title") if sm else line[3:].strip()))
+            heads.append((i, norm_id(sm.group("id")) if sm else "", sm.group("title") if sm else line[3:].strip()))
     out: list[Section] = []
     for k, (i, sid, title) in enumerate(heads):
         end = heads[k + 1][0] if k + 1 < len(heads) else len(lines)
@@ -77,11 +85,22 @@ def sections(text: str) -> list[Section]:
     return out
 
 
-def find_section(text: str, sid: str) -> Section:
-    """id 가 ``sid`` 인 절 하나. 없거나 둘 이상이면 DocError."""
-    hits = [s for s in sections(text) if s.id == sid]
+def has_block(lines: list[str], section: Section, info: str) -> bool:
+    """절 안에 정보 문자열이 ``info`` 인 울타리 블록이 있는가. 닫히지 않은 울타리가 있으면 DocError."""
+    return any(i == info for i, _ in fenced_blocks(lines, section.start, section.end))
+
+
+def find_section(text: str, sid: str, with_block: Optional[str] = None) -> Section:
+    """id 가 ``sid`` 인 절 하나. 없거나 둘 이상이면 DocError.
+
+    ``with_block`` 을 주면 그 정보 문자열의 울타리 블록을 가진 절만 센다(Phase 절 = ``cld-body`` 를 가진 절).
+    """
+    want = norm_id(sid)
+    lines = split_lines(text)
+    hits = [s for s in sections(text) if s.id == want and (with_block is None or has_block(lines, s, with_block))]
     if len(hits) != 1:
-        raise DocError(f"절 `## {sid}. …` 이 {len(hits)}개다(1 이어야 한다)")
+        what = f" (```{with_block} 블록을 가진 절)" if with_block else ""
+        raise DocError(f"절 `## {want}. …`{what} 이 {len(hits)}개다(1 이어야 한다)")
     return hits[0]
 
 

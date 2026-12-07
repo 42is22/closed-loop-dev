@@ -4,6 +4,8 @@
 약속(templates/session-prompts.md):
     - 공통 블록 ```cld-common``` 과 다중 에이전트 블록 ```cld-multi``` 는 문서에 하나씩 있다.
     - Phase 절 ``## <id>. <제목>`` 안에 ``권고 모드: X`` 한 줄 · ```cld-head```(머리 — 선택) · ```cld-body```(본문)가 있다.
+      Phase 절은 ```cld-body``` 를 가진 절로 찾는다(틀의 ``## 0. 쓰는 법`` · ``## 1. 공통 블록`` 은 Phase 0 · 1 이 아니다).
+    - 기본 셋이 아닌 문서 셋이면 기본 머리 둘째 줄에 셋 안내를 넣는다. 사람이 쓴 머리에 셋 이름이 없으면 알리기만 한다.
     - 머리는 ``header_max_lines`` 줄 안쪽이다(구분선 포함).
     - 🔴 세션만 머리 첫 줄에 울트라코드 낱말을 둔다. 🟢 · 🟡 프롬프트 어디에도 그 낱말이 없어야 한다(낱말이 모드를 켠다).
     - 모드는 ``--mode`` 가 이기고, 없으면 ``권고 모드:`` 줄이다. 문서 머리 첫 줄의 첫 모드 이모지가 그 모드와 다르면
@@ -34,11 +36,12 @@ class Built:
     notes: tuple[str, ...] = ()       # 조립하며 바꾼 것(예: 머리 첫 줄의 모드) — 명령줄이 알린다
 
 
-def _default_head(project: str, sid: str, title: str, mode: str) -> str:
+def _default_head(project: str, sid: str, title: str, mode: str, set_name: Optional[str] = None) -> str:
     how = {"🔴": "모든 실질 작업을 워크플로로 돌린다(맨 끝 «다중 에이전트 운용»)",
            "🟡": "구현은 MAX 로 하고, 구현 뒤 검토에서만 워크플로를 한 번 돌린다(맨 끝 «다중 에이전트 운용»)",
            "🟢": "MAX 로 돈다(워크플로 없이)"}[mode]
-    return (f"{mode} 이번 세션 = {project} · {sid} — {title}. {how}.\n"
+    docset = (f"   문서 셋 {set_name}: 인수인계는 `cld.py --set {set_name} handover …` 로 다룬다.\n" if set_name else "")
+    return (f"{mode} 이번 세션 = {project} · {sid} — {title}. {how}.\n" + docset +
             f"   아래는 공통 블록 → {sid} 블록 순서다. 할 일은 {sid} 블록의 «■ 이번 세션» 절이다.\n")
 
 
@@ -60,10 +63,14 @@ def _retarget_first_line(first: str, old: str, new: str, keyword: str) -> str:
 
 
 def build(doc_text: str, sid: str, project: str, mode: Optional[str] = None, header_max_lines: int = 10,
-          keyword: str = "ultracode") -> Built:
-    """``doc_text``(세션 프롬프트 문서)에서 ``sid`` Phase 의 프롬프트를 만든다."""
+          keyword: str = "ultracode", set_name: Optional[str] = None) -> Built:
+    """``doc_text``(세션 프롬프트 문서)에서 ``sid`` Phase 의 프롬프트를 만든다.
+
+    ``set_name`` 은 기본 셋이 아닌 문서 셋의 이름이다(기본 셋이면 None).
+    """
+    sid = mdtext.norm_id(sid)
     try:
-        sec = mdtext.find_section(doc_text, sid)
+        sec = mdtext.find_section(doc_text, sid, with_block="cld-body")
         common = mdtext.block(doc_text, "cld-common")
         body = mdtext.block(doc_text, "cld-body", sec)
         head = mdtext.optional_block(doc_text, "cld-head", sec)
@@ -75,8 +82,10 @@ def build(doc_text: str, sid: str, project: str, mode: Optional[str] = None, hea
         raise PromptError(f"절 {sid} 에 «권고 모드: 🔴|🟡|🟢» 줄이 없고 --mode 도 없다")
     notes: list[str] = []
     if head is None:
-        head = _default_head(project, sid, sec.title, use)
+        head = _default_head(project, sid, sec.title, use, set_name)
     else:
+        if set_name and set_name not in head:
+            notes.append(f"머리(cld-head)에 문서 셋 이름 «{set_name}» 이 없다 — 받는 세션이 `cld.py --set {set_name}` 을 모를 수 있다")
         first, sep, rest = head.partition("\n")
         head_mode = _first_mode(first)
         if head_mode is not None and head_mode != use:

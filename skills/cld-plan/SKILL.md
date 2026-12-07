@@ -5,7 +5,7 @@ description: 폐루프의 계획 단계 — 마스터 플랜(목표 · 완료 �
 
 # 마스터 플랜과 Phase 나누기
 
-문서 경로는 `.cld/config.toml` 의 `[docs]` 다. 먼저 `python .cld/harness/cld.py status` 로 지금 상태를 본다.
+문서 경로는 `.cld/config.toml` 의 `[docs]`(기본 셋)와 `[docsets.<이름>]`(더 두는 셋)이다. 기본 셋이 아니면 명령에 `--set <이름>` 을 준다. 먼저 `python .cld/harness/cld.py status` 로 지금 상태를 본다.
 
 ## 1. 계획을 쓰기 전에
 

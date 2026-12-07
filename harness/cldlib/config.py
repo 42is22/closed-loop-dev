@@ -4,9 +4,14 @@
 설정은 대상 저장소 루트의 ``.cld/config.toml`` 하나다. 없으면 하네스 명령은 멈추고(ConfigError),
 훅은 조용히 아무것도 하지 않는다(설치하지 않은 저장소를 방해하지 않는다).
 파일이 있는데 읽지 못하면 하네스 명령은 멈추고, git 가드 훅만 기본 규칙(``GUARD_GIT_DEFAULT``)으로 돈다.
+
+문서 셋(마스터 플랜 · 세션 프롬프트 · 인수인계)은 ``[docs]``(기본 셋)와 ``[docsets.<이름>]``(더 두는 셋)이다.
+``tasks_dir`` · ``changelog`` 는 저장소 공통이라 ``[docs]`` 에만 둔다. 문서 경로는 저장소 루트 기준 상대 경로이거나
+절대 경로(저장소 밖 문서)다.
 """
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import tomllib
@@ -15,6 +20,10 @@ from typing import Optional
 
 CONFIG_REL = os.path.join(".cld", "config.toml")
 GUARD_GIT_DEFAULT = True      # guard.git_write 기본값. 설정을 못 읽을 때 git 가드도 이 값으로 돈다
+DEFAULT_SET_NAME = "main"     # [docs] name 기본값
+DEFAULT_DONE_REGEX = r"^\W*(완료|done|✅)"   # [plan] done_regex 기본값: 상태 칸(볼드 뗌)의 첫 낱말이 완료면 끝난 행
+DOCSET_KEYS = ("master_plan", "session_prompts", "handover", "state_column", "done_regex", "active")
+SET_NAME_RE = re.compile(r"\w[\w.-]*")   # 셋 이름: 글자 · 숫자 · _ 로 시작하고 . · - 를 섞는 낱말(한글 가능 · 빈칸 · | · 앞 - 를 막는다)
 # [verify] required_lenses 기본값: glob 적중과 무관하게 늘 내는 검증 관점. [] 를 주면 끈다(0.2.0 동작)
 DEFAULT_REQUIRED_LENSES = (
     "게이트가 타지 않는 입구 — 스위치 · 설정 조각 · 도구 인자 · 설치 · 배포 경로",
@@ -41,8 +50,26 @@ class Gate:
 
 
 @dataclass(frozen=True)
+class DocSet:
+    """문서 셋 하나. 경로는 설정에 적힌 그대로(저장소 루트 기준 상대 경로 또는 절대 경로)다."""
+
+    name: str
+    master_plan: str
+    session_prompts: str
+    handover: str
+    state_column: str         # 마스터 플랜 Phase 표에서 상태를 읽는 열
+    done_regex: str           # 상태 칸이 이 정규식에 맞으면 끝난 행(대소문자 무시 · search)
+    active: bool = True       # 끝난 셋은 false — status · 훅이 보지 않는다(--set 으로는 고를 수 있다)
+    default: bool = False     # [docs] 에서 온 기본 셋인가
+
+
+@dataclass(frozen=True)
 class Config:
-    """읽은 설정. 경로는 모두 저장소 루트 기준 상대 경로 그대로 둔다."""
+    """읽은 설정. 경로는 설정에 적힌 그대로(저장소 루트 기준 상대 경로 또는 절대 경로) 둔다.
+
+    ``master_plan`` · ``session_prompts`` · ``handover`` · ``plan_state_column`` · ``plan_done_regex`` 는
+    ``set_name`` 셋을 가리킨다. ``load`` 가 돌려주는 값은 기본 셋을 가리키고, 다른 셋은 ``using`` 으로 바꿔 본다.
+    """
 
     root: str
     project: str
@@ -65,10 +92,31 @@ class Config:
     gates: tuple[Gate, ...] = field(default_factory=tuple)
     plan_state_column: str = "상태"          # 마스터 플랜 Phase 표에서 상태를 읽는 열(기존 문서에 붙일 때 바꾼다)
     required_lenses: tuple[str, ...] = DEFAULT_REQUIRED_LENSES   # 늘 내는 검증 관점(빈 튜플이면 끈다)
+    plan_done_regex: str = DEFAULT_DONE_REGEX                    # 끝난 행 판정(셋마다 덮어쓴다)
+    set_name: str = DEFAULT_SET_NAME                             # 문서 필드가 가리키는 셋
+    docsets: tuple[DocSet, ...] = ()                             # 기본 셋이 맨 앞
 
     def path(self, rel: str) -> str:
-        """저장소 루트 기준 상대 경로를 절대 경로로."""
+        """저장소 루트 기준 상대 경로를 절대 경로로. 절대 경로(저장소 밖 문서)는 그대로 둔다."""
         return os.path.normpath(os.path.join(self.root, rel))
+
+    def docset(self, name: Optional[str] = None) -> DocSet:
+        """이름의 셋. 이름이 None 이면 기본 셋이다. 모르는 이름(빈 문자열 포함)이면 셋 이름 목록과 함께 ConfigError."""
+        if name is None:
+            return next(d for d in self.docsets if d.default)
+        for d in self.docsets:
+            if d.name == name:
+                return d
+        raise ConfigError(f"모르는 문서 셋: {name!r} — 있는 셋: {', '.join(d.name for d in self.docsets)}")
+
+    def active_sets(self) -> tuple[DocSet, ...]:
+        """활성 셋(기본 셋이 먼저)."""
+        return tuple(d for d in self.docsets if d.active)
+
+    def using(self, ds: DocSet) -> "Config":
+        """문서 필드가 ``ds`` 를 가리키는 설정. 나머지 값은 그대로다."""
+        return dataclasses.replace(self, master_plan=ds.master_plan, session_prompts=ds.session_prompts, handover=ds.handover,
+                                   plan_state_column=ds.state_column, plan_done_regex=ds.done_regex, set_name=ds.name)
 
 
 def find_root(start: str) -> Optional[str]:
@@ -133,10 +181,73 @@ def load(start: str = ".") -> Config:
         except (re.error, OverflowError, RecursionError) as e:   # 반복 수가 너무 큰 꼴 · 너무 깊은 중첩도 틀린 정규식이다
             raise ConfigError(f"guard.extra_deny 의 정규식이 틀렸다: pattern={pat!r} error={e} path={path}") from None
     required = _str_list(d, "verify.required_lenses", list(DEFAULT_REQUIRED_LENSES), path)
+    git_write = _get(d, "guard.git_write", GUARD_GIT_DEFAULT)
+    if not isinstance(git_write, bool):      # "" · [] · 0 을 거짓으로 읽으면 가드가 조용히 꺼진다(T-06)
+        raise ConfigError(f"guard.git_write 는 true 또는 false 여야 한다: value={git_write!r} path={path}")
     try:
-        return _build(d, root, gates_raw, lenses_raw, extra_deny, required)
+        cfg = _build(d, root, gates_raw, lenses_raw, extra_deny, required)
     except (TypeError, ValueError, AttributeError, OverflowError) as e:   # 값 꼴이 틀렸다(예: 정수 칸에 글자 · inf). 훅이 «설정 오류» 로 알 수 있게 바꾼다
         raise ConfigError(f"설정 값의 꼴이 틀렸다: path={path} error={e}") from None
+    return dataclasses.replace(cfg, docsets=_docsets(d, cfg, path))
+
+
+def _regex(pat: object, key: str, path: str) -> str:
+    """정규식 문자열 키를 읽고 컴파일해 본다. 틀리면 ConfigError."""
+    if not isinstance(pat, str):
+        raise ConfigError(f"{key} 는 정규식 문자열이어야 한다: value={pat!r} path={path}")
+    try:
+        re.compile(pat)
+    except (re.error, OverflowError, RecursionError) as e:
+        raise ConfigError(f"{key} 의 정규식이 틀렸다: pattern={pat!r} error={e} path={path}") from None
+    return pat
+
+
+def _docsets(d: dict, cfg: Config, path: str) -> tuple[DocSet, ...]:
+    """``[docs]``(기본 셋)와 ``[docsets.<이름>]`` 을 읽는다. 기본 셋이 맨 앞이다.
+
+    셋 이름은 ``SET_NAME_RE`` 낱말이다(``--set <이름>`` 과 프롬프트 안내 줄 · doctor 표에 그대로 들어간다).
+    """
+    name = _get(d, "docs.name", DEFAULT_SET_NAME)
+    active = _get(d, "docs.active", True)
+    if not isinstance(name, str) or not SET_NAME_RE.fullmatch(name) or not isinstance(active, bool):
+        raise ConfigError(f"[docs] name 은 글자 · 숫자 · _ 로 시작하는 낱말(. · - 섞기 가능 · 빈칸 없음), active 는 true · false 여야 한다: name={name!r} active={active!r} path={path}")
+    docs_t = d.get("docs", {})
+    if not isinstance(docs_t, dict):
+        raise ConfigError(f"[docs] 는 표여야 한다: path={path}")
+    sub = [k for k, v in docs_t.items() if isinstance(v, dict)]
+    if sub:                                  # [docs.x] · docs.docsets.x 꼴은 셋이 되지 않는다 — 조용히 버리지 않는다
+        raise ConfigError(f"[docs] 아래의 표 {sub} 는 쓰지 않는다 — 셋은 [docsets.<이름>] 표로 둔다: path={path}")
+    done = _regex(cfg.plan_done_regex, "plan.done_regex", path)
+    sets = [DocSet(name=name, master_plan=cfg.master_plan, session_prompts=cfg.session_prompts, handover=cfg.handover,
+                   state_column=cfg.plan_state_column, done_regex=done, active=active, default=True)]
+    raw = d.get("docsets", {})
+    if not isinstance(raw, dict):
+        raise ConfigError(f"[docsets] 는 [docsets.<이름>] 표여야 한다: path={path}")
+    for sname, t in raw.items():
+        where = f"[docsets.{sname}]"
+        if not isinstance(t, dict):
+            raise ConfigError(f"{where} 는 표여야 한다: path={path}")
+        if not SET_NAME_RE.fullmatch(sname):
+            raise ConfigError(f"{where} 의 이름은 글자 · 숫자 · _ 로 시작하는 낱말이어야 한다(. · - 섞기 가능 · 빈칸 없음 — `--set <이름>` 으로 고른다): name={sname!r} path={path}")
+        if any(s.name == sname for s in sets):
+            raise ConfigError(f"{where} 의 이름이 다른 셋과 겹친다(기본 셋 이름은 [docs] name · 기본 {DEFAULT_SET_NAME!r}): path={path}")
+        common = [k for k in ("tasks_dir", "changelog") if k in t]
+        if common:
+            raise ConfigError(f"{where} 에 {common} 를 둘 수 없다 — 저장소 공통이라 [docs] 에만 둔다: path={path}")
+        unknown = sorted(set(t) - set(DOCSET_KEYS))
+        if unknown:
+            raise ConfigError(f"{where} 에 모르는 키 {unknown} — 쓸 수 있는 키: {', '.join(DOCSET_KEYS)} path={path}")
+        docs = {k: t.get(k) for k in ("master_plan", "session_prompts", "handover")}
+        bad = [k for k, v in docs.items() if not isinstance(v, str) or not v.strip()]
+        if bad:
+            raise ConfigError(f"{where} 에 문서 경로 {bad} 가 없다(비지 않은 문자열): path={path}")
+        col = t.get("state_column", cfg.plan_state_column)
+        on = t.get("active", True)
+        if not isinstance(col, str) or not isinstance(on, bool):
+            raise ConfigError(f"{where} state_column 은 문자열, active 는 true · false 여야 한다: state_column={col!r} active={on!r} path={path}")
+        sets.append(DocSet(name=sname, state_column=col, done_regex=_regex(t.get("done_regex", done), f"{where} done_regex", path),
+                           active=on, **docs))
+    return tuple(sets)
 
 
 def _str_list(d: dict, dotted: str, default: list[str], path: str) -> list[str]:
@@ -161,7 +272,7 @@ def _build(d: dict, root: str, gates_raw: list, lenses_raw: dict, extra_deny: li
         header_max_lines=int(_get(d, "prompt.header_max_lines", 10)),
         ultracode_keyword=str(_get(d, "prompt.ultracode_keyword", "ultracode")),
         handover_max_lines=int(_get(d, "handover.max_section_lines", 80)),
-        guard_git=bool(_get(d, "guard.git_write", GUARD_GIT_DEFAULT)),
+        guard_git=_get(d, "guard.git_write", GUARD_GIT_DEFAULT),
         guard_extra_deny=tuple(extra_deny),
         hook_session_start=bool(_get(d, "hooks.session_start", True)),
         hook_stop_reminder=bool(_get(d, "hooks.stop_reminder", True)),
@@ -171,4 +282,6 @@ def _build(d: dict, root: str, gates_raw: list, lenses_raw: dict, extra_deny: li
         gates=tuple(_gate(g, i) for i, g in enumerate(gates_raw, 1)),
         plan_state_column=str(_get(d, "plan.state_column", "상태")),
         required_lenses=tuple(required),
+        plan_done_regex=_get(d, "plan.done_regex", DEFAULT_DONE_REGEX),
+        set_name=str(_get(d, "docs.name", DEFAULT_SET_NAME)),
     )

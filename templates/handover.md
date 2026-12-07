@@ -28,7 +28,7 @@ Phase 를 세션 하나씩 나눠 진행한다. **세션은 기억을 물려받�
 
 ## 1. 쓰는 법
 
-**구현 세션**은 커밋과 같은 변경에서 항목 하나를 맨 위에 넣는다(`python .cld/harness/cld.py handover new --phase <id> --title <제목>` → 채우기 → `handover check`). 최신이 위다. 같은 Phase 의 다음 커밋은 그 항목을 고친다.
+**구현 세션**은 커밋과 같은 변경에서 항목 하나를 맨 위에 넣는다(`python .cld/harness/cld.py handover new --phase <id> --title <제목>` → 채우기 → `handover check`). 최신이 위다. 커밋 단계마다 항목 하나를 둔다(`## P4 C2.` — `--phase "P4 C2"`). 같은 커밋 단계를 다시 하면 그 항목을 고친다.
 
 네 칸만 채운다. 빈 칸은 «없음» 이라고 적는다.
 

@@ -14,7 +14,7 @@ argument-hint: "new <Phase> <제목> | check [Phase]"
 python .cld/harness/cld.py handover new --phase <id> --title "<제목>"
 ```
 
-표식(`<!-- cld:handover-insert -->`) 바로 아래 = 맨 위에 틀이 들어간다. 자리표시(`{{…}}`)를 모두 채운다. 같은 Phase 의 다음 커밋은 새 항목을 만들지 않고 그 항목을 고친다.
+표식(`<!-- cld:handover-insert -->`) 바로 아래 = 맨 위에 틀이 들어간다. 자리표시(`{{…}}`)를 모두 채운다. 커밋 단계마다 항목 하나를 둔다(`--phase "P4 C2"` → `## P4 C2.`). 같은 커밋 단계를 다시 하면 새 항목을 만들지 않고 그 항목을 고친다.
 
 | 칸 | 적는 것 | 적지 않는 것 |
 |---|---|---|

@@ -9,12 +9,12 @@ from pathlib import Path
 import sys
 import tempfile
 
-from . import __version__
+from . import __version__, copies, doctor
 from . import config as cfgmod
 from . import gates as gatesmod
 from . import handover as homod
 from . import hooks as hookmod
-from . import initcmd, patch, prompt, status, tree, verify
+from . import initcmd, mdtext, patch, prompt, status, tree, verify
 
 
 def _utf8_stdout() -> None:
@@ -26,8 +26,11 @@ def _utf8_stdout() -> None:
 
 
 def _read(path: str) -> str:
-    with open(path, encoding="utf-8") as f:
-        return f.read()
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except UnicodeDecodeError as e:
+        raise ValueError(f"문서가 UTF-8 이 아니다: path={path} error={e}") from None
 
 
 def _write_keep_eol(path: str, text_lf: str, original_raw: bytes) -> None:
@@ -39,7 +42,49 @@ def _write_keep_eol(path: str, text_lf: str, original_raw: bytes) -> None:
     os.replace(tmp, path)
 
 
+def _refuse_downgrade(target: str) -> bool:
+    """대상의 하네스 사본이 이 도구보다 새 판이면 알리고 참(갱신하지 않는다 — 낡은 도구로 내리지 않는다)."""
+    have = copies.harness_version(os.path.join(os.path.abspath(target), ".cld", "harness"))
+    k_have, k_run = copies.version_key(have), copies.version_key(__version__)
+    if k_have is not None and k_run is not None and k_have > k_run:
+        print(f"대상의 하네스 사본({have})이 이 도구({__version__})보다 새것이다 — 낮추지 않는다. 새 판의 cld.py 로 돈다",
+              file=sys.stderr)
+        return True
+    return False
+
+
 def cmd_init(a) -> int:
+    if (a.upgrade_copies or a.upgrade_harness) and _refuse_downgrade(a.target):
+        return 2
+    here = os.path.normcase(os.path.abspath(os.path.join(initcmd.TOOL_ROOT, "harness")))
+    if a.upgrade_harness and here == os.path.normcase(os.path.abspath(os.path.join(a.target, ".cld", "harness"))):
+        print("대상의 하네스 사본(.cld/harness/cld.py)으로 그 사본을 갱신할 수 없다 — 새 판 도구(플러그인 · 클론)의 harness/cld.py 로 돈다",
+              file=sys.stderr)
+        return 2
+    if a.upgrade_copies:
+        if a.adopt:
+            print("--upgrade-copies 는 --adopt 와 함께 쓰지 않는다(이미 깐 저장소의 사본만 갱신한다)", file=sys.stderr)
+            return 2
+        if not copies.has_sources():      # 대상 사본으로 돌면 원본이 없다 — 하네스를 제 위에 베끼기 전에 멈춘다
+            raise copies.SourceError(f"원본(skills · agents · rules · hooks)이 없다: {copies.TOOL_ROOT} — 도구(플러그인 · 클론)의 "
+                                     "harness/cld.py 로 돈다")
+        cfg = cfgmod.load(a.target)       # 규칙을 지금 설정 값으로 렌더한다 — 설정이 없으면 먼저 init
+        if os.path.normcase(cfg.root) != os.path.normcase(os.path.abspath(a.target)):   # 위 폴더의 설정을 잡지 않는다
+            print(f"대상({os.path.abspath(a.target)})에 .cld/config.toml 이 없다(찾은 설정은 {cfg.root}) — 먼저 init", file=sys.stderr)
+            return 2
+        copies.check_settings(cfg.root)  # settings.json 을 못 읽으면 하네스 · 사본을 바꾸기 전에 멈춘다
+        res = []
+        if a.upgrade_harness:
+            res += initcmd.run(a.target, cfg.project, upgrade_harness=True, dry_run=a.dry_run)
+        res += copies.upgrade(cfg, a.force_rules, a.dry_run)
+        for dst, what in res:
+            print(f"  {what:<32} {dst}")
+        print("(dry-run — 아무것도 쓰지 않았다)" if a.dry_run else
+              "사본을 갱신했다. 바꾼 파일의 옛 판은 위 «백업» 이름의 파일이다. 확인은 `doctor`.")
+        return 0
+    if a.force_rules:
+        print("--force-rules 는 --upgrade-copies 와 함께 쓴다", file=sys.stderr)
+        return 2
     adopt = None
     if a.adopt:
         if not (a.master_plan and a.session_prompts and a.handover):
@@ -64,14 +109,26 @@ def cmd_init(a) -> int:
 
 def cmd_status(a) -> int:
     cfg = cfgmod.load(a.root)
-    print(status.render(cfg, status.collect(cfg), short=a.short))
+    print(status.render_all(cfg, status.collect_all(cfg, a.docset), short=a.short))
     return 0
 
 
-def cmd_prompt(a) -> int:
+def _view(a) -> tuple[cfgmod.Config, cfgmod.DocSet]:
+    """``--set`` 이 고른 셋(없으면 기본 셋)을 가리키는 설정과 그 셋."""
     cfg = cfgmod.load(a.root)
+    ds = cfg.docset(a.docset)
+    if not a.docset and not ds.active:     # 끝난 기본 셋에 모르고 쓰지 않게 한다(고른 것은 막지 않는다)
+        others = ", ".join(d.name for d in cfg.active_sets()) or "없음"
+        print(f"⚠ 기본 문서 셋 «{ds.name}» 은 비활성이다(active = false). 다른 셋이면 `--set <이름>` — 활성 셋: {others}",
+              file=sys.stderr)
+    return cfg.using(ds), ds
+
+
+def cmd_prompt(a) -> int:
+    cfg, ds = _view(a)
     doc = _read(cfg.path(cfg.session_prompts))
-    b = prompt.build(doc, a.phase, cfg.project, a.mode, cfg.header_max_lines, cfg.ultracode_keyword)
+    b = prompt.build(doc, a.phase, cfg.project, a.mode, cfg.header_max_lines, cfg.ultracode_keyword,
+                     None if ds.default else ds.name)
     for n in b.notes:
         print(f"⚠ {n}", file=sys.stderr)          # 표준 출력은 프롬프트 본문이라 알림은 stderr 로 낸다
     if a.out:
@@ -84,17 +141,20 @@ def cmd_prompt(a) -> int:
 
 
 def cmd_handover(a) -> int:
-    cfg = cfgmod.load(a.root)
+    cfg, _ds = _view(a)
     path = cfg.path(cfg.handover)
     raw = Path(path).read_bytes()
-    text = raw.decode("utf-8").replace("\r\n", "\n")
+    try:
+        text = raw.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeDecodeError as e:
+        raise ValueError(f"인수인계가 UTF-8 이 아니다: path={path} error={e}") from None
     if a.action == "new":
         if not a.phase or not a.title:
             print("handover new 는 --phase 와 --title 이 필요하다", file=sys.stderr)
             return 2
         new = homod.new_entry(text, a.phase, a.title, a.date or _dt.date.today().isoformat())
         _write_keep_eol(path, new, raw)
-        print(f"ok 항목 `## {a.phase}. {a.title}` 을 맨 위에 넣었다 — 자리표시({{{{…}}}})를 채운 뒤 `handover check`")
+        print(f"ok 항목 `## {mdtext.norm_id(a.phase)}. {a.title}` 을 맨 위에 넣었다({path}) — 자리표시({{{{…}}}})를 채운 뒤 `handover check`")
         return 0
     r = homod.check(text, a.phase, cfg.handover_max_lines)
     print(f"인수인계 항목 {r.section} · {r.lines}줄 · {'OK' if r.ok else 'FAIL'}")
@@ -153,6 +213,12 @@ def cmd_verify(a) -> int:
     return 0
 
 
+def cmd_doctor(a) -> int:
+    cfg = cfgmod.load(a.root)
+    print(doctor.render(cfg, doctor.run(cfg)))
+    return 0
+
+
 def cmd_hook(a) -> int:
     return hookmod.main(a.which)
 
@@ -160,6 +226,8 @@ def cmd_hook(a) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="cld.py", description=f"closed-loop-dev 하네스 {__version__}")
     p.add_argument("--root", default=".", help="저장소 안 아무 폴더(설정을 위로 찾는다)")
+    p.add_argument("--set", dest="docset", default=None,
+                   help="문서 셋 이름([docsets.<이름>] · 기본 셋은 [docs] name). status · prompt · handover 가 쓴다")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("init", help="대상 저장소에 틀을 깐다")
@@ -172,6 +240,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--no-writing-rule", action="store_true", help="문체 규칙(cld-writing.md)을 깔지 않는다")
     s.add_argument("--upgrade-harness", action="store_true", help="하네스 사본만 갱신한다")
+    s.add_argument("--upgrade-copies", action="store_true",
+                   help="스킬 · 에이전트 복사본 가운데 원본과 다른 것만 바꾸고(.cldbak) 훅 matcher 를 고친다. 도구의 cld.py 로 돈다")
+    s.add_argument("--force-rules", action="store_true", help="--upgrade-copies 때 규칙(.claude/rules/cld-*.md)도 바꾼다")
     s.add_argument("--adopt", action="store_true", help="기존 문서에 붙는다(문서 틀을 만들지 않는다)")
     s.add_argument("--master-plan", default="")
     s.add_argument("--session-prompts", default="")
@@ -226,6 +297,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--out", default="")
     s.add_argument("--scratch", default="")
     s.set_defaults(fn=cmd_verify)
+
+    s = sub.add_parser("doctor", help="설치 진단(읽기만) — 하네스 판 · 복사본 · 규칙 · 훅 · 문서 셋 · Python")
+    s.set_defaults(fn=cmd_doctor)
 
     s = sub.add_parser("hook", help="Claude Code 훅 진입점(stdin JSON)")
     s.add_argument("which", choices=["session-start", "pre-bash", "stop"])

@@ -1,19 +1,31 @@
 # closed-loop-dev 설정 — {{PROJECT}} ({{DATE}} init)
-# 하네스(.cld/harness/cld.py) · 훅이 읽는다. 경로는 저장소 루트 기준이다.
+# 하네스(.cld/harness/cld.py) · 훅이 읽는다. 경로는 저장소 루트 기준 상대 경로이거나 절대 경로(저장소 밖 문서)다.
 
 [project]
 name = "{{PROJECT}}"
 lang = "ko"
 
-[docs]
+[docs]                         # 기본 문서 셋 + 저장소 공통(tasks_dir · changelog)
+# name = "main"                # 셋 이름(기본 "main") — `cld.py --set <이름>` 이 쓴다
+# active = true                # 끝난 셋은 false(status · 훅이 보지 않는다)
 master_plan = "{{MASTER_PLAN}}"
 session_prompts = "{{SESSION_PROMPTS}}"
 handover = "{{HANDOVER}}"
 tasks_dir = "{{TASKS_DIR}}"
 changelog = "{{CHANGELOG}}"
 
+# 문서 셋을 더 두려면(프로젝트를 나란히 돌릴 때) — 이름마다 표 하나. 명령은 `cld.py --set <이름> …`
+# [docsets.<이름>]
+# master_plan = "docs/PLN-….md"
+# session_prompts = "docs/GDE-….md"
+# handover = "docs/GDE-….md"
+# state_column = "상태"        # 선택 — 없으면 [plan] state_column
+# done_regex = '…'             # 선택 — 없으면 [plan] done_regex
+# active = true                # 선택 — 끝난 셋은 false
+
 [plan]
-state_column = "{{PLAN_STATE_COLUMN}}"      # 마스터 플랜 Phase 표에서 상태를 읽는 열(첫 낱말이 «완료» 면 끝난 행)
+state_column = "{{PLAN_STATE_COLUMN}}"      # 마스터 플랜 Phase 표에서 상태를 읽는 열
+# done_regex = '^\W*(완료|done|✅)'          # 상태 칸이 맞으면 끝난 행(기본: 첫 낱말이 «완료»). 예: '(?<!미)완료' 면 칸 어디든(«미완료» 만 빼고 «구현완료» 는 센다)
 
 [prompt]
 header_max_lines = 10          # 붙이는 머리(빈 줄 · 구분선 포함) 상한
@@ -23,8 +35,8 @@ ultracode_keyword = "ultracode" # 🔴 세션 머리에만 들어가는 낱말(�
 max_section_lines = 80         # 항목 하나의 비지 않은 줄 권고 상한(넘으면 경고 — 한 쪽)
 
 [guard]
-git_write = true               # 에이전트의 git commit · push · 태그 만들기 · reset · checkout … 을 훅이 거부한다
-extra_deny = []                # 더 막을 명령의 정규식(예: '\\bpip\\s+install\\b')
+git_write = true               # 에이전트의 git commit · push · 태그 만들기 · reset · checkout … 을 훅이 거부한다(true · false 만)
+extra_deny = []                # 더 막을 명령의 정규식(예: '\bpip\s+install\b' — 작은따옴표 TOML 문자열은 \ 를 그대로 둔다)
 
 [hooks]
 session_start = true           # 세션 시작 때 폐루프 상태를 문맥으로 넣는다

@@ -5,9 +5,10 @@
     skills/*           → <대상>/.claude/skills/<이름>/
     agents/*.md        → <대상>/.claude/agents/
     hooks/hooks.json   → <대상>/.claude/settings.json 의 hooks 에 합친다(있는 설정은 보존 · 옛 판 matcher 는 고침 · 백업 .cldbak)
-    harness/           → <대상>/.cld/harness/
-    + cld.py init      → 문서 셋 · tasks · 규칙 · 설정(있는 파일은 건너뜀)
+    harness/           → <대상>/.cld/harness/ (다시 돌리면 사본 판이 이 도구보다 낮을 때만 올린다)
+    + cld.py init      → 문서 셋 · tasks · 규칙 · 설정(있는 파일은 건너뜀 · 설정이 이미 있으면 이 단계를 통째로 건너뜀)
     --cursor           → <대상>/.cursor/rules/cld-*.mdc (규칙은 항상 적용 · 스킬은 요청 시)
+있는 스킬 · 에이전트 사본은 덮지 않는다. 원본과 다른 사본은 수만 알리고, 갱신은 `cld.py init --upgrade-copies` 가 한다.
 
 사용:
     python scripts/install.py --target <저장소> --name "<프로젝트>" [--slug x] [--cursor] [--no-hooks] [--dry-run] [--force]
@@ -28,13 +29,8 @@ import sys
 TOOL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(TOOL_ROOT, "harness"))
 
-from cldlib import initcmd  # noqa: E402
-
-HOOK_MARK = "harness/cld.py"      # json.dumps 가 따옴표를 이스케이프하므로 따옴표 없는 조각으로 찾는다
-PLUGIN_CMD = "\"${CLAUDE_PLUGIN_ROOT}/harness/cld.py\""
-PROJECT_CMD = "\"$CLAUDE_PROJECT_DIR/.cld/harness/cld.py\""
-# 옛 판이 깐 matcher. 이 값이면 hooks.json 의 matcher 로 고친다(사용자가 바꾼 matcher 는 그대로 둔다)
-OLD_MATCHERS = {"PreToolUse": ("Bash",), "SessionStart": ("startup|resume|clear|compact",)}
+from cldlib import __version__, config, copies, initcmd  # noqa: E402
+from cldlib.copies import merge_hooks  # noqa: E402,F401 — 훅 합치기는 하네스(init --upgrade-copies)와 함께 쓴다
 
 
 def _frontmatter(text: str) -> tuple[dict, str]:
@@ -67,44 +63,27 @@ def _copy_tree(src: str, dst: str, force: bool, dry: bool, out: list) -> None:
             out.append((os.path.relpath(d), "만듦"))
 
 
-def merge_hooks(settings_path: str, dry: bool) -> str:
-    """플러그인 hooks.json 을 프로젝트 settings.json 에 합친다(이미 있으면 옛 판 matcher 만 고친다 · 항목은 늘지 않는다)."""
-    with open(os.path.join(TOOL_ROOT, "hooks", "hooks.json"), encoding="utf-8") as f:
-        plugin = json.load(f)["hooks"]
-    settings: dict = {}
-    if os.path.exists(settings_path):
-        try:
-            with open(settings_path, encoding="utf-8") as f:
-                settings = json.load(f)
-        except (OSError, json.JSONDecodeError) as e:
-            raise SystemExit(f"settings.json 을 읽지 못했다(고치지 않았다): path={settings_path} error={e}")
-    hooks = settings.setdefault("hooks", {})
-    added = 0
-    updated = 0
-    for event, entries in plugin.items():
-        cur = hooks.setdefault(event, [])
-        mine = [e for e in cur if HOOK_MARK in json.dumps(e, ensure_ascii=False)]
-        if mine:
-            new = entries[0].get("matcher")
-            for e in mine:
-                if new is not None and e.get("matcher") in OLD_MATCHERS.get(event, ()) and e.get("matcher") != new:
-                    e["matcher"] = new
-                    updated += 1
-            continue
-        for e in entries:
-            cur.append(json.loads(json.dumps(e).replace(json.dumps(PLUGIN_CMD)[1:-1], json.dumps(PROJECT_CMD)[1:-1])))
-            added += 1
-    if (added or updated) and not dry:
-        os.makedirs(os.path.dirname(settings_path), exist_ok=True)
-        if os.path.exists(settings_path):
-            shutil.copy2(settings_path, settings_path + ".cldbak")
-        tmp = settings_path + ".cldtmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(settings, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-        os.replace(tmp, settings_path)
-    done = ([f"훅 {added}개 더함"] if added else []) + ([f"matcher {updated}개 갱신"] if updated else [])
-    return " · ".join(done) if done else "훅 이미 있음(그대로)"
+def upgrade_harness_if_older(target: str, out: list, dry: bool) -> None:
+    """하네스 사본 판이 이 도구보다 낮으면 올린다(T-07). 같거나 높거나 판을 못 읽으면 그대로 두고 알린다.
+
+    ``out`` 의 ``.cld/harness`` 줄(init 이 «건너뜀» 으로 적은 것)을 결과로 바꾼다.
+    """
+    have = copies.harness_version(os.path.join(target, ".cld", "harness"))
+    k_have, k_tool = copies.version_key(have), copies.version_key(__version__)
+    idx = next((i for i, (d, _w) in enumerate(out) if d == ".cld/harness"), None)
+    if idx is None or not out[idx][1].startswith("건너뜀"):
+        return                                    # 새로 깔았다
+    if k_have is not None and k_tool is not None and k_have < k_tool:
+        if not dry:
+            initcmd._copy_harness(os.path.join(target, ".cld", "harness"))
+        out[idx] = (".cld/harness", f"갱신({have} → {__version__})")
+    elif have == __version__:
+        out[idx] = (".cld/harness", f"건너뜀(같은 판 {have})")
+    elif k_have is not None and k_tool is not None:
+        out[idx] = (".cld/harness", f"⚠ 건너뜀(사본 {have} 이 도구 {__version__} 보다 새것 — 낮추지 않는다. 새 판의 install.py 를 쓴다)")
+    else:
+        out[idx] = (".cld/harness", f"⚠ 건너뜀(사본 판을 가리지 못했다: {have or '판 없음'} · 도구 {__version__} — "
+                                    "이 도구로 맞추려면 `cld.py init --target <저장소> --upgrade-harness`)")
 
 
 def cursor_rules(target: str, values: dict, force: bool, dry: bool, out: list, rules: list[str]) -> None:
@@ -177,7 +156,21 @@ def main(argv: list[str]) -> int:
         for d in sorted(os.listdir(os.path.join(TOOL_ROOT, "skills"))):
             _copy_tree(os.path.join(TOOL_ROOT, "skills", d), os.path.join(target, ".claude", "skills", d), a.force, a.dry_run, out)
         _copy_tree(os.path.join(TOOL_ROOT, "agents"), os.path.join(target, ".claude", "agents"), a.force, a.dry_run, out)
-        res = initcmd.run(target, name, a.slug, a.date, "docs", a.force, a.dry_run, not a.no_writing_rule, False, adopt, rules)
+        stale = sum(d.state == "다름" for d in copies.compare_copies(target))     # 덮지 않은 사본 가운데 원본과 다른 것
+        if stale and not a.force:
+            out.append((".claude/skills · .claude/agents", f"⚠ 원본과 다른 사본 {stale}개 — `cld.py init --target <저장소> --upgrade-copies`"))
+        rerun = os.path.isfile(os.path.join(target, ".cld", "config.toml")) and not a.force
+        if rerun:
+            # 이미 깐 저장소다 — 다시 돌리는 것은 판 올리기다. 문서 틀 · tasks · 규칙 · 설정을 다시 깔지 않는다
+            # (도입 저장소에 병렬 문서와 고르지 않은 규칙이 생기지 않게. 날짜가 바뀌면 문서 이름도 바뀐다)
+            res = [("docs · tasks · .claude/rules · .cld/config.toml", "건너뜀(설정이 있다 — 다시 돌리면 판만 올린다)")]
+            if os.path.isdir(os.path.join(target, ".cld", "harness")):
+                res.append((".cld/harness", "건너뜀(있다)"))
+            else:
+                res += initcmd.run(target, name, upgrade_harness=True, dry_run=a.dry_run)
+        else:
+            res = initcmd.run(target, name, a.slug, a.date, "docs", a.force, a.dry_run, not a.no_writing_rule, False, adopt, rules)
+        upgrade_harness_if_older(target, res, a.dry_run)
         out += res
         if not a.no_hooks:
             out.append((".claude/settings.json", merge_hooks(os.path.join(target, ".claude", "settings.json"), a.dry_run)))
@@ -188,7 +181,14 @@ def main(argv: list[str]) -> int:
                                          not a.no_writing_rule, adopt, rules)
             values = {"PROJECT": name, "DATE": dd.isoformat(), **names}
             chosen = [p.src[len("rules/cld-"):-3] for p in _items if p.src.startswith("rules/")]
+            if rerun:       # 다시 돌릴 때는 처음 고른 규칙(깔린 .claude/rules)과 지금 설정 값을 쓴다 — 고르지 않은 규칙을 더 깔지 않는다
+                cfg = config.load(target)
+                values = {**copies.rule_values(cfg), "DATE": dd.isoformat()}
+                chosen = [r for r in initcmd.RULES if os.path.isfile(os.path.join(target, ".claude", "rules", f"cld-{r}.md"))]
             cursor_rules(target, values, a.force, a.dry_run, out, chosen)
+    except (copies.SourceError, config.ConfigError) as e:
+        print(f"오류: {e}", file=sys.stderr)
+        return 2
     finally:
         os.chdir(cwd)
     for dst, what in out:

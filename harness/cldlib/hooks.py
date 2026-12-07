@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
 """Claude Code 훅 진입점 — stdin 으로 사건 JSON 을 받고 stdout 으로 JSON 을 낸다.
 
-    session-start : 설정이 있으면 폐루프 상태를 추가 문맥으로 넣는다. 설정을 못 읽으면 그 오류를 넣는다.
+    session-start : 설정이 있으면 활성 문서 셋마다 폐루프 상태를 추가 문맥으로 넣는다(``CONTEXT_MAX`` 자 안쪽).
+                    설정을 못 읽으면 그 오류를 넣는다.
     pre-bash      : Bash · PowerShell 도구에서 에이전트의 git 쓰기(commit · push · tag 만들기 · reset …)를 거부한다
                     (설정 guard.git_write). 설정이 깨졌으면 기본 규칙(git_write=true · extra_deny 없음)으로 돈다.
-    stop          : 코드가 바뀌었는데 인수인계가 안 바뀌었으면 사용자에게 알린다(막지 않는다).
+    stop          : 코드가 바뀌었는데 활성 셋의 인수인계가 하나도 안 바뀌었으면 사용자에게 알린다(막지 않는다).
+                    저장소 안 인수인계는 git status 로, 저장소 밖 인수인계는 mtime 으로 본다
+                    (바뀐 코드 파일 가운데 가장 이른 mtime 보다 뒤면 고쳤다).
 
 🔴 git 가드는 실수 방지 가드레일이지 보안 경계가 아니다. 명령 문자열을 토큰으로 볼 뿐이다.
 ``bash -c`` · ``pwsh -Command`` · ``cmd /c`` · ``Invoke-Expression`` 의 인자는 명령으로 다시 보지만,
@@ -37,6 +40,7 @@ HEAD_PREFIX = ("sudo", "env", "command", "exec", "time")
 SHELL_WORDS = {"bash", "sh", "pwsh", "powershell", "cmd", "invoke-expression", "iex"}   # 인자를 명령으로 다시 본다
 TAG_READ = {"-l", "--list", "--contains", "--no-contains", "--points-at", "--merged", "--no-merged", "-v", "--verify"}
 CONTINUATION_RE = re.compile(r"[\\`]\r?\n")   # 줄 이음 꼴: bash 의 \ · PowerShell 의 ` 바로 뒤 줄바꿈
+CONTEXT_MAX = 4000                            # 세션 시작 문맥 상한(자). Claude Code 의 additionalContext 상한은 10,000자다
 
 
 def _read_event() -> dict:
@@ -238,25 +242,40 @@ def session_start() -> int:
     if not cfg.hook_session_start:
         return 0
     try:
-        st = statusmod.collect(cfg)
-        text = statusmod.render(cfg, st, short=True)
+        text = statusmod.render_all(cfg, statusmod.collect_all(cfg), short=True)
     except Exception as e:  # noqa: BLE001 — 훅은 세션을 막지 않는다. 사유는 문맥으로 남긴다
         text = f"[closed-loop-dev] 상태를 읽지 못했다: {type(e).__name__}: {e}"
-    text += ("\n  폐루프: 마스터 세션(일정 · 프롬프트 · 결정) → 디벨롭 세션(프롬프트로 연다 · 한 Phase) → 독립 검증 세션(필요할 때만 · 출하 직전 필수)"
-             " → 마스터 세션. 프롬프트(cld-head) 없이 연 세션은 마스터 세션이다(스킬 cld-master). 규칙: .claude/rules/cld-*.md")
-    _emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})
+    tail = ("\n  폐루프: 마스터 세션(일정 · 프롬프트 · 결정) → 디벨롭 세션(프롬프트로 연다 · 한 Phase) → 독립 검증 세션(필요할 때만 · 출하 직전 필수)"
+            " → 마스터 세션. 프롬프트(cld-head) 없이 연 세션은 마스터 세션이다(스킬 cld-master). 규칙: .claude/rules/cld-*.md")
+    if len(text) + len(tail) > CONTEXT_MAX:
+        cut = "\n  … 잘렸다 — 전체는 `python .cld/harness/cld.py status`"
+        text = text[:CONTEXT_MAX - len(tail) - len(cut)].rstrip() + cut
+    _emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text + tail}})
     return 0
 
 
 def _changed(cfg: cfgmod.Config) -> Optional[list[str]]:
     try:
-        r = subprocess.run(["git", "-C", cfg.root, "-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=all"], capture_output=True,
-                           text=True, encoding="utf-8", timeout=20)
+        r = subprocess.run(["git", "-C", cfg.root, "-c", "core.quotepath=false", "status", "--porcelain", "-z", "--untracked-files=all"],
+                           capture_output=True, text=True, encoding="utf-8", timeout=20)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0:
         return None
-    return [l[3:].strip().strip('"') for l in r.stdout.splitlines() if len(l) > 3]
+    # -z: 항목은 NUL 로 끝나고 따옴표가 없다. 이름 바꿈 · 복사(R · C)는 «XY 새 경로» 다음 항목이 옛 경로다 —
+    # 지금 있는 새 경로를 쓴다(mtime 판정이 그 파일을 읽는다)
+    out: list[str] = []
+    toks = r.stdout.split("\0")
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        i += 1
+        if len(t) < 4:
+            continue
+        out.append(t[3:])
+        if "R" in t[:2] or "C" in t[:2]:
+            i += 1
+    return out
 
 
 def stop() -> int:
@@ -264,19 +283,22 @@ def stop() -> int:
     if ev.get("stop_hook_active"):
         return 0
     _root, cfg, _err = _config_for(ev)
-    if cfg is None or not cfg.hook_stop_reminder or not cfg.code_paths or not cfg.handover:
+    if cfg is None or not cfg.hook_stop_reminder or not cfg.code_paths:
+        return 0
+    sets = [ds for ds in cfg.active_sets() if ds.handover]
+    if not sets:
         return 0
     changed = _changed(cfg)
     if not changed:
         return 0
     norm = [c.replace("\\", "/") for c in changed]
     code = [c for c in norm if any(c == p.rstrip("/") or c.startswith(p.rstrip("/") + "/") for p in cfg.code_paths)]
-    ho = cfg.handover.replace("\\", "/")
-    if code and ho not in norm:
+    if code and not any(_handover_touched(cfg, ds.handover, norm, code) for ds in sets):
         mark = _once_marker(ev)
         if mark is not None and os.path.exists(mark):
             return 0      # 이 세션에서 이미 알렸다 — 응답마다 알리면 소음이 된다
-        _emit({"systemMessage": (f"[closed-loop-dev] 코드 {len(code)}개 파일이 바뀌었는데 인수인계({cfg.handover})가 그대로입니다. "
+        where = " · ".join(dict.fromkeys(ds.handover for ds in sets))     # 두 셋이 같은 인수인계를 가리키면 한 번
+        _emit({"systemMessage": (f"[closed-loop-dev] 코드 {len(code)}개 파일이 바뀌었는데 인수인계({where})가 그대로입니다. "
                                  "디벨롭 세션이면 커밋 전에 맨 위 항목을 쓰게 하세요(`cld.py handover new` · `check`). "
                                  "이 세션에서는 한 번만 알립니다.")})
         if mark is not None:
@@ -286,6 +308,32 @@ def stop() -> int:
             except OSError:
                 pass
     return 0
+
+
+def _handover_touched(cfg: cfgmod.Config, handover: str, changed: list[str], code: list[str]) -> bool:
+    """인수인계가 고쳐졌는가.
+
+    저장소 안이면 git status 의 바뀐 파일(``changed`` — 저장소 루트 기준 · ``/``)에 있는가로 본다.
+    저장소 밖이면 git 이 보지 못하므로 mtime 이 바뀐 코드 파일(``code``) 가운데 가장 이른 mtime 보다 뒤인가로 본다.
+    코드 파일의 mtime 을 하나도 못 읽으면(모두 지워졌다) 고치지 않은 것으로 본다(알림은 막지 않는다).
+    """
+    abs_ho = cfg.path(handover)
+    try:
+        rel = os.path.relpath(abs_ho, cfg.root).replace("\\", "/")
+    except ValueError:            # Windows 에서 드라이브가 다르다
+        rel = ".."
+    if rel != ".." and not rel.startswith("../"):
+        return rel in changed
+    times = []
+    for c in code:
+        try:
+            times.append(os.path.getmtime(os.path.join(cfg.root, c)))
+        except OSError:
+            continue
+    try:
+        return bool(times) and os.path.getmtime(abs_ho) >= min(times)
+    except OSError:
+        return False
 
 
 def _once_marker(ev: dict) -> Optional[str]:

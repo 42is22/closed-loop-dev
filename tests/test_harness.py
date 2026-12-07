@@ -448,9 +448,18 @@ class TestAdopt(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "CHANGELOG.md")))
         self.assertTrue(any(w.startswith("⚠ 표식 없음") for _, w in res))
         rule = Path(self.tmp, ".claude", "rules", "cld-process.md").read_text(encoding="utf-8")
-        self.assertIn("docs/GDE-h.md", rule)
+        # S2(0.3.0)에서 뒤집었다: 규칙은 문서 경로 대신 설정을 가리킨다. 셋을 바꿔도 복사본 규칙이 낡지 않게 한다(계획 §S2 · 사용자 승인 2026-12-07)
+        self.assertNotIn("docs/GDE-h.md", rule)
+        self.assertIn("cld.py status", rule)
         cfg = config.load(self.tmp)
         self.assertEqual((cfg.master_plan, cfg.handover, cfg.plan_state_column), ("docs/PLN-x.md", "docs/GDE-h.md", "내용"))
+
+    def test_backslash_paths(self):
+        # Windows 경로(\)를 그대로 받아도 TOML 로 읽히는 설정을 깐다(S2 · 저장소 밖 문서 경로를 정식으로 받는다)
+        initcmd.run(self.tmp, "X", adopt=initcmd.Adopt("docs\\PLN-x.md", "docs\\GDE-p.md", "docs\\GDE-h.md", state_column="내용"),
+                    rules=["process"])
+        cfg = config.load(self.tmp)
+        self.assertEqual((cfg.master_plan, cfg.handover), ("docs/PLN-x.md", "docs/GDE-h.md"))
 
     def test_missing_doc_and_bad_rule(self):
         with self.assertRaises(FileNotFoundError):
@@ -633,6 +642,628 @@ class TestInstall(unittest.TestCase):
             self.assertIn("훅 이미 있음", r2.stdout)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _install(target: str, *extra: str) -> subprocess.CompletedProcess:
+    """복사 설치(scripts/install.py)를 돈다."""
+    return subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "install.py"), "--target", target, "--name", "X",
+                           "--slug", "x", "--date", "2026-12-07", *extra], capture_output=True, text=True, encoding="utf-8",
+                          timeout=120, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+
+
+def _call_stop(ev: dict, changed: list[str]) -> str:
+    """Stop 훅을 프로세스 안에서 부른다(바뀐 파일 목록을 주입). stdout 을 돌려준다."""
+    import contextlib
+    import io
+    orig = hooks._changed
+    buf = io.StringIO()
+    try:
+        hooks._changed = lambda _cfg: changed
+        with contextlib.redirect_stdout(buf):
+            old, sys.stdin = sys.stdin, io.StringIO(json.dumps(ev))
+            try:
+                hooks.stop()
+            finally:
+                sys.stdin = old
+    finally:
+        hooks._changed = orig
+    return buf.getvalue()
+
+
+class TestDocsets(InitedRepo):
+    """S2: 문서 셋 여럿 — [docsets.<이름>] · --set · status · 훅."""
+
+    SECOND = '\n[docsets.second]\nmaster_plan = "docs2/plan.md"\nsession_prompts = "docs2/prompts.md"\nhandover = "docs2/handover.md"\n'
+
+    def setUp(self) -> None:
+        super().setUp()
+        cfg = self.cfg()
+        os.makedirs(os.path.join(self.tmp, "docs2"))
+        Path(self.tmp, "docs2", "plan.md").write_text(
+            "# 둘째\n\n| 순번 | Phase | 무엇 | 상태 |\n|---|---|---|---|\n| ① | Q1 | 둘째 일 | 대기 |\n", encoding="utf-8")
+        Path(self.tmp, "docs2", "prompts.md").write_text(
+            Path(cfg.path(cfg.session_prompts)).read_text(encoding="utf-8").replace("P1", "Q1"), encoding="utf-8")
+        shutil.copy(cfg.path(cfg.handover), os.path.join(self.tmp, "docs2", "handover.md"))
+        self.cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        self.good = Path(self.cfgp).read_text(encoding="utf-8")
+        Path(self.cfgp).write_text(self.good + self.SECOND, encoding="utf-8")
+
+    def test_config_sets(self):
+        cfg = self.cfg()
+        self.assertEqual([d.name for d in cfg.docsets], ["main", "second"])
+        self.assertEqual(cfg.docset().name, "main")
+        self.assertEqual(cfg.using(cfg.docset("second")).handover, "docs2/handover.md")
+        self.assertEqual(cfg.handover, cfg.docset("main").handover)           # 옛 필드는 기본 셋
+        with self.assertRaises(config.ConfigError) as cm:
+            cfg.docset("nope")
+        self.assertIn("main, second", str(cm.exception))
+
+    def test_bad_docsets(self):
+        bad = {"모르는 키": self.SECOND + 'handover_doc = "x"\n',
+               "저장소 공통 키": self.SECOND + 'tasks_dir = "t"\n',
+               "이름 겹침": self.SECOND.replace("second", "main"),
+               "문서 빠짐": self.SECOND.replace('handover = "docs2/handover.md"\n', ""),
+               "active 글자": self.SECOND + 'active = "no"\n',
+               "done_regex 틀림": self.SECOND + "done_regex = '(완료'\n"}
+        for what, add in bad.items():
+            Path(self.cfgp).write_text(self.good + add, encoding="utf-8")
+            with self.assertRaises(config.ConfigError, msg=what):
+                self.cfg()
+
+    def test_status_shows_each_active_set(self):
+        r = _run(["status"], self.tmp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("■ 문서 셋 main (기본)", r.stdout)
+        self.assertIn("■ 문서 셋 second", r.stdout)
+        self.assertIn("다음: ① P1", r.stdout)
+        self.assertIn("다음: ① Q1", r.stdout)
+        one = _run(["--set", "second", "status"], self.tmp)
+        self.assertIn("다음: ① Q1", one.stdout)
+        self.assertNotIn("P1", one.stdout)
+        bad = _run(["--set", "nope", "status"], self.tmp)
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("main, second", bad.stderr)
+        Path(self.cfgp).write_text(self.good + self.SECOND + "active = false\n", encoding="utf-8")
+        off = _run(["status"], self.tmp)
+        self.assertNotIn("Q1", off.stdout)                                      # 비활성 셋은 보이지 않는다
+        self.assertIn("(비활성)", _run(["--set", "second", "status"], self.tmp).stdout)
+        Path(self.cfgp).write_text(self.good.replace("[docs]", "[docs]\nactive = false", 1) + self.SECOND, encoding="utf-8")
+        st = _run(["status"], self.tmp)
+        self.assertIn("■ 문서 셋 second", st.stdout)
+        self.assertNotIn("문서 셋 main", st.stdout)
+        chk = _run(["handover", "check"], self.tmp)                              # --set 없이 끝난 기본 셋을 쓰면 알린다
+        self.assertIn("기본 문서 셋 «main» 은 비활성이다", chk.stderr)
+        self.assertIn("활성 셋: second", chk.stderr)
+
+    def test_handover_and_prompt_with_set(self):
+        r = _run(["--set", "second", "handover", "new", "--phase", "Q1 C2", "--title", "둘째"], self.tmp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("## Q1 C2. 둘째", Path(self.tmp, "docs2", "handover.md").read_text(encoding="utf-8"))
+        cfg = self.cfg()
+        self.assertNotIn("Q1 C2", Path(cfg.path(cfg.handover)).read_text(encoding="utf-8"))   # 기본 셋은 그대로
+        chk = _run(["--set", "second", "handover", "check", "--phase", "Q1  C2"], self.tmp)
+        self.assertEqual(chk.returncode, 1)                                     # 자리표시가 남았다
+        self.assertIn("인수인계 항목 Q1 C2", chk.stdout)
+        p = _run(["--set", "second", "prompt", "build", "Q1"], self.tmp)          # 문서 머리에 셋 이름이 없다 — 경고만
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("문서 셋 이름 «second» 이 없다", p.stderr)
+        nohead = re.sub(r"```cld-head\n.*?```\n", "", Path(self.tmp, "docs2", "prompts.md").read_text(encoding="utf-8"), count=1, flags=re.S)
+        Path(self.tmp, "docs2", "prompts.md").write_text(nohead, encoding="utf-8")
+        p = _run(["--set", "second", "prompt", "build", "Q1"], self.tmp)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("문서 셋 second: 인수인계는 `cld.py --set second handover …`", p.stdout.split("\n")[1])
+        self.assertNotIn("문서 셋", _run(["prompt", "build", "P1"], self.tmp).stdout.split("\n")[1])   # 기본 셋은 옛 머리
+
+    def test_session_start_all_sets_and_cap(self):
+        ctx = json.loads(_run(["hook", "session-start"], self.tmp, json.dumps({"cwd": self.tmp})).stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("다음: ① P1", ctx)
+        self.assertIn("다음: ① Q1", ctx)
+        many = "".join(self.SECOND.replace("second", f"s{i:03d}") for i in range(150))
+        Path(self.cfgp).write_text(self.good + many, encoding="utf-8")
+        ctx = json.loads(_run(["hook", "session-start"], self.tmp, json.dumps({"cwd": self.tmp})).stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertLessEqual(len(ctx), hooks.CONTEXT_MAX)
+        self.assertIn("잘렸다", ctx)
+        self.assertIn("폐루프: 마스터 세션", ctx)                                 # 꼬리 안내는 남는다
+
+    def test_stop_any_active_handover(self):
+        ev = {"cwd": self.tmp, "stop_hook_active": False}
+        self.assertEqual(_call_stop(ev, ["src/a.py", "docs2/handover.md"]), "")  # 둘째 셋의 인수인계를 고쳤다
+        msg = json.loads(_call_stop(ev, ["src/a.py"]))["systemMessage"]
+        self.assertIn("docs2/handover.md", msg)
+        self.assertIn(self.cfg().handover, msg)
+        Path(self.cfgp).write_text(self.good + self.SECOND + "active = false\n", encoding="utf-8")
+        self.assertIn("systemMessage", _call_stop(ev, ["src/a.py", "docs2/handover.md"]))   # 비활성 셋의 인수인계는 세지 않는다
+        dup = self.SECOND.replace("docs2/handover.md", self.cfg().handover)
+        Path(self.cfgp).write_text(self.good + dup, encoding="utf-8")
+        msg = json.loads(_call_stop(ev, ["src/a.py"]))["systemMessage"]
+        self.assertEqual(msg.count(self.cfg().handover), 1)                       # 같은 인수인계는 한 번만 적는다
+        Path(self.cfgp).write_text(self.good.replace(f'handover = "{self.cfg().handover}"', f'handover = "./{self.cfg().handover}"', 1),
+                                   encoding="utf-8")
+        self.assertEqual(_call_stop(ev, ["src/a.py", self.cfg().handover.lstrip("./")]), "")   # «./» 꼴도 저장소 기준 경로로 맞춘다
+
+    def test_non_utf8_doc_stays_in_its_set(self):
+        Path(self.tmp, "docs2", "handover.md").write_bytes("# 인수인계\n".encode("cp949"))
+        r = _run(["status"], self.tmp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("다음: ① P1", r.stdout)                                     # 다른 셋은 그대로 보인다
+        self.assertIn("docs2/handover.md — UTF-8 이 아니다", r.stdout)
+        ctx = json.loads(_run(["hook", "session-start"], self.tmp, json.dumps({"cwd": self.tmp})).stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("다음: ① P1", ctx)
+        chk = _run(["--set", "second", "handover", "check"], self.tmp)
+        self.assertEqual(chk.returncode, 2)
+        self.assertIn("docs2", chk.stderr)                                        # 어느 파일인지 밝힌다
+
+    def test_set_names_and_inheritance(self):
+        bad = {"빈칸": self.SECOND.replace("[docsets.second]", '[docsets."a b"]'),
+               "빈 이름": self.SECOND.replace("[docsets.second]", '[docsets.""]'),
+               "앞 -": self.SECOND.replace("[docsets.second]", '[docsets."-x"]'),
+               "|": self.SECOND.replace("[docsets.second]", '[docsets."a|b"]'),
+               "[docs] 하위 표": self.SECOND.replace("[docsets.second]", "[docs.second]")}
+        for what, add in bad.items():
+            Path(self.cfgp).write_text(self.good + add, encoding="utf-8")
+            with self.assertRaises(config.ConfigError, msg=what):
+                self.cfg()
+        Path(self.cfgp).write_text(self.good.replace("[docs]", '[docs]\nname = "main "', 1), encoding="utf-8")
+        with self.assertRaises(config.ConfigError):
+            self.cfg()
+        Path(self.cfgp).write_text(self.good + self.SECOND.replace("[docsets.second]", '[docsets."오토캘리브-2.0"]'), encoding="utf-8")
+        self.assertEqual(self.cfg().docset("오토캘리브-2.0").handover, "docs2/handover.md")   # 한글 · . · - 는 된다
+        Path(self.cfgp).write_text(self.good + self.SECOND, encoding="utf-8")
+        self.assertEqual(_run(["--set", "", "status"], self.tmp).returncode, 2)  # 빈 이름은 기본 셋이 아니다
+        Path(self.tmp, "docs2", "plan.md").write_text(
+            "# 둘째\n\n| 순번 | Phase | 무엇 | 단계 |\n|---|---|---|---|\n| ① | Q1 | 둘째 일 | 🟢 Q1 C2 완료 |\n| ② | Q2 | 셋째 | 대기 |\n",
+            encoding="utf-8")
+        Path(self.cfgp).write_text(self.good.replace("[plan]\n", "[plan]\ndone_regex = '완료'\n", 1) + self.SECOND + 'state_column = "단계"\n',
+                                   encoding="utf-8")
+        cfg = self.cfg()
+        self.assertEqual(status.collect(cfg.using(cfg.docset("second"))).next_phase.phase, "Q2")   # [plan] done_regex 를 물려받는다
+        Path(self.cfgp).write_text(self.good.replace("[plan]\n", "[plan]\ndone_regex = '완료'\n", 1) + self.SECOND +
+                                   "state_column = \"단계\"\ndone_regex = '^끝'\n", encoding="utf-8")
+        cfg = self.cfg()
+        self.assertEqual(status.collect(cfg.using(cfg.docset("second"))).next_phase.phase, "Q1")   # 셋이 덮어쓴다
+        self.assertEqual(cfg.docset().done_regex, "완료")
+
+
+class TestExternalDocs(unittest.TestCase):
+    """S2: 저장소 밖 문서 경로(절대 경로) — status · handover · prompt build · Stop 훅."""
+
+    def setUp(self) -> None:
+        self.repo = tempfile.mkdtemp(prefix="cld_ext_repo_")
+        self.notes = tempfile.mkdtemp(prefix="cld_ext_notes_")
+        initcmd.run(self.repo, "Ext", slug="ext", date="2026-12-07")
+        cfg = config.load(self.repo)
+        for key in ("master_plan", "session_prompts", "handover"):
+            rel = getattr(cfg, key)
+            shutil.move(cfg.path(rel), os.path.join(self.notes, os.path.basename(rel)))
+        cfgp = os.path.join(self.repo, ".cld", "config.toml")
+        text = Path(cfgp).read_text(encoding="utf-8")
+        for key in ("master_plan", "session_prompts", "handover"):
+            rel = getattr(cfg, key)
+            text = text.replace(f'"{rel}"', '"' + os.path.join(self.notes, os.path.basename(rel)).replace("\\", "/") + '"', 1)
+        Path(cfgp).write_text(text, encoding="utf-8")
+        self.handover = os.path.join(self.notes, os.path.basename(cfg.handover))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.repo, ignore_errors=True)
+        shutil.rmtree(self.notes, ignore_errors=True)
+
+    def test_commands(self):
+        st = _run(["status"], self.repo)
+        self.assertEqual(st.returncode, 0, st.stderr)
+        self.assertIn("다음: ① P1", st.stdout)
+        self.assertNotIn("읽지 못했다", st.stdout)
+        self.assertEqual(_run(["handover", "new", "--phase", "P1", "--title", "밖"], self.repo).returncode, 0)
+        self.assertIn("## P1. 밖", Path(self.handover).read_text(encoding="utf-8"))
+        self.assertEqual(_run(["handover", "check"], self.repo).returncode, 1)  # 자리표시가 남았다 — 읽기는 됐다
+        p = _run(["prompt", "build", "P1"], self.repo)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(p.stdout.startswith("🟢"))
+
+    def test_stop_uses_mtime(self):
+        os.makedirs(os.path.join(self.repo, "src"))
+        code = os.path.join(self.repo, "src", "a.py")
+        Path(code).write_text("x = 1\n", encoding="utf-8")
+        ev = {"cwd": self.repo, "stop_hook_active": False}
+        os.utime(code, (1_000_000, 1_000_000))
+        os.utime(self.handover, (2_000_000, 2_000_000))
+        self.assertEqual(_call_stop(ev, ["src/a.py"]), "")                      # 코드보다 뒤에 고쳤다
+        os.utime(self.handover, (500_000, 500_000))
+        self.assertIn("systemMessage", _call_stop(ev, ["src/a.py"]))            # 코드보다 앞 — 그대로다
+        self.assertIn("systemMessage", _call_stop(ev, ["src/gone.py"]))         # 코드 mtime 을 못 읽으면 알린다
+        later = os.path.join(self.repo, "src", "b.py")
+        Path(later).write_text("y = 2\n", encoding="utf-8")
+        os.utime(later, (3_000_000, 3_000_000))
+        os.utime(self.handover, (2_000_000, 2_000_000))
+        self.assertEqual(_call_stop(ev, ["src/a.py", "src/b.py"]), "")         # 가장 이른 코드 mtime 보다 뒤면 고쳤다
+
+    @unittest.skipUnless(shutil.which("git"), "git 이 없다")
+    def test_changed_reads_rename_target(self):
+        git = ["git", "-C", self.repo, "-c", "user.name=t", "-c", "user.email=t@invalid", "-c", "commit.gpgsign=false",
+               "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"]
+        os.makedirs(os.path.join(self.repo, "src"))
+        Path(self.repo, "src", "a.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", self.repo], check=True, timeout=60)
+        subprocess.run(git + ["add", "-A"], check=True, timeout=60)
+        subprocess.run(git + ["commit", "-q", "-m", "base"], check=True, timeout=60)
+        subprocess.run(git + ["mv", "src/a.py", "src/b.py"], check=True, timeout=60)
+        self.assertEqual(hooks._changed(config.load(self.repo)), ["src/b.py"])     # «옛 -> 새» 에서 새 경로
+
+
+class TestCommitStepId(InitedRepo):
+    """S2: 커밋 단계 id(`## P4 C2.`) · 못 읽는 머리 경고."""
+
+    def test_section_ids(self):
+        doc = "## P4 C2. 둘\n## P5 C1b. 셋\n## P4  C3. 넷\n## P4 Cx. 못 읽음\n## 7-4. 옛\n## 7E C4. 다섯\n"
+        self.assertEqual([s.id for s in mdtext.sections(doc)], ["P4 C2", "P5 C1b", "P4 C3", "", "7-4", "7E C4"])
+        self.assertEqual(mdtext.find_section(doc, "P4   C2").title, "둘")
+
+    def test_handover_new_check_and_unread(self):
+        cfg = self.cfg()
+        text = Path(cfg.path(cfg.handover)).read_text(encoding="utf-8")
+        new = handover.new_entry(text, "P4  C2", "커밋 단계", "2026-12-07")
+        self.assertIn("## P4 C2. 커밋 단계", new)
+        with self.assertRaises(handover.HandoverError):
+            handover.new_entry(new, "P4 C2", "또", "2026-12-07")                 # 같은 커밋 단계는 그 항목을 고친다
+        for bad in ("P4.1", "P4 X2", "", "P4 C"):
+            with self.assertRaises(handover.HandoverError, msg=bad):
+                handover.new_entry(text, bad, "t", "2026-12-07")
+        filled = handover.PLACEHOLDER_RE.sub("없음", new)
+        self.assertTrue(handover.check(filled, "P4 C2").ok)
+        self.assertEqual(handover.check(filled).warnings, ())                  # 틀의 «## 변경 이력» 은 못 읽는 머리가 아니다
+        odd = filled.replace(handover.MARKER, handover.MARKER + "\n\n## P4 Cx. 꼴이 틀린 머리\n", 1)
+        self.assertEqual(handover.unread_heads(odd), ["P4 Cx. 꼴이 틀린 머리"])
+        self.assertTrue(any("못 읽는 머리 1개" in w for w in handover.check(odd, "P4 C2").warnings))
+        Path(cfg.path(cfg.handover)).write_text(odd, encoding="utf-8")
+        self.assertTrue(any("못 읽는 머리 1개" in n for n in status.collect(cfg).notes))
+
+    def test_prompt_and_status_full_id_then_token(self):
+        cfg = self.cfg()
+        sp = cfg.path(cfg.session_prompts)
+        plan = cfg.path(cfg.master_plan)
+        Path(plan).write_text(Path(plan).read_text(encoding="utf-8").replace("| P1 |", "| P1 C2 |", 1), encoding="utf-8")
+        st = status.collect(self.cfg())
+        self.assertEqual(st.next_phase.phase, "P1 C2")
+        self.assertTrue(st.prompt_section)                                       # `## P1 C2.` 이 없으면 첫 토큰 `## P1.` 로 찾는다
+        Path(sp).write_text(Path(sp).read_text(encoding="utf-8") +
+                            "\n## P1 C2. 커밋 단계\n\n권고 모드: 🟢\n\n```cld-body\nP1 C2 본문\n```\n", encoding="utf-8")
+        b = prompt.build(Path(sp).read_text(encoding="utf-8"), "P1  C2", "Demo")
+        self.assertIn("P1 C2 본문", b.text)
+        self.assertTrue(status.collect(self.cfg()).prompt_section)
+
+    def test_prompt_section_warnings(self):
+        cfg = self.cfg()
+        sp, plan = cfg.path(cfg.session_prompts), cfg.path(cfg.master_plan)
+        good_plan = Path(plan).read_text(encoding="utf-8")
+        Path(plan).write_text(good_plan.replace("| P1 |", "| P5 (재) |", 1), encoding="utf-8")
+        out = status.render(self.cfg(), status.collect(self.cfg()))
+        self.assertIn("`## P5. …` 절", out)                                       # 하네스가 읽을 수 있는 머리를 제안한다
+        Path(plan).write_text(good_plan.replace("| P1 |", "| P5.1 |", 1), encoding="utf-8")
+        out = status.render(self.cfg(), status.collect(self.cfg()))
+        self.assertIn("하네스가 읽는 id 꼴", out)                                 # 첫 토큰도 못 읽으면 읽지 못할 머리를 권하지 않는다
+        self.assertNotIn("`## P5.1. …`", out)
+        Path(plan).write_text(good_plan, encoding="utf-8")
+        good_sp = Path(sp).read_text(encoding="utf-8")
+        Path(sp).write_text(good_sp.replace("\n## 변경 이력", "\n```text\n닫지 않은 울타리\n\n## 변경 이력", 1), encoding="utf-8")
+        st = status.collect(self.cfg())
+        self.assertIsNone(st.prompt_section)                                      # 절이 없다고 오진하지 않는다
+        self.assertTrue(any("닫히지 않은 울타리" in n for n in st.notes), st.notes)
+        Path(plan).write_text(good_plan.replace("| P1 |", "| P2 |", 1), encoding="utf-8")    # 앞 절(P1)의 울타리가 P2 머리를 삼킨다
+        Path(sp).write_text(good_sp.replace("\n## 변경 이력", "\n```text\n닫지 않은 울타리\n\n## P2. 둘\n\n권고 모드: 🟢\n\n"
+                                            "```cld-body\nP2 본문\n```\n\n## 변경 이력", 1), encoding="utf-8")
+        st = status.collect(self.cfg())
+        self.assertIsNone(st.prompt_section)
+        self.assertTrue(any("머리가 울타리 안에 있다" in n for n in st.notes), st.notes)
+
+
+class TestDoneRegex(InitedRepo):
+    """S2: [plan] done_regex · «완료» 가 있는데 세지 않은 행의 ℹ."""
+
+    def test_default_and_override(self):
+        cfg = self.cfg()
+        plan = cfg.path(cfg.master_plan)
+        Path(plan).write_text("# 계획\n\n| 순번 | Phase | 무엇 | 상태 |\n|---|---|---|---|\n"
+                              "| ① | 7-4 | 빌드 | 🟢 **7-4 C4 완료(abc)** |\n| ② | 8 | 정리 | 대기 |\n"
+                              "| ③ | 9 | 남은 일 | 미완료 · abandoned |\n| ④ | 10 | 붙여 씀 | 구현완료(def) |\n", encoding="utf-8")
+        st = status.collect(self.cfg())
+        self.assertEqual([r.done for r in st.rows], [False, False, False, False])
+        self.assertTrue(any("«완료» 가 있는데" in i and "Phase 2개: 7-4 · 10 —" in i for i in st.infos), st.infos)   # «미완료» 만 세지 않는다
+        cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        good = Path(cfgp).read_text(encoding="utf-8")
+        Path(cfgp).write_text(good.replace("[plan]\n", "[plan]\ndone_regex = '완료'\n", 1), encoding="utf-8")
+        st = status.collect(self.cfg())
+        self.assertEqual([r.done for r in st.rows], [True, False, True, True])  # '완료' 는 칸 어디든 — «미완료» 에도 맞는다
+        self.assertEqual(st.next_phase.phase, "8")
+        self.assertFalse(any("«완료» 가 있는데" in i for i in st.infos))
+        Path(cfgp).write_text(good.replace("[plan]\n", "[plan]\ndone_regex = '(?<!미)완료'\n", 1), encoding="utf-8")
+        self.assertEqual([r.done for r in status.collect(self.cfg()).rows], [True, False, False, True])   # 설정 틀의 예시는 «미완료» 만 뺀다
+        Path(cfgp).write_text(good.replace("[plan]\n", "[plan]\ndone_regex = '(완료'\n", 1), encoding="utf-8")
+        r = _run(["status"], self.tmp)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("done_regex", r.stderr)
+
+
+class TestNumericPhaseInPrompts(InitedRepo):
+    """T-03: Phase id `0` · `1` 이 세션 프롬프트 틀의 `## 0.` · `## 1.` 절과 부딪치지 않는다(Phase 절 = cld-body 를 가진 절)."""
+
+    def test_build_and_status(self):
+        cfg = self.cfg()
+        sp = cfg.path(cfg.session_prompts)
+        plan = cfg.path(cfg.master_plan)
+        Path(plan).write_text(Path(plan).read_text(encoding="utf-8").replace("| P1 |", "| 1 |", 1), encoding="utf-8")
+        self.assertFalse(status.collect(self.cfg()).prompt_section)            # 틀의 «## 1. 공통 블록» 은 Phase 1 이 아니다
+        doc = Path(sp).read_text(encoding="utf-8")
+        for pid in ("0", "1"):
+            doc += f"\n## {pid}. 숫자 Phase\n\n권고 모드: 🟢\n\n```cld-body\n{pid} 본문\n```\n"
+        Path(sp).write_text(doc, encoding="utf-8")
+        for pid in ("0", "1"):
+            self.assertIn(f"{pid} 본문", prompt.build(doc, pid, "Demo").text)
+        self.assertTrue(status.collect(self.cfg()).prompt_section)
+
+
+class TestConfigStrict(InitedRepo):
+    """T-06 · T-02: git_write 는 참 · 거짓만 · 설정 틀의 extra_deny 예시가 실제로 막는다."""
+
+    def test_git_write_must_be_bool(self):
+        cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        good = Path(cfgp).read_text(encoding="utf-8")
+        for v in ('""', "[]", "0", '"false"'):
+            Path(cfgp).write_text(good.replace("git_write = true", f"git_write = {v}", 1), encoding="utf-8")
+            r = _run(["status"], self.tmp)
+            self.assertEqual(r.returncode, 2, v)
+            self.assertIn("guard.git_write", r.stderr, v)
+            ev = {"cwd": self.tmp, "tool_name": "Bash", "tool_input": {"command": "git commit -m x"}}
+            out = json.loads(_run(["hook", "pre-bash"], self.tmp, json.dumps(ev)).stdout)["hookSpecificOutput"]
+            self.assertEqual(out["permissionDecision"], "deny", v)
+            self.assertIn("설정 오류", out["permissionDecisionReason"], v)
+        Path(cfgp).write_text(good.replace("git_write = true", "git_write = false", 1), encoding="utf-8")
+        self.assertFalse(self.cfg().guard_git)                                   # 진짜 거짓은 그대로 끈다
+
+    def test_template_extra_deny_example_blocks(self):
+        tmpl = Path(ROOT, "templates", "config.toml").read_text(encoding="utf-8")
+        example = re.search(r"^extra_deny = \[\].*예: ('[^']+')", tmpl, re.M).group(1)
+        cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        good = Path(cfgp).read_text(encoding="utf-8")
+        Path(cfgp).write_text(good.replace("extra_deny = []", f"extra_deny = [{example}]", 1), encoding="utf-8")
+        ev = {"cwd": self.tmp, "tool_name": "Bash", "tool_input": {"command": "pip install x"}}
+        out = json.loads(_run(["hook", "pre-bash"], self.tmp, json.dumps(ev)).stdout)["hookSpecificOutput"]
+        self.assertIn("guard.extra_deny", out["permissionDecisionReason"])
+        self.assertNotIn("설정 오류", out["permissionDecisionReason"])
+
+    def test_rules_have_no_doc_paths(self):
+        cfg = self.cfg()
+        for f in os.listdir(os.path.join(self.tmp, ".claude", "rules")):
+            text = Path(self.tmp, ".claude", "rules", f).read_text(encoding="utf-8")
+            for p in (cfg.master_plan, cfg.session_prompts, cfg.handover):
+                self.assertNotIn(p, text, f)
+
+
+class TestCopies(unittest.TestCase):
+    """S2: 복사 설치 갱신(T-01 · T-07) · doctor · init --upgrade-copies."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="cld_copies_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def settings(self) -> dict:
+        return json.loads(Path(self.tmp, ".claude", "settings.json").read_text(encoding="utf-8"))
+
+    def test_foreign_hook_in_same_group_keeps_matcher(self):
+        os.makedirs(os.path.join(self.tmp, ".claude"))
+        cmd = "python \"$CLAUDE_PROJECT_DIR/.cld/harness/cld.py\" hook "
+        old = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": cmd + "pre-bash"},
+                                                                    {"type": "command", "command": "other-tool"}]}]}}
+        Path(self.tmp, ".claude", "settings.json").write_text(json.dumps(old), encoding="utf-8")
+        r = _install(self.tmp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("새 묶음으로 뗌", r.stdout)
+        pre = self.settings()["hooks"]["PreToolUse"]
+        self.assertEqual([(e["matcher"], [h["command"] for h in e["hooks"]]) for e in pre],
+                         [("Bash", ["other-tool"]), ("Bash|PowerShell", [cmd + "pre-bash"])])   # 남의 훅은 넓어지지 않는다
+        r2 = _install(self.tmp)
+        self.assertIn("훅 이미 있음", r2.stdout)
+        self.assertEqual(len(self.settings()["hooks"]["PreToolUse"]), 2)
+
+    def test_reinstall_upgrades_older_harness_only(self):
+        from cldlib import __version__, copies
+        self.assertEqual(_install(self.tmp).returncode, 0)
+        init_py = Path(self.tmp, ".cld", "harness", "cldlib", "__init__.py")
+        init_py.write_text(init_py.read_text(encoding="utf-8").replace(f'"{__version__}"', '"0.2.0"'), encoding="utf-8")
+        skill = Path(self.tmp, ".claude", "skills", "cld-verify", "SKILL.md")
+        skill.write_text(skill.read_text(encoding="utf-8") + "손으로 더한 절\n", encoding="utf-8")
+        r = _install(self.tmp)
+        self.assertIn(f"갱신(0.2.0 → {__version__})", r.stdout)
+        self.assertEqual(copies.harness_version(os.path.join(self.tmp, ".cld", "harness")), __version__)
+        self.assertIn("원본과 다른 사본 1개", r.stdout)
+        self.assertIn("손으로 더한 절", skill.read_text(encoding="utf-8"))       # 스킬 사본은 덮지 않는다
+        init_py.write_text(init_py.read_text(encoding="utf-8").replace(f'"{__version__}"', '"9.9.9"'), encoding="utf-8")
+        r = _install(self.tmp)
+        self.assertIn("⚠ 건너뜀(사본 9.9.9", r.stdout)
+        self.assertEqual(copies.harness_version(os.path.join(self.tmp, ".cld", "harness")), "9.9.9")   # 내리지 않는다
+
+    def test_doctor(self):
+        self.assertEqual(_install(self.tmp).returncode, 0)
+        r = _run(["doctor"], self.tmp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for row in ("| 하네스 판 | ✓", "| 복사본 | ✓", "| 규칙 | ✓", "| 훅 | ✓", "| 문서 셋 main(기본) | ✓", "| Python | ✓"):
+            self.assertIn(row, r.stdout)
+        self.assertIn("Bash\\|PowerShell", r.stdout)                                # 표 칸의 | 를 이스케이프한다
+        skill = Path(self.tmp, ".claude", "skills", "cld-verify", "SKILL.md")
+        lf = skill.read_bytes().replace(b"\r\n", b"\n")
+        for data in (lf, lf.replace(b"\n", b"\r\n")):                               # 줄 끝 차이는 무시한다
+            skill.write_bytes(data)
+            self.assertIn("| 복사본 | ✓", _run(["doctor"], self.tmp).stdout)
+        skill.write_text(skill.read_text(encoding="utf-8") + "더한 줄\n", encoding="utf-8")
+        s = self.settings()
+        s["hooks"]["PreToolUse"][0]["matcher"] = "Bash"
+        Path(self.tmp, ".claude", "settings.json").write_text(json.dumps(s), encoding="utf-8")
+        before = Path(self.tmp, ".claude", "settings.json").read_bytes()
+        r = _run(["doctor"], self.tmp)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("| 복사본 | ⚠", r.stdout)
+        self.assertIn("다름(줄 +1) .claude/skills/cld-verify/SKILL.md", r.stdout)
+        self.assertIn("| 훅 | ⚠", r.stdout)
+        self.assertIn("PowerShell 가 없다", r.stdout)
+        self.assertEqual(Path(self.tmp, ".claude", "settings.json").read_bytes(), before)   # 읽기만 한다
+        copy = subprocess.run([sys.executable, os.path.join(self.tmp, ".cld", "harness", "cld.py"), "doctor"], cwd=self.tmp,
+                              capture_output=True, text=True, encoding="utf-8", timeout=120, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+        self.assertEqual(copy.returncode, 0, copy.stderr)
+        self.assertIn("원본 없음", copy.stdout)                                  # 사본으로 돌면 원본과 대 볼 수 없다
+
+    def test_upgrade_copies(self):
+        self.assertEqual(_install(self.tmp).returncode, 0)
+        skill = Path(self.tmp, ".claude", "skills", "cld-verify", "SKILL.md")
+        orig = skill.read_text(encoding="utf-8")
+        skill.write_text(orig + "옛 줄\n", encoding="utf-8")
+        rule = Path(self.tmp, ".claude", "rules", "cld-process.md")
+        rule_orig = rule.read_text(encoding="utf-8")
+        rule.write_text(rule_orig + "손으로 고친 규칙\n", encoding="utf-8")
+        s = self.settings()
+        s["hooks"]["PreToolUse"][0]["matcher"] = "Bash"
+        Path(self.tmp, ".claude", "settings.json").write_text(json.dumps(s), encoding="utf-8")
+        r = _run(["init", "--target", self.tmp, "--upgrade-copies"], self.tmp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(skill.read_text(encoding="utf-8"), orig)
+        self.assertIn("옛 줄", Path(str(skill) + ".cldbak").read_text(encoding="utf-8"))
+        self.assertIn("손으로 고친 규칙", rule.read_text(encoding="utf-8"))      # 규칙은 --force-rules 일 때만
+        self.assertIn("--force-rules", r.stdout)
+        self.assertEqual(self.settings()["hooks"]["PreToolUse"][0]["matcher"], "Bash|PowerShell")
+        r = _run(["init", "--target", self.tmp, "--upgrade-copies", "--force-rules"], self.tmp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(rule.read_text(encoding="utf-8"), rule_orig)
+        self.assertEqual(_run(["init", "--target", self.tmp, "--force-rules"], self.tmp).returncode, 2)
+        skill.write_text(orig + "둘째 손 수정\n", encoding="utf-8")                 # 다음 갱신이 앞 백업을 덮지 않는다
+        r = _run(["init", "--target", self.tmp, "--upgrade-copies"], self.tmp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("백업 SKILL.md.cldbak.2", r.stdout)                         # 출력은 실제 백업 이름을 보인다
+        self.assertIn("옛 줄", Path(str(skill) + ".cldbak").read_text(encoding="utf-8"))
+        self.assertIn("둘째 손 수정", Path(str(skill) + ".cldbak.2").read_text(encoding="utf-8"))
+
+    def test_unreadable_settings_stops_before_any_change(self):
+        from cldlib import __version__, copies
+        self.assertEqual(_install(self.tmp).returncode, 0)
+        skill = Path(self.tmp, ".claude", "skills", "cld-verify", "SKILL.md")
+        skill.write_text(skill.read_text(encoding="utf-8") + "손 수정\n", encoding="utf-8")
+        before = skill.read_bytes()
+        init_py = Path(self.tmp, ".cld", "harness", "cldlib", "__init__.py")
+        init_py.write_text(init_py.read_text(encoding="utf-8").replace(f'"{__version__}"', '"0.2.0"'), encoding="utf-8")
+        Path(self.tmp, ".claude", "settings.json").write_text("{ 깨진 json", encoding="utf-8")
+        r = _run(["init", "--target", self.tmp, "--upgrade-copies", "--upgrade-harness"], self.tmp)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("settings.json", r.stderr)
+        self.assertEqual(skill.read_bytes(), before)                              # 사본도
+        self.assertFalse(os.path.exists(str(skill) + ".cldbak"))
+        self.assertEqual(copies.harness_version(os.path.join(self.tmp, ".cld", "harness")), "0.2.0")   # 하네스도 그대로다
+
+    def test_upgrade_refuses_downgrade_and_dry_run_writes_nothing(self):
+        from cldlib import __version__
+        self.assertEqual(_install(self.tmp).returncode, 0)
+        skill = Path(self.tmp, ".claude", "skills", "cld-verify", "SKILL.md")
+        skill.write_text(skill.read_text(encoding="utf-8") + "손 수정\n", encoding="utf-8")
+        before = skill.read_bytes()
+        r = _run(["init", "--target", self.tmp, "--upgrade-copies", "--dry-run"], self.tmp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("바꿈", r.stdout)
+        self.assertEqual(skill.read_bytes(), before)                              # dry-run 은 쓰지 않는다
+        self.assertFalse(os.path.exists(str(skill) + ".cldbak"))
+        init_py = Path(self.tmp, ".cld", "harness", "cldlib", "__init__.py")
+        init_py.write_text(init_py.read_text(encoding="utf-8").replace(f'"{__version__}"', '"9.9.9"'), encoding="utf-8")
+        for flags in (["--upgrade-copies"], ["--upgrade-harness"], ["--upgrade-copies", "--upgrade-harness"]):
+            r = _run(["init", "--target", self.tmp, *flags], self.tmp)
+            self.assertEqual(r.returncode, 2, flags)
+            self.assertIn("낮추지 않는다", r.stderr)
+        self.assertEqual(skill.read_bytes(), before)
+        self.assertIn('"9.9.9"', init_py.read_text(encoding="utf-8"))
+        r = _run(["doctor"], self.tmp)
+        self.assertIn("이 도구가 사본보다 낡았다", r.stdout)                        # 낡은 도구는 갱신을 권하지 않는다
+        self.assertNotIn("--upgrade-copies`", r.stdout.split("복사본 |", 1)[1].split("\n", 1)[0])
+
+    def test_reinstall_on_adopted_repo_lays_nothing_new(self):
+        os.makedirs(os.path.join(self.tmp, "notes"))
+        for f in ("plan.md", "prompts.md"):
+            Path(self.tmp, "notes", f).write_text("# x\n", encoding="utf-8")
+        Path(self.tmp, "notes", "handover.md").write_text("# h\n\n" + handover.MARKER + "\n", encoding="utf-8")
+        adopt = ["--adopt", "--master-plan", "notes/plan.md", "--session-prompts", "notes/prompts.md", "--handover", "notes/handover.md",
+                 "--rules", "process,verification", "--cursor"]
+        self.assertEqual(_install(self.tmp, *adopt).returncode, 0)
+        before = sorted(os.path.relpath(os.path.join(b, f), self.tmp) for b, _d, fs in os.walk(self.tmp) for f in fs)
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "install.py"), "--target", self.tmp, "--name", "X",
+                            "--date", "2026-12-31", "--cursor"], capture_output=True, text=True, encoding="utf-8", timeout=120,
+                           env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("설정이 있다", r.stdout)
+        after = sorted(os.path.relpath(os.path.join(b, f), self.tmp) for b, _d, fs in os.walk(self.tmp) for f in fs)
+        self.assertEqual(after, before)                                           # 병렬 문서 · 고르지 않은 규칙이 생기지 않는다
+
+    def test_hook_state_semantics(self):
+        from cldlib import copies
+        os.makedirs(os.path.join(self.tmp, ".claude"))
+        cmd = "python \"$CLAUDE_PROJECT_DIR/.cld/harness/cld.py\" hook "
+
+        def state(pre: object, start: object = "startup|resume|clear|compact|fork", extra: dict = None) -> tuple[bool, str]:
+            ev = {"PreToolUse": [{"hooks": [{"type": "command", "command": cmd + "pre-bash"}]}],
+                  "SessionStart": [{"matcher": start, "hooks": [{"type": "command", "command": cmd + "session-start"}]}],
+                  "Stop": [{"hooks": [{"type": "command", "command": cmd + "stop"}]}]}
+            if pre is not None:
+                ev["PreToolUse"][0]["matcher"] = pre
+            Path(self.tmp, ".claude", "settings.json").write_text(json.dumps({"hooks": ev, **(extra or {})}), encoding="utf-8")
+            return copies.hook_state(self.tmp)
+
+        for ok_matcher in (None, "", "*", "Bash|PowerShell", "Bash|Power.*", "^Bash$|Power"):
+            self.assertTrue(state(ok_matcher)[0], ok_matcher)                     # 모든 도구 · 정규식(부분 일치)도 PowerShell 에 맞는다
+        old = state("Bash")
+        self.assertFalse(old[0])
+        self.assertIn("--upgrade-copies", old[1])
+        hand = state("Bash|Edit")
+        self.assertFalse(hand[0])
+        self.assertIn("손으로 고친다", hand[1])                                   # 사용자 matcher 는 갱신이 고치지 않는다
+        state("Bash|PowerShell")
+        s = json.loads(Path(self.tmp, ".claude", "settings.json").read_text(encoding="utf-8"))
+        s["hooks"]["PreToolUse"][0]["hooks"] = cmd + "pre-bash"
+        Path(self.tmp, ".claude", "settings.json").write_text(json.dumps(s), encoding="utf-8")
+        flat = copies.hook_state(self.tmp)
+        self.assertFalse(flat[0])                                                 # matcher 가 맞아도 Claude Code 가 쓰지 못하는 꼴이다
+        self.assertIn("hooks 가 목록이 아니다", flat[1])
+        Path(self.tmp, ".claude", "settings.json").write_text(json.dumps({"enabledPlugins": {"closed-loop-dev@closed-loop-dev": False}}),
+                                                             encoding="utf-8")
+        off = copies.hook_state(self.tmp)
+        self.assertFalse(off[0])
+        self.assertIn("플러그인이 꺼져 있다", off[1])                              # 프로젝트에서 끈 플러그인은 ✓ 가 아니다
+        state("Bash|PowerShell")
+        s = json.loads(Path(self.tmp, ".claude", "settings.json").read_text(encoding="utf-8"))
+        s["hooks"]["PreToolUse"] = [{"matcher": "Bash", "hooks": cmd + "pre-bash"}]          # hooks 가 목록이 아닌 깨진 꼴
+        Path(self.tmp, ".claude", "settings.json").write_text(json.dumps(s), encoding="utf-8")
+        self.assertIn("이미 있음", copies.merge_hooks(os.path.join(self.tmp, ".claude", "settings.json"), False))
+        after = json.loads(Path(self.tmp, ".claude", "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(after["hooks"]["PreToolUse"], s["hooks"]["PreToolUse"])             # 글자로 쪼개지 않고 그대로 둔다
+
+    def test_copy_harness_with_upgrade_harness_is_clean_error(self):
+        self.assertEqual(_install(self.tmp).returncode, 0)
+        for flags in (["--upgrade-copies", "--upgrade-harness"], ["--upgrade-harness"]):
+            copy = subprocess.run([sys.executable, os.path.join(self.tmp, ".cld", "harness", "cld.py"), "init", "--target", self.tmp,
+                                   *flags], capture_output=True, text=True, encoding="utf-8", timeout=120,
+                                  env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+            self.assertEqual(copy.returncode, 2, copy.stderr)
+            self.assertIn("새 판 도구", copy.stderr)                              # 제 위에 베끼다 트레이스백이 나지 않는다
+            self.assertNotIn("Traceback", copy.stderr)
+
+    def test_upgrade_copies_plugin_repo_and_guards(self):
+        initcmd.run(self.tmp, "P", slug="p", date="2026-12-07")                 # 플러그인 설치 꼴: 복사본 · 훅 설정 없음
+        r = _run(["init", "--target", self.tmp, "--upgrade-copies"], self.tmp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("건너뜀(복사본 없음", r.stdout)
+        self.assertIn("건너뜀(cld 훅 없음", r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, ".claude", "skills")))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, ".claude", "settings.json")))
+        sub = os.path.join(self.tmp, "sub")
+        os.makedirs(sub)
+        self.assertEqual(_run(["init", "--target", sub, "--upgrade-copies"], self.tmp).returncode, 2)   # 위 폴더 설정을 잡지 않는다
+        copy = subprocess.run([sys.executable, os.path.join(self.tmp, ".cld", "harness", "cld.py"), "init", "--target", self.tmp,
+                               "--upgrade-copies"], capture_output=True, text=True, encoding="utf-8", timeout=120,
+                              env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+        self.assertEqual(copy.returncode, 2)
+        self.assertIn("원본", copy.stderr)
 
 
 class TestManifests(unittest.TestCase):
