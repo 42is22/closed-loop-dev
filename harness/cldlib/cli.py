@@ -42,6 +42,14 @@ def _write_keep_eol(path: str, text_lf: str, original_raw: bytes) -> None:
     os.replace(tmp, path)
 
 
+def _load(root: str) -> cfgmod.Config:
+    """설정을 읽고, 읽지 않은 키(T-13)를 stderr 에 ℹ 로 알린다(표준 출력은 명령의 결과라 건드리지 않는다)."""
+    cfg = cfgmod.load(root)
+    for n in cfg.notes:
+        print(f"ℹ {n}", file=sys.stderr)
+    return cfg
+
+
 def _refuse_downgrade(target: str) -> bool:
     """대상의 하네스 사본이 이 도구보다 새 판이면 알리고 참(갱신하지 않는다 — 낡은 도구로 내리지 않는다)."""
     have = copies.harness_version(os.path.join(os.path.abspath(target), ".cld", "harness"))
@@ -68,7 +76,7 @@ def cmd_init(a) -> int:
         if not copies.has_sources():      # 대상 사본으로 돌면 원본이 없다 — 하네스를 제 위에 베끼기 전에 멈춘다
             raise copies.SourceError(f"원본(skills · agents · rules · hooks)이 없다: {copies.TOOL_ROOT} — 도구(플러그인 · 클론)의 "
                                      "harness/cld.py 로 돈다")
-        cfg = cfgmod.load(a.target)       # 규칙을 지금 설정 값으로 렌더한다 — 설정이 없으면 먼저 init
+        cfg = _load(a.target)             # 규칙을 지금 설정 값으로 렌더한다 — 설정이 없으면 먼저 init
         if os.path.normcase(cfg.root) != os.path.normcase(os.path.abspath(a.target)):   # 위 폴더의 설정을 잡지 않는다
             print(f"대상({os.path.abspath(a.target)})에 .cld/config.toml 이 없다(찾은 설정은 {cfg.root}) — 먼저 init", file=sys.stderr)
             return 2
@@ -108,14 +116,14 @@ def cmd_init(a) -> int:
 
 
 def cmd_status(a) -> int:
-    cfg = cfgmod.load(a.root)
+    cfg = _load(a.root)
     print(status.render_all(cfg, status.collect_all(cfg, a.docset), short=a.short))
     return 0
 
 
 def _view(a) -> tuple[cfgmod.Config, cfgmod.DocSet]:
     """``--set`` 이 고른 셋(없으면 기본 셋)을 가리키는 설정과 그 셋."""
-    cfg = cfgmod.load(a.root)
+    cfg = _load(a.root)
     ds = cfg.docset(a.docset)
     if not a.docset and not ds.active:     # 끝난 기본 셋에 모르고 쓰지 않게 한다(고른 것은 막지 않는다)
         others = ", ".join(d.name for d in cfg.active_sets()) or "없음"
@@ -175,15 +183,50 @@ def cmd_patch(a) -> int:
 
 
 def cmd_gates(a) -> int:
-    cfg = cfgmod.load(a.root)
+    cfg = _load(a.root)
     if a.action == "list":
         for g in cfg.gates:
             print(f"  group={g.group} {g.name}: {' '.join(g.cmd)}" + (f"  expect={g.expect!r}" if g.expect else ""))
         return 0
+    if (a.eol or a.overlay) and not a.tree:
+        print("--eol · --overlay 는 --tree <rev> 와 함께 쓴다", file=sys.stderr)
+        return 2
+    if a.only and a.changed:
+        print("--only 와 --changed 는 함께 쓰지 않는다(게이트를 고르는 방법은 하나)", file=sys.stderr)
+        return 2
     out = a.out or tempfile.mkdtemp(prefix="cld_gates_")
-    res = gatesmod.run(cfg, out, a.only.split(",") if a.only else None)
+    stale = os.path.join(out, "summary.json")
+    if os.path.exists(stale):                    # 시작 전에 실패해도 앞 실행의 증거가 이번 것처럼 남지 않게 한다
+        try:
+            os.remove(stale)
+        except OSError as e:
+            raise RuntimeError(f"앞 실행의 summary.json 을 지우지 못했다: path={stale} error={e}") from None
+    state = tree.repo_state(cfg.root)            # 게이트를 돌기 전의 저장소 상태 — 증거(summary.json)
+    if state.error:
+        print(f"⚠ 작업 트리 지문을 읽지 못했다 — summary.json 의 dirty · dirty_digest 는 null 이다: {state.error}", file=sys.stderr)
+    if a.overlay and tree.resolve(cfg.root, a.tree) != state.head:   # 바뀐 파일은 HEAD 대비다 — 다른 커밋에 얹으면 섞인 트리가 된다
+        print(f"--overlay 는 --tree HEAD 와 함께 쓴다(작업 트리의 변경은 HEAD 대비다): rev={a.tree}", file=sys.stderr)
+        return 2
+    run_cfg, git_env, full = cfg, (), None
+    if a.tree:                                   # 깨끗한 트리를 풀고 그 트리의 (커밋된) 설정으로 돈다
+        tdir = os.path.join(out, "tree")
+        full = tree.extract(cfg.root, a.tree, tdir, eol=a.eol or "repo", overlay=a.overlay)
+        if not os.path.isfile(os.path.join(tdir, cfgmod.CONFIG_REL)):   # 위 폴더로 찾아 올라가 남의 설정을 잡지 않는다
+            raise cfgmod.ConfigError(f"풀린 트리에 {cfgmod.CONFIG_REL} 이 없다(rev={a.tree} = {full[:12]}) — --tree 는 커밋된 설정으로 돈다. "
+                                     f"설정을 추적하지 않는 저장소면 --tree 없이 돈다: tree={tdir}")
+        run_cfg = _load(tdir)
+        git_env = (("GIT_DIR", tree.git_dir(cfg.root)), ("GIT_WORK_TREE", run_cfg.root))
+    changed = tree.changed_paths(cfg.root, a.changed, full, a.overlay) if a.changed else None
+    sel = gatesmod.select(run_cfg, a.only.split(",") if a.only else None, changed, a.changed)
+    res = gatesmod.run(run_cfg, out, sel=sel, git_env=git_env, tree_rev=full, eol=a.eol, overlay=a.overlay, state=state)
     for r in res:
         print(f"  [{'PASS' if r.ok else 'FAIL'}] {r.name} exit={r.exit} {r.seconds:.0f}s :: {r.note}")
+    for g, why in sel.skipped:
+        print(f"  [SKIP] {g.name} :: {why}")
+    if full:
+        print(f"트리: {full[:12]} → {run_cfg.root} (eol={a.eol or 'repo'}{' · overlay' if a.overlay else ''})")
+    if not res:
+        print(f"⚠ 고른 게이트 0 — 바뀐 파일이 어느 watches 에도 맞지 않는다(--changed {a.changed}). 전부 돌리려면 --changed 를 뺀다")
     print(f"결과: {sum(r.ok for r in res)}/{len(res)} PASS · 로그 {out}")
     return 0 if all(r.ok for r in res) else 1
 
@@ -199,7 +242,7 @@ def cmd_tree(a) -> int:
 
 
 def cmd_verify(a) -> int:
-    cfg = cfgmod.load(a.root)
+    cfg = _load(a.root)
     sc = verify.scope(cfg, a.base, a.head)
     scratch = a.scratch or os.path.join(tempfile.gettempdir(), f"cld_verify_{a.head[:12]}")
     text = verify.render(sc, verify.agent_rules(cfg, scratch))
@@ -214,7 +257,7 @@ def cmd_verify(a) -> int:
 
 
 def cmd_doctor(a) -> int:
-    cfg = cfgmod.load(a.root)
+    cfg = _load(a.root)
     print(doctor.render(cfg, doctor.run(cfg)))
     return 0
 
@@ -281,6 +324,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("action", choices=["run", "list"])
     s.add_argument("--out", default="")
     s.add_argument("--only", default="", help="쉼표로 이름")
+    s.add_argument("--changed", default="", metavar="BASE",
+                   help="BASE 대비 바뀐 파일(작업 트리 · 추적 안 된 파일 포함 · --tree 면 BASE..REV)에 watches 가 맞는 게이트와 watches 없는 게이트만")
+    s.add_argument("--tree", default="", metavar="REV", help="<out>/tree 에 REV 의 깨끗한 트리를 풀고 그 트리(커밋된 설정)로 돈다")
+    s.add_argument("--eol", choices=["repo", "checkout"], default=None,
+                   help="--tree 의 줄 끝: repo(기본 · core.autocrlf 끔) · checkout(체크아웃과 같다)")
+    s.add_argument("--overlay", action="store_true",
+                   help="--tree 위에 작업 트리의 바뀐 파일(HEAD 대비 · 추적 안 된 파일 포함)을 올리고 지운 파일은 지운다")
     s.set_defaults(fn=cmd_gates)
 
     s = sub.add_parser("tree", help="커밋을 깨끗한 트리로 푼다")

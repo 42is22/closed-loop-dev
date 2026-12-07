@@ -41,7 +41,7 @@ extra_deny = []                # 더 막을 명령의 정규식(예: '\bpip\s+in
 [hooks]
 session_start = true           # 세션 시작 때 폐루프 상태를 문맥으로 넣는다
 stop_reminder = true           # 코드가 바뀌었는데 인수인계가 그대로면 멈출 때 알린다(막지 않는다)
-code_paths = ["src"]           # «코드» 로 볼 경로
+code_paths = ["src"]           # «코드» 로 볼 경로(문자열 목록 — "src" 하나여도 목록으로)
 
 [verify]
 heavy_processes = []           # 검증 에이전트가 띄우면 안 되는 것(빌드 · 서버 · 긴 게이트) — 에이전트 규칙 문장에 들어간다
@@ -51,11 +51,17 @@ heavy_processes = []           # 검증 에이전트가 띄우면 안 되는 것
 # "src/*" = "정합성 — 바뀐 코드가 주장대로 도는가"
 
 # 게이트 — 같은 group 은 동시에, group 은 오름차순. cmd 는 인자 목록(셸을 거치지 않는다).
-# expect 가 있으면 출력에 그 정규식이 있어야 통과다.
+# 판정 순서: 시간 안 · exit 0 · reject 가 출력에 없다 · expect 가 출력에 있다 · count 로 뽑은 수가 count_min · count_eq 에 맞는다.
+# reject · count · count_min · count_eq · watches · needs_git 은 선택이다.
 # [[gates]]
 # name = "unit"
 # cmd = ["python", "-m", "unittest", "discover", "-s", "tests"]
 # group = 1
 # expect = "OK"
+# reject = 'Ran 0 tests'           # 출력에 있으면 실패(공허 통과 문구)
+# count = 'Ran (\d+) tests?'       # 그룹 하나로 수를 뽑는다(마지막 일치). 못 뽑으면 실패
+# count_min = 1                    # count 와 함께 쓴다. 수가 정확해야 하면 count_eq = <수>
+# watches = ["src/*", "tests/*"]   # `gates run --changed <base>` 때 바뀐 파일이 하나라도 맞으면 돈다(없으면 늘 돈다 · * 는 / 도 넘는다)
+# needs_git = false                # `gates run --tree <rev>` 때 GIT_DIR · GIT_WORK_TREE 를 넣는다(게이트가 git 을 읽을 때)
 # timeout = 1800
 # env = { PYTHONIOENCODING = "utf-8" }

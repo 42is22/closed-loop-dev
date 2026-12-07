@@ -135,7 +135,7 @@ Python 3.11+ 표준 라이브러리만 쓴다. 대상 저장소에서 `python .c
 | `handover new --phase <id> --title <t>` · `handover check [--phase id]` | 맨 위에 네 칸 틀 · 네 칸 유무 · 순서 · 빈 칸 · 자리표시 · 길이 · 못 읽는 머리. 커밋 단계는 `--phase "P4 C2"` |
 | `doctor` | 설치 진단(읽기만) — 하네스 판 · 복사본 · 규칙 · 훅 matcher · 문서 셋 · Python. 설정을 읽으면 경고가 있어도 exit 0. 도구의 `cld.py` 로 돈다 |
 | `init --target <저장소> --upgrade-harness` · `--upgrade-copies [--force-rules]` | 하네스 사본 · 스킬 · 에이전트 사본 · 훅 matcher(· 규칙)를 새 판으로(`.cldbak` 백업). 도구의 `cld.py` 로 돈다. 대상 사본이 도구보다 새 판이면 거부한다 |
-| `gates list` · `gates run [--out d] [--only a,b]` | `[[gates]]` 를 group 순서로(같은 group 은 동시) · 로그 · `summary.txt` · 하나라도 실패면 exit 1 |
+| `gates list` · `gates run [--out d] [--only a,b \| --changed <base>] [--tree <rev> [--eol repo\|checkout] [--overlay]]` | `[[gates]]` 를 group 순서로(같은 group 은 동시) · 로그 · `summary.txt` · `summary.json`(증거) · 하나라도 실패면 exit 1. 아래 «게이트» |
 | `patch <spec.json> [--check]` | 정확한 자리 치환 — 자리는 정확히 N번 · 줄 끝(CRLF · LF) 보존 · 전부 또는 전무 |
 | `tree <rev> --out d [--subst T:]` | 커밋을 깨끗한 트리로(`git archive` · 추적 파일만) · Windows 긴 경로면 짧은 드라이브 |
 | `verify scope <base> <head> [--out f]` | 커밋 · 바뀐 파일 · 제안 관점 · 에이전트 공통 규칙 문장 |
@@ -167,6 +167,40 @@ handover = "C:/notes/b_handover.md"   # 저장소 밖 문서도 된다
 {"edits": [{"path": "docs/X.md", "old": "바꿀 자리(정확히)", "new": "새 글", "count": 1}]}
 ```
 
+### 게이트
+
+판정은 시간 초과 · exit 코드 · `reject` · `expect` · `count` 순서다. 앞에서 실패하면 그 사유를 쓴다. 정규식 칸은 출력 전체(stdout + stderr)에 `re.search` 로 대 보고 플래그를 붙이지 않는다. 그래서 `^` · `$` 는 출력의 맨 앞 · 맨 끝이다. 줄마다 대 보려면 `(?m)` 을 앞에 붙인다.
+
+| 칸(선택) | 판정 |
+|---|---|
+| `reject` | 정규식이 출력에 있으면 실패 «금지 문구: <첫 일치>». 공허 통과 문구(`Ran 0 tests`)를 막는다 |
+| `expect` | 정규식이 출력에 없으면 실패 «기대 문구 없음» |
+| `count` · `count_min` · `count_eq` | `count` 정규식의 마지막 일치에서 첫 그룹을 정수로 뽑는다. 못 뽑으면 «수 없음», 어기면 «수 <n>, 기대 ≥<m>» · «= <m>». `count_min` · `count_eq` 는 `count` 와 함께 쓴다 |
+| `watches` | glob 목록(fnmatch · `[verify.lenses]` 와 같다 — `*` 는 `/` 도 넘는다). `--changed <base>` 때 바뀐 파일이 하나라도 맞으면 돈다. 없는 게이트는 늘 돈다 |
+| `needs_git` | `--tree` 때 이 게이트에 `GIT_DIR`(저장소의 git 폴더) · `GIT_WORK_TREE`(풀린 트리)를 넣는다 |
+
+실행 인자는 넷이다.
+
+- `--changed <base>` 의 바뀐 파일은 `base` 대비 작업 트리(추적 파일)와 추적 안 된 파일이다. `--tree` 와 함께면 `base..<rev>` 이고, `--overlay` 면 작업 트리 변경을 더한다. 이름 바꿈은 옛 경로와 새 경로를 둘 다 넣는다. 고른 게이트가 0 이면 ⚠ 와 함께 exit 0 이다. `--only` 와는 함께 쓰지 않는다.
+- `--tree <rev>` 는 `<out>/tree` 에 깨끗한 트리를 풀고 그 트리를 루트로 돈다. 설정도 트리 안의 `.cld/config.toml` 을 쓴다. 그 설정은 커밋된 것이고, `--overlay` 면 작업 트리의 것이다. 트리에 설정이 없으면 설정 오류다. 모든 게이트의 환경에서 호출자의 저장소 지정 변수(`GIT_DIR` · `GIT_WORK_TREE` · `GIT_INDEX_FILE` 등)를 지우고, 트리 위 폴더로 `.git` 을 찾아 올라가지 않게 `GIT_CEILING_DIRECTORIES` 를 둔다. 풀린 트리는 `git archive` 결과다. 그래서 `.gitattributes` 의 `export-ignore` 파일은 빠지고 `export-subst` 는 치환된다(`--overlay` 면 치환하지 않는다).
+- `--eol repo`(기본)는 `core.autocrlf` 만 끄고 푼다. `.gitattributes` 의 `text` · `eol` 규칙은 git 이 그대로 적용한다. 그래서 `eol=crlf` 파일은 CRLF 이고, `text=auto` 파일은 `core.eol`(Git for Windows 기본 CRLF)을 따른다. 저장된 바이트와 다를 수 있다. `--eol checkout` 은 체크아웃과 같은 줄 끝이다(`git archive` 는 `core.autocrlf` 와 `.gitattributes` 를 따른다 · 2026-12-07 Windows 실측).
+- `--overlay` 는 `--tree HEAD` 와만 쓴다. HEAD 위에 작업 트리의 바뀐 파일(HEAD 대비 · 추적 안 된 파일 포함 · `.gitignore` 제외)을 올린다. HEAD 대비 지운 경로는 뺀다. 작업 트리에서 지운 파일과 `git rm --cached` 로 추적을 끊은 파일이 여기 든다. 커밋 전 깨끗한 트리 시험에 쓴다. 임시 인덱스에서 git 이 커밋할 때처럼 정규화하므로 줄 끝이 섞이지 않는다.
+
+경로는 설정 루트 기준이다. 설정 루트가 git 최상위의 하위 폴더면 풀린 트리 · 바뀐 파일 · 덧씌우기가 모두 그 폴더로 한정된다.
+
+`summary.json` 은 증거다. 시작 때 `--out` 의 앞 실행 `summary.json` 을 지운다. 게이트를 돌기 전에 `finished: null` 로 먼저 쓰고 끝나면 바꿔 단다. 필드는 아래와 같다.
+
+| 필드 | 뜻 |
+|---|---|
+| `harness` · `root` | 하네스 판 · 게이트를 돈 루트(`--tree` 면 풀린 트리) |
+| `tree` · `eol` · `overlay` | `--tree` 로 푼 커밋 · 줄 끝 · 덧씌움(없으면 null · null · false) |
+| `head` · `dirty` · `dirty_digest` | 저장소 HEAD · 작업 트리가 HEAD 와 다른가 · `git diff HEAD --binary` 와 추적 안 된 파일 목록의 sha256(저장소 전체). git 이 아니면 셋 다 null. `--tree` 여도 저장소의 상태다 |
+| `state_error` | HEAD 는 읽었는데 지문을 읽지 못한 사유(객체 손상 등). 이때 `dirty` · `dirty_digest` 는 null 이고 게이트는 돈다 |
+| `started` · `finished` | ISO 시각. 중간에 멈추면 `finished` 가 null 이다 |
+| `selected_by` | `all` · `only:<이름들>` · `changed:<base>` |
+| `gates[]` | `name` · `ok` · `exit` · `seconds` · `note` · `count` · `selected_reason` |
+| `skipped[]` | `name` · `reason`(`--changed` 로 건너뛴 게이트) |
+
 ## 문서 형식의 약속
 
 - 절은 `## <id>. <제목>` 이다. id 는 공백 · 마침표가 없는 토큰(`P1` · `7E` · `4M-C1`)이다. 커밋 단계는 토큰 뒤에 빈칸과 `C<숫자><영숫자>` 를 붙인다(`## P4 C2.` · `## P5 C1b.` — id 는 `P4 C2`). id 는 빈칸 하나로 정규화해 비교한다.
@@ -178,22 +212,26 @@ handover = "C:/notes/b_handover.md"   # 저장소 밖 문서도 된다
 
 | 표 | 키 | 뜻 |
 |---|---|---|
+| `[project]` | `name` · `lang` | 프로젝트 이름 · 언어 |
 | `[docs]` | `master_plan` · `session_prompts` · `handover` · `tasks_dir` · `changelog` · `name`(«main») · `active`(true) | 기본 문서 셋과 저장소 공통 경로. 경로는 저장소 루트 기준 상대 경로이거나 절대 경로(저장소 밖 문서)다 |
 | `[docsets.<이름>]` | `master_plan` · `session_prompts` · `handover`(필수) · `state_column` · `done_regex` · `active` | 더 두는 문서 셋. `tasks_dir` · `changelog` 는 두지 않는다(저장소 공통). 끝난 셋은 `active = false`. 셋 이름(과 `[docs] name`)은 글자 · 숫자 · `_` 로 시작하고 `.` · `-` 를 섞는 낱말이다(한글 가능 · 빈칸 없음) |
 | `[plan]` | `state_column`(«상태») · `done_regex`(`^\W*(완료\|done\|✅)`) | Phase 표에서 상태를 읽는 열 · 끝난 행 판정(대소문자 무시 · 칸 어디든 search) |
 | `[prompt]` | `header_max_lines`(10) · `ultracode_keyword` | 머리 상한 · 🔴 에만 들어가는 낱말 |
 | `[handover]` | `max_section_lines`(80) | 항목 권고 상한(넘으면 경고) |
 | `[guard]` | `git_write`(true · 참 · 거짓만) · `extra_deny`(정규식 목록) | PreToolUse 가드 |
-| `[hooks]` | `session_start` · `stop_reminder` · `code_paths` | 훅 켜고 끄기 · «코드» 경로 |
-| `[verify]` | `heavy_processes` · `required_lenses` · `[verify.lenses]`(glob = 관점) | 에이전트 금지 프로세스 · 늘 내는 필수 관점(기본 셋 · `[]` 면 끈다) · 관점 제안(필수 + glob 적중, 적중이 없으면 필수 + 기본 넷) |
-| `[[gates]]` | `name` · `cmd`(인자 목록) · `group` · `expect`(정규식) · `timeout` · `cwd` · `env` | 게이트 |
+| `[hooks]` | `session_start` · `stop_reminder` · `code_paths`(문자열 목록) | 훅 켜고 끄기 · «코드» 경로 |
+| `[verify]` | `heavy_processes`(문자열 목록) · `required_lenses` · `[verify.lenses]`(glob = 관점) | 에이전트 금지 프로세스 · 늘 내는 필수 관점(기본 셋 · `[]` 면 끈다) · 관점 제안(필수 + glob 적중, 적중이 없으면 필수 + 기본 넷) |
+| `[[gates]]` | `name` · `cmd`(인자 목록) · `group` · `expect`(정규식) · `timeout` · `cwd` · `env` · `reject` · `count` · `count_min` · `count_eq` · `watches` · `needs_git` | 게이트(«게이트» 절) |
+
+목록 키(`code_paths` · `heavy_processes` · `extra_deny` · `required_lenses` · `watches`)에 문자열 하나를 주면 설정 오류다. 0.2.2 까지는 `code_paths = "src"` 가 글자(`s` · `r` · `c`)로 쪼개져 받아들여졌다. 위 표에 없는 키 · 표와 표 자리의 표가 아닌 값(`[[hooks]]` · `guard = false`)은 읽지 않는다. 하네스 명령은 그것을 stderr 에 ℹ 로 알리고, 훅은 알리지 않는다. 오타 키(`[[gates]] rejct`)도 그렇게 드러난다. `[docsets.<이름>]` 의 모르는 키와 `[docs]` 아래의 하위 표는 ℹ 가 아니라 설정 오류다(S2).
 
 ## 한계 · 주의
 
 - **git 가드는 실수 방지 가드레일이지 보안 경계가 아니다.** 명령 문자열을 토큰으로 볼 뿐이다. `bash -c` · `pwsh -Command` · `cmd /c` · `Invoke-Expression` 의 인자는 다시 보지만, `python -c` 나 스크립트 파일로 부르면 지나간다. 규칙(`cld-git.md`)이 우선이다. 여러 줄 명령은 명령 전체와 함께 줄마다 본다. 그래서 heredoc · here-string · 따옴표 안 여러 줄 글의 줄이 git 쓰기로 시작하면 거부될 수 있다(닫히는 쪽으로 틀린다). 그런 글은 Write 도구로 쓴다.
-- `.cld/config.toml` 이 깨지면 하네스 명령은 멈추고(exit 2), git 가드는 기본 규칙(`git_write = true` · `extra_deny` 없음)으로 돈다. 세션 시작 훅이 그 오류를 알린다. UTF-8 이 아닌 파일(Windows PowerShell 5.1 의 `Set-Content` · `Out-File` 기본값)과 `git_write` 의 참 · 거짓이 아닌 값(`""` · `0`)도 깨진 설정이다.
+- `.cld/config.toml` 이 깨지면 하네스 명령은 멈추고(exit 2), git 가드는 기본 규칙(`git_write = true` · `extra_deny` 없음)으로 돈다. 세션 시작 훅이 그 오류를 알린다. UTF-8 이 아닌 파일(Windows PowerShell 5.1 의 `Set-Content` · `Out-File` 기본값)과 `git_write` 의 참 · 거짓이 아닌 값(`""` · `0`) · 목록 키의 문자열 · 꼴이 틀린 게이트 칸도 깨진 설정이다. 깨진 설정에서는 `extra_deny` 가 돌지 않는다.
 - 문서 셋이 여럿이면 세션 시작 훅은 활성 셋을 모두 보이고 4,000자에서 자른다. 멈출 때 훅은 활성 셋의 인수인계 가운데 하나라도 바뀌었으면 알리지 않는다. 저장소 밖 인수인계는 git 이 보지 못하므로 mtime 으로 본다(바뀐 코드 파일 가운데 가장 이른 mtime 보다 뒤면 고쳤다).
 - 훅은 `python` 을 부른다. PATH 에 Python 3.11+ 가 없으면 훅이 실패하고(막지 않는 오류) 가드가 열린다. Windows 에서 훅은 Git Bash 로 돈다.
+- `gates run --out` 은 저장소 밖에 둔다. 안에 두면 로그가 작업 트리를 더럽혀 다음 실행의 `dirty` 가 참이 된다. `--tree` 의 `needs_git` 게이트는 저장소의 `.git`(인덱스 · ref)을 함께 쓴다. 그런 게이트는 git 을 읽기만 한다(`rev-parse` · `log` · `describe`). `--overlay` 는 참조 없는 git 객체를 `.git/objects` 에 남긴다(gc 가 치운다). 저장소의 인덱스와 작업 트리는 건드리지 않는다. 설정 루트가 git 최상위의 하위 폴더면 `needs_git` 의 `GIT_WORK_TREE`(그 폴더만 푼 트리)가 저장소 최상위와 맞지 않는다. 그런 저장소의 `needs_git` 게이트는 `rev-parse HEAD` 처럼 작업 트리를 보지 않는 명령만 쓴다.
 - 하네스는 문서 형식의 약속에 기댄다. 형식을 바꾸면 `templates/` 와 `harness/cldlib/mdtext.py` 를 함께 고친다.
 - 스킬 · 규칙은 한국어다.
 

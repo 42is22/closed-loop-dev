@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+### S3 — 게이트 확장 · T-09 · T-13
+
+게이트 판정이 exit 코드와 정규식 하나뿐이라 기대 수는 사람이 대 봤고, 공허 통과는 긴 정규식으로 막다 거짓 붉음을 냈다(ETALS). 게이트를 고르는 일과 깨끗한 트리를 만드는 일도 손으로 했다. `summary.txt` 에는 어느 커밋 · 어떤 작업 트리에서 돌았는지가 없었다. 새 게이트 칸 · 실행 인자는 모두 선택이고, 옛 설정의 게이트 판정과 명령 출력은 그대로다.
+
+- **게이트 칸**: `reject`(출력에 있으면 실패 «금지 문구») · `count`(마지막 일치의 첫 그룹을 정수로 뽑는다 · 못 뽑으면 «수 없음») · `count_min` · `count_eq`(`count` 와 함께) · `watches`(glob 목록) · `needs_git`. 판정 순서는 시간 초과 · exit 코드 · `reject` · `expect` · `count` 다. 새 칸은 읽을 때 꼴을 검사한다. 틀린 정규식 · 그룹 없는 `count` · 정수가 아닌 경계 · `count` 없는 경계 · 문자열 `watches` 는 설정 오류다.
+- **실행 인자**: `gates run --changed <base>` 는 바뀐 파일(작업 트리 · 추적 안 된 파일 포함, 이름 바꿈은 옛 · 새 경로 둘 다)에 `watches` 가 맞는 게이트와 `watches` 없는 게이트만 돈다. 고른 게이트가 0 이면 ⚠ 와 exit 0 이다(사용자 결정 2026-12-07). `--tree <rev>` 는 `<out>/tree` 에 풀고 트리 안의 설정(커밋된 것 · `--overlay` 면 작업 트리의 것)으로 돈다. 모든 게이트의 환경에서 호출자의 `GIT_DIR` · `GIT_INDEX_FILE` 등을 지우고 `GIT_CEILING_DIRECTORIES` 로 트리 위 탐색을 막는다. `needs_git` 게이트에만 `GIT_DIR` · `GIT_WORK_TREE` 를 넣는다. `--eol repo|checkout` 은 그 트리의 줄 끝이다. `--overlay` 는 `--tree HEAD` 위에 작업 트리의 바뀐 파일을 올린다. 임시 인덱스에서 git 이 정규화하고, HEAD 대비 지운 경로(`git rm --cached` 한 파일 포함)는 뺀다. 경로는 설정 루트 기준이다(`git diff --relative`). `--only` 와 `--changed`, `--tree` 없는 `--eol` · `--overlay`, HEAD 가 아닌 rev 의 `--overlay` 는 exit 2 다.
+- **실측(2026-12-07 · Windows · git 2.53)**: `git archive` 는 `core.autocrlf` 와 `.gitattributes` 의 `text` · `eol` · `-text` · `binary` 를 체크아웃처럼 따른다. 그래서 `--eol checkout` 은 `-c core.autocrlf=false` 를 빼는 것으로 구현했다. 지금 동작(`repo`)도 `.gitattributes` 의 `eol=crlf` 와 `text=auto`(`core.eol` — Git for Windows 기본 CRLF)는 적용한다. 계획의 «저장소 그대로» 는 이 점에서 틀렸다. `repo` 의 동작은 바꾸지 않고 문서만 고쳤다.
+- **증거 `summary.json`**: `summary.txt` 옆에 쓴다. 하네스 판 · 루트 · `tree` · `eol` · `overlay` · `head` · `dirty` · `dirty_digest`(`git diff HEAD --binary` 와 추적 안 된 파일 목록의 sha256 · 저장소 전체) · `state_error` · 시각 · `selected_by` · 게이트별 결과(`count` · `selected_reason` · `seconds`) · 건너뛴 게이트(`skipped`)다. 시작 때 `--out` 의 앞 실행 `summary.json` 을 지우고, 게이트를 돌기 전에 `finished: null` 로 먼저 쓴다. 지문을 읽지 못하면(객체 손상 · 600초 시간 초과) `dirty` · `dirty_digest` 를 null 로 두고 `state_error` 와 stderr ⚠ 로 알린 뒤 게이트는 돈다. 쓰기는 고유한 임시 파일 뒤 바꿔 달기다(Windows 에서 다른 프로그램이 열고 있으면 0.2초 간격으로 다섯 번 해 보고 exit 2). `summary.txt` 는 `--changed` 로 건너뛴 게이트의 `[SKIP]` 줄만 더한다.
+- **T-09 · 목록 자리의 문자열**: `hooks.code_paths` · `verify.heavy_processes` 에 문자열을 주면 글자로 쪼개져 받아들여졌다(`"src"` → `s` · `r` · `c`). 이제 다른 목록 키처럼 설정 오류다(사용자 결정 2026-12-07). 문자열이 아닌 원소(`[1]`)도 설정 오류다. CHANGELOG 0.2.1 R4 의 «문자열 목록이 아닌 값도 거부한다» 가 이제 맞다.
+- **T-13 · 모르는 키**: 표마다 읽는 키를 두고, 모르는 키(최상위 표 · `[docs]` 등 · `[[gates]]` 마다)와 표 자리의 표가 아닌 값(`[[hooks]]` · `guard = false`)을 하네스 명령이 stderr 에 ℹ 로 알린다. 훅은 알리지 않는다. 옛 설정 호환을 위해 오류로 막지 않는다(사용자 결정 2026-12-07). `[docs] state_column` · `done_regex` 에는 «[plan] 에 둔다» 를 붙인다.
+- **게이트 이름**: 문자열이 아닌 `name`(날짜 · 배열 등)은 읽을 때 글자로 바꾼다. 0.2.2 가 로그 이름 · 출력에 쓰던 글자와 같다. 옛 게이트 오류 문구 셋에 `path=` 를 붙였다(`--tree` 는 설정을 둘 읽는다).
+- **시험**: 78 → 101. 기존 시험의 기대값은 바꾸지 않았다. 판정 순서와 사유 · 새 칸 검사 · T-09 · T-13 · README 설정 표의 모든 키 · 설정 틀 예시 · `--changed` · `summary.json` · `--tree` + `needs_git` · 호출자 GIT 환경 · 저장소 안 `--out` 의 격리 · CLI 의 `--overlay` · `--eol` · HEAD 가 아닌 rev 의 `--overlay` · `--overlay`(`git rm --cached` · 폴더를 파일로) · 하위 폴더 설정 루트 · 저장소 전체 지문(`diff.relative`) · 지문 실패 · 지문 시간 초과 · 잠긴 summary.json · 묵은 summary.json · tar 오류 · 인자 오류를 임시 git 저장소로 본다. 옛 하네스(S2 · `3e75141`)와 새 하네스를 옛 틀 설정에 돌려 명령 출력 열둘 · 판정이 갈리는 게이트 아홉의 출력 · 로그를 대 봤다. 모두 같다.
+- **운용 영향 · 롤백**: 옛 설정의 게이트 판정 · 명령 출력은 그대로이고, `summary.json` 이 새로 생긴다. 바뀐 출력은 새 ℹ 뿐이다(`cld.py tree` 의 오류 문구도 같다). `code_paths` · `heavy_processes` 에 문자열을 둔 설정과 꼴이 틀린 새 게이트 칸은 이제 설정 오류다. 하네스 명령은 exit 2 이고, 가드는 기본 규칙(`git_write = true` · `extra_deny` 꺼짐)으로 돈다. 롤백은 이 커밋을 되돌린다. 새 칸을 쓴 설정을 0.2.2 하네스로 돌리면 0.2.2 는 그 칸을 오류 없이 버린다(`reject` · `count` 가 없는 게이트가 된다).
+
 ### S2 — 문서 셋 여럿 · 커밋 단계 id · doctor
 
 한 저장소에서 프로젝트 여럿을 나란히 돌리면 `[docs]` 하나로는 하네스가 따라가지 못했다(ETALS 에서 세 프로젝트가 `[docs]` 밖에서 돌았다). 인수인계의 `## P4 C2.` 꼴 항목은 하네스가 읽지 못했다. 복사 설치는 판을 올려도 사본이 낡은 채 남았다. 새 설정 키는 모두 선택이고, 단일 `[docs]` 설정은 그대로 돈다.

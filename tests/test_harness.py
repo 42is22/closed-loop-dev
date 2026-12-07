@@ -6,6 +6,7 @@ git 이 필요한 사례(tree · verify scope)는 이 저장소가 git 저장소
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -24,8 +26,8 @@ from cldlib import config, handover, hooks, initcmd, mdtext, patch, prompt, stat
 CLD = os.path.join(ROOT, "harness", "cld.py")
 
 
-def _run(args: list[str], cwd: str, stdin: str = "") -> subprocess.CompletedProcess:
-    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+def _run(args: list[str], cwd: str, stdin: str = "", extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", **(extra_env or {}))
     return subprocess.run([sys.executable, CLD, *args], cwd=cwd, input=stdin, capture_output=True, text=True,
                           encoding="utf-8", env=env, timeout=120)
 
@@ -414,6 +416,521 @@ class TestGates(InitedRepo):
             f.write('\n[[gates]]\nname = "s"\ncmd = "echo hi"\n')
         with self.assertRaises(config.ConfigError):
             self.cfg()
+
+
+PY = sys.executable.replace("\\", "/")
+
+
+def _gate_toml(name: str, code: str, extra: str = "") -> str:
+    """``python -c <code>`` 게이트 한 표(TOML). code 안의 따옴표는 작은따옴표만 쓴다."""
+    return f'\n[[gates]]\nname = "{name}"\ncmd = ["{PY}", "-c", "{code}"]\n{extra}'
+
+
+class TestGateJudge(InitedRepo):
+    """S3: reject · count · count_min · count_eq 판정과 사유 · 판정 순서 · summary.json."""
+
+    def test_judge_order_and_reasons(self):
+        from cldlib import gates
+        G = config.Gate
+        text = "Ran 5 tests\nRan 7 tests\nOK\n"
+        cnt = r"Ran (\d+) tests"
+        self.assertEqual(gates.judge(G("a", ("x",), count=cnt, count_min=7), 0, False, text), (True, "수 7 · OK", 7))  # 마지막 일치
+        self.assertEqual(gates.judge(G("a", ("x",), count=cnt, count_min=8), 0, False, text)[:2], (False, "수 7, 기대 ≥8"))
+        self.assertEqual(gates.judge(G("a", ("x",), count=cnt, count_eq=6), 0, False, text)[:2], (False, "수 7, 기대 = 6"))
+        ok, note, n = gates.judge(G("a", ("x",), count=r"Ran (\d+) cases"), 0, False, text)
+        self.assertEqual((ok, n), (False, None))
+        self.assertTrue(note.startswith("수 없음"), note)
+        ok, note, n = gates.judge(G("a", ("x",), count=r"Ran (\w+) tests"), 0, False, "Ran many tests\n")
+        self.assertIn("정수가 아니다", note)                                     # 그룹이 정수가 아니면 수 없음
+        ok, note, _ = gates.judge(G("a", ("x",), reject="Ran 0 tests", expect="OK"), 0, False, "Ran 0 tests\nOK\n")
+        self.assertEqual((ok, note), (False, "금지 문구: 'Ran 0 tests'"))
+        # 순서: 시간 초과 · exit 코드 · reject · expect · count — 앞에서 실패하면 그 사유
+        self.assertEqual(gates.judge(G("a", ("x",), reject="FAIL"), 3, False, "FAIL here\n")[:2], (False, "FAIL here"))
+        self.assertEqual(gates.judge(G("a", ("x",), timeout=5, reject="x"), None, True, "x")[:2], (False, "시간 초과 5s"))
+        self.assertTrue(gates.judge(G("a", ("x",), reject="SKIP", expect="PASS"), 0, False, "SKIP\n")[1].startswith("금지 문구"))
+        self.assertTrue(gates.judge(G("a", ("x",), expect="PASS", count=cnt, count_min=5), 0, False, "Ran 3 tests\n")[1]
+                        .startswith("기대 문구 없음"))                             # expect 가 count 보다 먼저(둘 다 어긋남)
+        self.assertEqual(gates.judge(G("a", ("x",), count=cnt, count_min=1), 2, False, "Ran 4 tests\nFAILED\n"), (False, "FAILED", 4))
+        # 옛 꼴 게이트(새 칸 없음)의 사유는 0.2.2 와 같다 — exit≠0 이면 판정 줄 · 통과면 판정 줄
+        self.assertEqual(gates.judge(G("a", ("x",), expect="NOPE"), 1, False, "x FAIL\n"), (False, "x FAIL", None))
+        self.assertEqual(gates.judge(G("a", ("x",)), 0, False, "결과: 3/3 PASS\n"), (True, "결과: 3/3 PASS", None))
+        self.assertEqual(gates.judge(G("a", ("x",), count=cnt), 0, False, "Ran 2 tests\n"), (True, "수 2", 2))   # 판정 줄이 없으면 수만
+
+    def test_run_writes_summary_json(self):
+        from cldlib import gates
+        cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        with open(cfgp, "a", encoding="utf-8") as f:
+            f.write(_gate_toml("cnt", "print('Ran 5 tests'); print('Ran 7 tests'); print('OK')", "count = 'Ran (\\d+) tests'\ncount_min = 7\n")
+                    + _gate_toml("rej", "print('Ran 0 tests'); print('OK')", "expect = 'OK'\nreject = 'Ran 0 tests'\n"))
+        out = os.path.join(self.tmp, "g")
+        res = {r.name: r for r in gates.run(self.cfg(), out)}
+        self.assertEqual((res["cnt"].ok, res["cnt"].count), (True, 7))
+        self.assertEqual((res["rej"].ok, res["rej"].note), (False, "금지 문구: 'Ran 0 tests'"))
+        js = json.loads(Path(out, "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual((js["head"], js["dirty"], js["dirty_digest"], js["tree"]), (None, None, None, None))   # git 저장소가 아니다
+        self.assertEqual((js["selected_by"], js["skipped"], js["root"]), ("all", [], self.tmp))
+        self.assertEqual({g["name"]: (g["ok"], g["count"], g["selected_reason"]) for g in js["gates"]},
+                         {"cnt": (True, 7, "all"), "rej": (False, None, "all")})
+        self.assertTrue(set(js) >= {"harness", "started", "finished"} and all("seconds" in g and "exit" in g for g in js["gates"]))
+        self.assertEqual((js["eol"], js["overlay"], js["state_error"]), (None, False, None))
+        self.assertTrue(js["finished"])
+        self.assertIn("pass=1/2", Path(out, "summary.txt").read_text(encoding="utf-8"))
+
+    def test_odd_names_and_non_utf8_paths(self):
+        """이름이 같은 게이트 · 글자가 아닌 이름은 0.2.2 처럼 돈다. UTF-8 이 아닌 경로가 든 사유도 summary.json 을 깨지 않는다."""
+        from cldlib import gates
+        cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        with open(cfgp, "a", encoding="utf-8") as f:
+            f.write(_gate_toml("dup", "print('PASS')", 'watches = ["a/*"]\n') + _gate_toml("dup", "print('PASS')")
+                    + f'\n[[gates]]\nname = 2024-01-02\ncmd = ["{PY}", "-c", "print(1)"]\n'
+                    + f'\n[[gates]]\nname = ["l"]\ncmd = ["{PY}", "-c", "print(1)"]\n')
+        cfg = self.cfg()
+        self.assertEqual([g.name for g in cfg.gates], ["dup", "dup", "2024-01-02", "['l']"])
+        sel = gates.select(cfg, changed=["a/\udcff.py"], base="x")
+        out = os.path.join(self.tmp, "g")
+        res = gates.run(cfg, out, sel=sel)
+        self.assertEqual(len(res), 4)
+        js = json.loads(Path(out, "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual([g["selected_reason"] for g in js["gates"]][:2], ["watches 적중: a/\udcff.py ~ a/*", "watches 없음 — 늘 돈다"])
+        self.assertFalse(Path(out, "summary.json.cldtmp").exists())
+
+
+class TestGateConfig(InitedRepo):
+    """S3: 새 게이트 칸 읽기 검사 · T-09(목록 자리의 문자열) · T-13(모르는 키 ℹ) · 설정 틀 예시."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        self.good = Path(self.cfgp).read_text(encoding="utf-8")
+
+    def test_new_gate_keys_validated(self):
+        bad = {"watches 문자열(T-09)": 'watches = "src/**"', "watches 원소": "watches = [1]", "needs_git": 'needs_git = "yes"',
+               "count_min 글자": "count = '(\\d+)'\ncount_min = \"3\"", "count_min 참": "count = '(\\d+)'\ncount_min = true",
+               "count 없는 count_min": "count_min = 3", "count 없는 count_eq": "count_eq = 3",
+               "그룹 없는 count": "count = '\\d+'", "틀린 reject": "reject = '('", "틀린 count": "count = '(('",
+               "reject 목록": "reject = ['x']"}
+        for what, line in bad.items():
+            Path(self.cfgp).write_text(self.good + _gate_toml("g", "print(1)", line + "\n"), encoding="utf-8")
+            with self.assertRaises(config.ConfigError, msg=what):
+                self.cfg()
+        Path(self.cfgp).write_text(self.good + _gate_toml("g", "print(1)", 'watches = "src/**"\n'), encoding="utf-8")
+        r = _run(["status"], self.tmp)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("watches", r.stderr)
+        Path(self.cfgp).write_text(self.good + _gate_toml("g", "print(1)", "count = '(\\d+)'\ncount_eq = 0\nwatches = []\nneeds_git = false\n"),
+                                   encoding="utf-8")
+        g = self.cfg().gates[0]
+        self.assertEqual((g.count_eq, g.count_min, g.watches, g.needs_git), (0, None, (), False))
+
+    def test_list_keys_reject_string(self):
+        """T-09: 목록 자리의 문자열은 글자로 쪼개져 받아들여졌다. 이제 설정 오류다."""
+        for old, new, key in (('code_paths = ["src"]', 'code_paths = "src"', "hooks.code_paths"),
+                              ("heavy_processes = []", 'heavy_processes = "build"', "verify.heavy_processes"),
+                              ("heavy_processes = []", "heavy_processes = [1]", "verify.heavy_processes")):
+            Path(self.cfgp).write_text(self.good.replace(old, new, 1), encoding="utf-8")
+            r = _run(["status"], self.tmp)
+            self.assertEqual(r.returncode, 2, new)
+            self.assertIn(key, r.stderr, new)
+        Path(self.cfgp).write_text(self.good.replace('code_paths = ["src"]', 'code_paths = "src"', 1), encoding="utf-8")
+        ev = {"cwd": self.tmp, "tool_name": "Bash", "tool_input": {"command": "git commit -m x"}}
+        out = json.loads(_run(["hook", "pre-bash"], self.tmp, json.dumps(ev)).stdout)["hookSpecificOutput"]
+        self.assertIn("설정 오류", out["permissionDecisionReason"])              # 가드는 기본 규칙으로 돈다
+
+    def test_unknown_keys_notes(self):
+        """T-13: 모르는 키는 읽지 않고 하네스 명령이 stderr 에 ℹ 로 알린다(exit 그대로 · 훅은 알리지 않는다)."""
+        self.assertEqual(self.cfg().notes, ())
+        r = _run(["status"], self.tmp)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))                      # 틀 그대로면 출력이 그대로다
+        text = (self.good.replace("tasks_dir =", 'state_column = "단계"\ntasks_dir =', 1)
+                + "\n[gate]\nname = \"x\"\n" + _gate_toml("u", "print(1)", "rejct = 'x'\n"))
+        Path(self.cfgp).write_text(text, encoding="utf-8")
+        notes = self.cfg().notes
+        self.assertEqual(len(notes), 3, notes)
+        self.assertTrue(any("['gate']" in n for n in notes))
+        self.assertTrue(any("[docs]" in n and "'state_column'" in n and "[plan]" in n for n in notes))
+        self.assertTrue(any("[[gates]] u" in n and "'rejct'" in n for n in notes))
+        for args in (["status"], ["doctor"], ["gates", "list"], ["handover", "check"]):
+            r = _run(args, self.tmp)
+            self.assertEqual(r.stderr.count("ℹ "), 3, args)
+            self.assertNotIn("rejct", r.stdout, args)                            # 알림은 표준 출력(명령 결과)에 섞지 않는다
+        ss = _run(["hook", "session-start"], self.tmp, json.dumps({"cwd": self.tmp}))
+        self.assertNotIn("rejct", ss.stdout)
+        Path(self.cfgp).write_text(self.good.replace("[hooks]", "[[hooks]]", 1), encoding="utf-8")   # 표 자리의 배열
+        self.assertTrue(any("[hooks] 는 표여야" in n for n in self.cfg().notes))
+
+    def test_every_documented_key_is_known(self):
+        """README «설정» 표의 키를 모두 둔 설정은 ℹ 가 없다(읽는 키를 KNOWN_KEYS 에서 빠뜨리면 거짓 ℹ 이 난다)."""
+        full = """
+[project]
+name = "x"
+lang = "ko"
+[docs]
+name = "main"
+active = true
+master_plan = "a.md"
+session_prompts = "b.md"
+handover = "c.md"
+tasks_dir = "tasks"
+changelog = "CHANGELOG.md"
+[docsets.second]
+master_plan = "a.md"
+session_prompts = "b.md"
+handover = "c.md"
+state_column = "상태"
+done_regex = '완료'
+active = false
+[plan]
+state_column = "상태"
+done_regex = '완료'
+[prompt]
+header_max_lines = 10
+ultracode_keyword = "x"
+[handover]
+max_section_lines = 80
+[guard]
+git_write = true
+extra_deny = []
+[hooks]
+session_start = true
+stop_reminder = true
+code_paths = ["src"]
+[verify]
+heavy_processes = []
+required_lenses = []
+[verify.lenses]
+"src/*" = "정합성"
+[[gates]]
+name = "g"
+cmd = ["x"]
+group = 1
+expect = "OK"
+timeout = 10
+cwd = "."
+env = { A = "1" }
+reject = 'Ran 0 tests'
+count = 'Ran (\\d+) tests'
+count_min = 1
+count_eq = 3
+watches = ["src/*"]
+needs_git = false
+"""
+        Path(self.cfgp).write_text(full, encoding="utf-8")
+        cfg = self.cfg()
+        self.assertEqual(cfg.notes, ())
+        self.assertEqual(set(config.GATE_KEYS), set(re.findall(r"^(\w+) =", full.split("[[gates]]")[1], re.M)))
+
+    def test_template_gate_example_loads(self):
+        tmpl = Path(ROOT, "templates", "config.toml").read_text(encoding="utf-8")
+        block = tmpl[tmpl.index("# [[gates]]"):]
+        example = "\n".join(l[2:] for l in block.splitlines() if l.startswith("# "))
+        Path(self.cfgp).write_text(self.good + "\n" + example + "\n", encoding="utf-8")
+        cfg = self.cfg()
+        self.assertEqual(cfg.notes, ())
+        g = cfg.gates[0]
+        self.assertTrue(g.reject and g.count and g.count_min is not None and g.watches)
+        from cldlib import gates
+        self.assertEqual(gates.judge(g, 0, False, "Ran 3 tests in 0.1s\n\nOK\n")[0::2], (True, 3))
+        self.assertTrue(gates.judge(g, 0, False, "Ran 0 tests in 0.0s\n\nOK\n")[1].startswith("금지 문구"))
+
+
+def _git_repo(repo: str) -> list[str]:
+    """임시 저장소를 git 으로 만든다. 줄 끝을 고정한다(core.autocrlf=false). 그 저장소에 쓰는 git 명령 머리를 돌려준다."""
+    subprocess.run(["git", "init", "-q", repo], check=True, timeout=60)
+    with open(os.path.join(repo, ".git", "config"), "a", encoding="utf-8") as f:
+        f.write("[core]\n\tautocrlf = false\n\tsafecrlf = false\n")
+    return ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@invalid", "-c", "commit.gpgsign=false"]
+
+
+@unittest.skipUnless(shutil.which("git"), "git 이 없다")
+class TestGatesGit(InitedRepo):
+    """S3: --changed · watches · summary.json head · dirty · --tree · needs_git · --eol · --overlay (임시 git 저장소)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.out = tempfile.mkdtemp(prefix="cld_gout_")       # 저장소 밖 — 안에 두면 로그가 작업 트리를 더럽힌다
+        self.git = _git_repo(self.tmp)
+        os.makedirs(os.path.join(self.tmp, "src"))
+        Path(self.tmp, "src", "a.py").write_bytes(b"x = 1\n")                   # write_text 는 Windows 에서 CRLF 로 쓴다
+        subprocess.run(self.git + ["add", "src"], check=True, timeout=60)
+        subprocess.run(self.git + ["commit", "-q", "-m", "src only"], check=True, timeout=60)   # HEAD~1 에는 설정이 없다
+        self.cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        with open(self.cfgp, "a", encoding="utf-8") as f:
+            f.write(_gate_toml("src", "print('PASS src')", 'watches = ["src/**"]\n')
+                    + _gate_toml("docs", "print('PASS docs')", 'watches = ["docs/*", "tasks/*"]\n')
+                    + _gate_toml("always", "print('PASS')")
+                    + f'\n[[gates]]\nname = "head"\ncmd = ["git", "rev-parse", "HEAD"]\nneeds_git = true\nwatches = ["src/**"]\n'
+                    + f'\n[[gates]]\nname = "nogit"\ncmd = ["git", "rev-parse", "HEAD"]\nwatches = ["src/**"]\n')
+        subprocess.run(self.git + ["add", "-A"], check=True, timeout=60)
+        subprocess.run(self.git + ["commit", "-q", "-m", "base"], check=True, timeout=60)
+        self.head = subprocess.run(self.git + ["rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+
+    def tearDown(self) -> None:
+        super().tearDown()
+        shutil.rmtree(self.out, ignore_errors=True)
+
+    def gates(self, *args: str, sub: str = "o", env: dict[str, str] | None = None) -> tuple[subprocess.CompletedProcess, dict]:
+        out = os.path.join(self.out, sub)
+        r = _run(["gates", "run", "--out", out, *args], self.tmp, extra_env={"GIT_CEILING_DIRECTORIES": self.out, **(env or {})})
+        js = Path(out, "summary.json")
+        return r, (json.loads(js.read_text(encoding="utf-8")) if js.exists() else {})
+
+    def status(self) -> str:
+        return subprocess.run(self.git + ["status", "--porcelain"], capture_output=True, text=True, check=True).stdout
+
+    def test_changed_selects_by_watches(self):
+        Path(self.tmp, "src", "a.py").write_text("x = 2\n", encoding="utf-8")
+        r, js = self.gates("--changed", "HEAD")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)                    # nogit 도 --tree 가 아니면 저장소에서 돌아 통과한다
+        ran = {g["name"]: g["selected_reason"] for g in js["gates"]}
+        self.assertEqual(set(ran), {"src", "always", "head", "nogit"})
+        self.assertEqual(ran["always"], "watches 없음 — 늘 돈다")
+        self.assertEqual(ran["src"], "watches 적중: src/a.py ~ src/**")
+        self.assertEqual([s["name"] for s in js["skipped"]], ["docs"])
+        self.assertEqual(js["selected_by"], "changed:HEAD")
+        self.assertIn("[SKIP] docs", r.stdout)
+        self.assertIn("[SKIP] docs", Path(self.out, "o", "summary.txt").read_text(encoding="utf-8"))
+        Path(self.tmp, "tasks", "new.md").write_text("n\n", encoding="utf-8")       # 추적 안 된 파일도 바뀐 파일이다
+        r, js = self.gates("--changed", "HEAD", sub="o2")
+        self.assertIn("docs", {g["name"] for g in js["gates"]})
+
+    def test_changed_paths_rename_and_tree(self):
+        from cldlib import tree
+        subprocess.run(self.git + ["mv", "src/a.py", "src/b.py"], check=True, timeout=60)
+        self.assertEqual(tree.changed_paths(self.tmp, "HEAD"), ["src/a.py", "src/b.py"])   # 이름 바꿈은 옛 · 새 둘 다
+        self.assertEqual(tree.changed_paths(self.tmp, "HEAD~1", self.head), sorted(
+            subprocess.run(self.git + ["diff", "--name-only", "HEAD~1", "HEAD"], capture_output=True, text=True).stdout.split()))
+        self.assertIn("src/b.py", tree.changed_paths(self.tmp, "HEAD", self.head, overlay=True))
+        self.assertEqual(tree.changed_paths(self.tmp, "HEAD", self.head), [])
+
+    def test_zero_selected_is_exit_0_with_warning(self):
+        text = Path(self.cfgp).read_text(encoding="utf-8").replace('name = "always"', 'name = "always"\nwatches = ["nothing/*"]', 1)
+        Path(self.cfgp).write_text(text, encoding="utf-8")                        # 바뀐 파일은 .cld/config.toml 하나
+        r, js = self.gates("--changed", "HEAD")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("⚠ 고른 게이트 0", r.stdout)
+        self.assertEqual((js["gates"], len(js["skipped"])), ([], 5))
+
+    def test_summary_head_and_dirty(self):
+        _, clean = self.gates("--only", "always")
+        self.assertEqual((clean["head"], clean["dirty"], clean["selected_by"]), (self.head, False, "only:always"))
+        Path(self.tmp, "src", "a.py").write_text("x = 3\n", encoding="utf-8")
+        _, d1 = self.gates("--only", "always", sub="o2")
+        Path(self.tmp, "src", "u.py").write_text("u\n", encoding="utf-8")
+        _, d2 = self.gates("--only", "always", sub="o3")
+        self.assertEqual((d1["dirty"], d2["dirty"]), (True, True))
+        self.assertEqual(len({clean["dirty_digest"], d1["dirty_digest"], d2["dirty_digest"]}), 3)
+        _, d3 = self.gates("--only", "always", sub="o4")
+        self.assertEqual(d3["dirty_digest"], d2["dirty_digest"])                  # 같은 상태면 같은 지문
+
+    def test_tree_uses_committed_config_and_needs_git(self):
+        with open(self.cfgp, "a", encoding="utf-8") as f:
+            f.write(_gate_toml("late", "print('late')"))                         # 커밋하지 않은 게이트
+        before = self.status()
+        # 호출자 환경의 저장소 지정(git 훅 · 셸)이 있어도 needs_git 이 아닌 게이트는 저장소를 보지 못한다
+        r, js = self.gates("--tree", "HEAD", env={"GIT_DIR": os.path.join(self.tmp, ".git"), "GIT_INDEX_FILE": ".git/index"})
+        tdir = os.path.join(self.out, "o", "tree")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        res = {g["name"]: g["ok"] for g in js["gates"]}
+        self.assertNotIn("late", res)                                             # 트리의 (커밋된) 설정으로 돈다
+        self.assertEqual((res["head"], res["nogit"]), (True, False))              # needs_git 만 저장소 git 을 본다
+        self.assertIn(self.head, Path(self.out, "o", "head.log").read_text(encoding="utf-8"))
+        self.assertEqual((js["tree"], js["root"], js["head"], js["dirty"]), (self.head, tdir, self.head, True))
+        self.assertEqual((js["eol"], js["overlay"]), ("repo", False))
+        self.assertIn("트리: ", r.stdout)
+        self.assertEqual(self.status(), before)                                   # 저장소는 그대로다
+        r, _ = self.gates("--tree", "HEAD~1", sub="o2")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("풀린 트리에", r.stderr)                                     # 위 폴더로 찾아 올라가지 않는다
+
+    def test_eol_and_overlay(self):
+        from cldlib import tree
+        with open(os.path.join(self.tmp, ".git", "config"), "a", encoding="utf-8") as f:
+            f.write("[core]\n\tautocrlf = true\n")                                 # 체크아웃 줄 끝 = CRLF
+        t = lambda sub: os.path.join(self.out, sub)
+        tree.extract(self.tmp, "HEAD", t("repo"))
+        tree.extract(self.tmp, "HEAD", t("co"), eol="checkout")
+        self.assertEqual(Path(t("repo"), "src", "a.py").read_bytes(), b"x = 1\n")
+        self.assertEqual(Path(t("co"), "src", "a.py").read_bytes(), b"x = 1\r\n")
+        Path(self.tmp, "src", "a.py").write_bytes(b"x = 9\r\n")                   # 작업 트리는 CRLF(체크아웃 꼴)
+        Path(self.tmp, "src", "new.py").write_bytes(b"n = 1\r\n")
+        Path(self.tmp, ".gitignore").write_text("*.log\n", encoding="utf-8")
+        Path(self.tmp, "x.log").write_text("ignored\n", encoding="utf-8")
+        os.remove(os.path.join(self.tmp, "tasks", "TEMPLATE.md"))
+        before = (self.status(), subprocess.run(self.git + ["diff", "--cached", "--name-only"], capture_output=True, text=True).stdout)
+        tree.extract(self.tmp, "HEAD", t("ov"), overlay=True)
+        self.assertEqual(Path(t("ov"), "src", "a.py").read_bytes(), b"x = 9\n")    # git 이 정규화한다 — 줄 끝이 섞이지 않는다
+        self.assertEqual(Path(t("ov"), "src", "new.py").read_bytes(), b"n = 1\n")
+        self.assertTrue(Path(t("ov"), ".gitignore").exists())
+        self.assertFalse(Path(t("ov"), "x.log").exists())                          # .gitignore 된 파일은 올리지 않는다
+        self.assertFalse(Path(t("ov"), "tasks", "TEMPLATE.md").exists())           # 지운 파일은 지운다
+        tree.extract(self.tmp, "HEAD", t("ovco"), eol="checkout", overlay=True)
+        self.assertEqual(Path(t("ovco"), "src", "a.py").read_bytes(), b"x = 9\r\n")
+        after = (self.status(), subprocess.run(self.git + ["diff", "--cached", "--name-only"], capture_output=True, text=True).stdout)
+        self.assertEqual(after, before)                                            # 저장소 인덱스 · 작업 트리는 그대로다
+
+    def test_cli_argument_errors(self):
+        for args in (["--eol", "checkout"], ["--overlay"], ["--only", "always", "--changed", "HEAD"]):
+            r, _ = self.gates(*args)
+            self.assertEqual(r.returncode, 2, args)
+        r, _ = self.gates("--changed", "no-such-rev")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("base=no-such-rev", r.stderr)
+
+    def test_overlay_untracked_ignored_and_dir_to_file(self):
+        """`git rm --cached` 한 .gitignore 파일은 overlay 에 다시 들어가지 않는다 · 폴더를 같은 이름의 파일로 바꿔도 된다."""
+        from cldlib import tree
+        Path(self.tmp, ".env").write_bytes(b"KEY=1\n")
+        os.makedirs(os.path.join(self.tmp, "d"))
+        Path(self.tmp, "d", "x.txt").write_bytes(b"x\n")
+        subprocess.run(self.git + ["add", "-A"], check=True, timeout=60)
+        subprocess.run(self.git + ["commit", "-q", "-m", "env"], check=True, timeout=60)
+        subprocess.run(self.git + ["rm", "-q", "--cached", ".env"], check=True, timeout=60)
+        Path(self.tmp, ".gitignore").write_bytes(b".env\n")
+        os.remove(os.path.join(self.tmp, "d", "x.txt"))
+        os.rmdir(os.path.join(self.tmp, "d"))
+        Path(self.tmp, "d").write_bytes(b"now a file\n")
+        out = os.path.join(self.out, "ov")
+        tree.extract(self.tmp, "HEAD", out, overlay=True)
+        self.assertFalse(Path(out, ".env").exists())                              # 커밋하면 빠질 파일 — 키가 트리에 들어가지 않는다
+        self.assertEqual(Path(out, "d").read_bytes(), b"now a file\n")
+        self.assertTrue(Path(out, ".gitignore").exists())
+
+    def test_state_error_keeps_gates_running(self):
+        """작업 트리 지문을 못 읽어도(객체 손상) 게이트는 돈다. 0.2.2 처럼 판정하고 summary.json 에 사유를 남긴다."""
+        blob = subprocess.run(self.git + ["rev-parse", "HEAD:src/a.py"], capture_output=True, text=True, check=True).stdout.strip()
+        obj = os.path.join(self.tmp, ".git", "objects", blob[:2], blob[2:])
+        os.chmod(obj, 0o666)                                                      # Windows 에서 git 객체는 읽기 전용이다
+        os.remove(obj)
+        Path(self.tmp, "src", "a.py").write_bytes(b"x = 4\n")
+        r, js = self.gates("--only", "always")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("작업 트리 지문을 읽지 못했다", r.stderr)
+        self.assertEqual((js["head"], js["dirty"], js["dirty_digest"]), (self.head, None, None))
+        self.assertTrue(js["state_error"])
+        self.assertEqual([g["ok"] for g in js["gates"]], [True])
+
+    def test_state_timeout_is_enforced(self):
+        """출력 없이 멈춘 git(느린 clean 필터)에서도 지문의 시간 초과가 걸린다 — state_error 로 남고 막히지 않는다."""
+        from cldlib import tree
+        import time as _time
+        with open(os.path.join(self.tmp, ".git", "config"), "a", encoding="utf-8") as f:
+            f.write('[filter "slow"]\n\tclean = sleep 8; cat\n')
+        Path(self.tmp, ".gitattributes").write_bytes(b"src/a.py filter=slow\n")   # 커밋 뒤에 걸어 커밋은 느리지 않다
+        Path(self.tmp, "src", "a.py").write_bytes(b"x = 55\n")
+        orig = tree.DIFF_TIMEOUT
+        tree.DIFF_TIMEOUT = 2
+        try:
+            t0 = _time.monotonic()
+            st = tree.repo_state(self.tmp)
+            took = _time.monotonic() - t0
+        finally:
+            tree.DIFF_TIMEOUT = orig
+        self.assertLess(took, 15, st)
+        self.assertEqual((st.head, st.dirty), (self.head, None))
+        self.assertIn("시간 초과 2s", st.error or "")
+
+    @unittest.skipUnless(os.name == "nt", "Windows 의 열린 파일 바꿔 달기 거부")
+    def test_summary_json_locked_is_clean_error(self):
+        from cldlib import gates
+        out = os.path.join(self.out, "lock")
+        os.makedirs(out)
+        p = os.path.join(out, "summary.json")
+        Path(p).write_text("{}", encoding="utf-8")
+        with open(p, encoding="utf-8"):                                           # 읽는 쪽이 공유 삭제 없이 쥐고 있다
+            with self.assertRaises(RuntimeError) as cm:
+                gates._write_json(p, {"a": 1})
+        self.assertIn("summary.json", str(cm.exception))
+
+    def test_tree_isolation_overlay_cli_and_stale_summary(self):
+        """--out 이 저장소 안이어도 needs_git 이 아닌 게이트는 저장소를 못 본다 · --overlay --eol 이 CLI 에서 트리에 닿는다 ·
+        HEAD 가 아닌 rev 의 --overlay 는 exit 2 · 시작 전 실패면 앞 실행의 summary.json 이 남지 않는다."""
+        Path(self.tmp, ".gitignore").write_bytes(b".scratch/\n")
+        inside = os.path.join(self.tmp, ".scratch", "o")
+        r = _run(["gates", "run", "--out", inside, "--tree", "HEAD", "--only", "nogit"], self.tmp)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)                    # 위쪽 .git 을 잡았으면 PASS 였다
+        with open(os.path.join(self.tmp, ".git", "config"), "a", encoding="utf-8") as f:
+            f.write("[core]\n\tautocrlf = true\n")
+        Path(self.tmp, "src", "a.py").write_bytes(b"x = 7\r\n")                   # 커밋하지 않은 고침
+        with open(self.cfgp, "a", encoding="utf-8") as f:
+            f.write(_gate_toml("readsrc", "print(repr(open('src/a.py','rb').read()))"))
+        for eol, want in (("repo", "b'x = 7\\n'"), ("checkout", "b'x = 7\\r\\n'")):
+            r, js = self.gates("--tree", "HEAD", "--overlay", "--eol", eol, "--only", "readsrc", sub=f"ov_{eol}")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn(want, Path(self.out, f"ov_{eol}", "readsrc.log").read_text(encoding="utf-8"))
+            self.assertEqual((js["overlay"], js["eol"]), (True, eol))
+        r, _ = self.gates("--tree", "HEAD~1", "--overlay")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--overlay 는 --tree HEAD", r.stderr)
+        stale = os.path.join(self.out, "ov_repo", "summary.json")
+        r = _run(["gates", "run", "--out", os.path.join(self.out, "ov_repo"), "--tree", "HEAD"], self.tmp)
+        self.assertEqual(r.returncode, 2)                                         # out/tree 가 비어 있지 않다 — 시작 전 실패
+        self.assertFalse(os.path.exists(stale))
+
+    @unittest.skipUnless(hasattr(tarfile, "data_filter"), "tarfile 거르개가 없다(3.11.4 전)")
+    def test_extract_turns_tar_errors_into_tree_error(self):
+        from cldlib import tree
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            ti = tarfile.TarInfo("evil")
+            ti.type, ti.linkname = tarfile.SYMTYPE, "../../outside"                 # 트리 밖을 가리키는 링크
+            tf.addfile(ti)
+        orig = tree._git
+        tree._git = lambda repo, *a, **k: b"0" * 40 + b"\n" if "rev-parse" in a else buf.getvalue()
+        try:
+            with self.assertRaises(tree.TreeError):
+                tree.extract(self.tmp, "HEAD", os.path.join(self.out, "evil"))
+        finally:
+            tree._git = orig
+
+
+@unittest.skipUnless(shutil.which("git"), "git 이 없다")
+class TestSubdirConfigRoot(unittest.TestCase):
+    """S3: 설정 루트가 git 최상위의 하위 폴더면 바뀐 파일 · 덧씌우기가 그 폴더 기준으로 맞는다(경로 기준이 섞이지 않는다)."""
+
+    def setUp(self) -> None:
+        self.top = tempfile.mkdtemp(prefix="cld_subdir_")
+        self.out = tempfile.mkdtemp(prefix="cld_subdir_out_")
+        self.sub = os.path.join(self.top, "sub")
+        os.makedirs(self.sub)
+        initcmd.run(self.sub, "Sub", slug="sub", date="2026-12-07")
+        os.makedirs(os.path.join(self.sub, "src"))
+        Path(self.sub, "src", "a.py").write_bytes(b"x = 1\n")
+        Path(self.sub, "src", "gone.py").write_bytes(b"g = 1\n")
+        Path(self.top, "outside.txt").write_bytes(b"o\n")
+        self.git = _git_repo(self.top)
+        subprocess.run(self.git + ["add", "-A"], check=True, timeout=60)
+        subprocess.run(self.git + ["commit", "-q", "-m", "base"], check=True, timeout=60)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.top, ignore_errors=True)
+        shutil.rmtree(self.out, ignore_errors=True)
+
+    def test_changed_and_overlay(self):
+        from cldlib import tree
+        Path(self.sub, "src", "a.py").write_bytes(b"x = 2  # BROKEN\n")
+        os.remove(os.path.join(self.sub, "src", "gone.py"))
+        Path(self.sub, "src", "new.py").write_bytes(b"n\n")
+        Path(self.top, "outside.txt").write_bytes(b"changed\n")
+        self.assertEqual(tree.changed_paths(self.sub, "HEAD"), ["src/a.py", "src/gone.py", "src/new.py"])
+        t = os.path.join(self.out, "ov")
+        tree.extract(self.sub, "HEAD", t, overlay=True)
+        self.assertEqual(Path(t, "src", "a.py").read_bytes(), b"x = 2  # BROKEN\n")   # 커밋 내용이 아니라 작업 트리
+        self.assertFalse(Path(t, "src", "gone.py").exists())
+        self.assertTrue(Path(t, "src", "new.py").exists() and Path(t, ".cld", "config.toml").exists())
+        self.assertFalse(Path(t, "outside.txt").exists())                         # 설정 루트 밖은 풀지 않는다
+
+    def test_state_is_whole_repo(self):
+        """지문은 저장소 전체다 — 설정 루트 밖만 바뀌어도 dirty 이고, diff.relative=true 여도 같다."""
+        from cldlib import tree
+        Path(self.top, "outside.txt").write_bytes(b"changed\n")
+        with open(os.path.join(self.top, ".git", "config"), "a", encoding="utf-8") as f:
+            f.write("[diff]\n\trelative = true\n")
+        st = tree.repo_state(self.sub)
+        self.assertTrue(st.dirty)
+        self.assertEqual(st.dirty_digest, tree.repo_state(self.top).dirty_digest)
+        Path(self.top, "outside.txt").write_bytes(b"o\n")
+        Path(self.top, "new_outside.txt").write_bytes(b"n\n")                   # 밖의 추적 안 된 파일
+        self.assertTrue(tree.repo_state(self.sub).dirty)
 
 
 class TestAdopt(unittest.TestCase):

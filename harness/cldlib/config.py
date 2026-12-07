@@ -23,6 +23,20 @@ GUARD_GIT_DEFAULT = True      # guard.git_write 기본값. 설정을 못 읽을 
 DEFAULT_SET_NAME = "main"     # [docs] name 기본값
 DEFAULT_DONE_REGEX = r"^\W*(완료|done|✅)"   # [plan] done_regex 기본값: 상태 칸(볼드 뗌)의 첫 낱말이 완료면 끝난 행
 DOCSET_KEYS = ("master_plan", "session_prompts", "handover", "state_column", "done_regex", "active")
+GATE_KEYS = ("name", "cmd", "group", "expect", "timeout", "cwd", "env",
+             "reject", "count", "count_min", "count_eq", "watches", "needs_git")
+# 표마다 읽는 키(T-13). 여기 없는 키는 읽지 않고 ℹ 로 알린다. [docsets.<이름>] 은 _docsets 가 거부하고, [verify.lenses] 는 키가 glob 이다
+KNOWN_KEYS: dict[str, tuple[str, ...]] = {
+    "project": ("name", "lang"),
+    "docs": ("master_plan", "session_prompts", "handover", "tasks_dir", "changelog", "name", "active"),
+    "plan": ("state_column", "done_regex"),
+    "prompt": ("header_max_lines", "ultracode_keyword"),
+    "handover": ("max_section_lines",),
+    "guard": ("git_write", "extra_deny"),
+    "hooks": ("session_start", "stop_reminder", "code_paths"),
+    "verify": ("heavy_processes", "required_lenses", "lenses"),
+}
+TOP_KEYS = (*KNOWN_KEYS, "docsets", "gates")
 SET_NAME_RE = re.compile(r"\w[\w.-]*")   # 셋 이름: 글자 · 숫자 · _ 로 시작하고 . · - 를 섞는 낱말(한글 가능 · 빈칸 · | · 앞 - 를 막는다)
 # [verify] required_lenses 기본값: glob 적중과 무관하게 늘 내는 검증 관점. [] 를 주면 끈다(0.2.0 동작)
 DEFAULT_REQUIRED_LENSES = (
@@ -38,7 +52,10 @@ class ConfigError(RuntimeError):
 
 @dataclass(frozen=True)
 class Gate:
-    """게이트 한 단계. ``cmd`` 는 인자 목록이다(셸을 거치지 않는다)."""
+    """게이트 한 단계. ``cmd`` 는 인자 목록이다(셸을 거치지 않는다).
+
+    판정 순서는 시간 초과 · exit 코드 · ``reject`` · ``expect`` · ``count`` 다(``gates.judge``).
+    """
 
     name: str
     cmd: tuple[str, ...]
@@ -47,6 +64,12 @@ class Gate:
     timeout: int = 1800       # 초
     cwd: str = "."            # 저장소 루트 기준
     env: tuple[tuple[str, str], ...] = ()
+    reject: str = ""          # 정규식 — 비어 있지 않으면 출력에 없어야 통과(공허 통과 문구: «Ran 0 tests» 등)
+    count: str = ""           # 정규식 — 첫 그룹으로 수를 뽑는다(마지막 일치). 못 뽑으면 실패
+    count_min: Optional[int] = None   # 뽑은 수의 하한(count 필요)
+    count_eq: Optional[int] = None    # 뽑은 수가 이 값이어야 한다(count 필요)
+    watches: tuple[str, ...] = ()     # glob(fnmatch · [verify.lenses] 와 같다) — `gates run --changed` 때 고르는 데 쓴다. 없으면 늘 돈다
+    needs_git: bool = False   # `gates run --tree` 때 GIT_DIR · GIT_WORK_TREE 를 넣는다
 
 
 @dataclass(frozen=True)
@@ -95,6 +118,7 @@ class Config:
     plan_done_regex: str = DEFAULT_DONE_REGEX                    # 끝난 행 판정(셋마다 덮어쓴다)
     set_name: str = DEFAULT_SET_NAME                             # 문서 필드가 가리키는 셋
     docsets: tuple[DocSet, ...] = ()                             # 기본 셋이 맨 앞
+    notes: tuple[str, ...] = ()                                  # 읽지 않은 키(T-13) — 하네스 명령이 ℹ 로 알린다
 
     def path(self, rel: str) -> str:
         """저장소 루트 기준 상대 경로를 절대 경로로. 절대 경로(저장소 밖 문서)는 그대로 둔다."""
@@ -140,20 +164,38 @@ def _get(d: dict, dotted: str, default):
     return node
 
 
-def _gate(raw: dict, idx: int) -> Gate:
-    name = raw.get("name") or f"gate{idx}"
+def _gate(raw: dict, idx: int, path: str) -> Gate:
+    # 이름은 로그 파일 이름 · 출력 · summary.json 에 글자로 들어간다. 0.2.2 는 f-string 으로 글자가 된 값을 썼다 — 같게 둔다
+    name = str(raw.get("name") or f"gate{idx}")
     cmd = raw.get("cmd")
     if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) for c in cmd):
-        raise ConfigError(f"게이트 cmd 는 문자열 목록이어야 한다(셸을 거치지 않는다): gate={name} cmd={cmd!r}")
+        raise ConfigError(f"게이트 cmd 는 문자열 목록이어야 한다(셸을 거치지 않는다): gate={name} cmd={cmd!r} path={path}")
     env = raw.get("env", {})
     if not isinstance(env, dict):
-        raise ConfigError(f"게이트 env 는 표여야 한다: gate={name}")
+        raise ConfigError(f"게이트 env 는 표여야 한다: gate={name} env={env!r} path={path}")
     group = raw.get("group", 1)
     timeout = raw.get("timeout", 1800)
     if not isinstance(group, int) or not isinstance(timeout, int) or timeout <= 0:
-        raise ConfigError(f"게이트 group · timeout 은 정수(timeout > 0)여야 한다: gate={name} group={group!r} timeout={timeout!r}")
+        raise ConfigError(f"게이트 group · timeout 은 정수(timeout > 0)여야 한다: gate={name} group={group!r} timeout={timeout!r} path={path}")
+    # S3 칸 — 틀리면 공허 게이트가 되므로 읽을 때 막는다(목록 자리의 문자열은 T-09)
+    reject = _regex(raw.get("reject", ""), f"게이트 {name} reject", path)
+    count = _regex(raw.get("count", ""), f"게이트 {name} count", path)
+    if count and re.compile(count).groups < 1:
+        raise ConfigError(f"게이트 count 정규식에 그룹이 없다 — 수를 뽑을 그룹 하나를 둔다(예: 'Ran (\\d+) tests'): gate={name} count={count!r} path={path}")
+    bounds: dict[str, Optional[int]] = {k: raw.get(k) for k in ("count_min", "count_eq")}
+    for k, v in bounds.items():
+        if v is not None and (isinstance(v, bool) or not isinstance(v, int)):
+            raise ConfigError(f"게이트 {k} 는 정수여야 한다: gate={name} {k}={v!r} path={path}")
+        if v is not None and not count:
+            raise ConfigError(f"게이트 {k} 는 count(수를 뽑는 정규식)와 함께 쓴다: gate={name} path={path}")
+    watches = _strs(raw.get("watches", []), f"게이트 {name} watches", path)
+    needs_git = raw.get("needs_git", False)
+    if not isinstance(needs_git, bool):
+        raise ConfigError(f"게이트 needs_git 은 true 또는 false 여야 한다: gate={name} needs_git={needs_git!r} path={path}")
     return Gate(name=name, cmd=tuple(cmd), group=group, expect=str(raw.get("expect", "")), timeout=timeout,
-                cwd=str(raw.get("cwd", ".")), env=tuple((str(k), str(v)) for k, v in env.items()))
+                cwd=str(raw.get("cwd", ".")), env=tuple((str(k), str(v)) for k, v in env.items()),
+                reject=reject, count=count, count_min=bounds["count_min"], count_eq=bounds["count_eq"],
+                watches=tuple(watches), needs_git=needs_git)
 
 
 def load(start: str = ".") -> Config:
@@ -181,14 +223,45 @@ def load(start: str = ".") -> Config:
         except (re.error, OverflowError, RecursionError) as e:   # 반복 수가 너무 큰 꼴 · 너무 깊은 중첩도 틀린 정규식이다
             raise ConfigError(f"guard.extra_deny 의 정규식이 틀렸다: pattern={pat!r} error={e} path={path}") from None
     required = _str_list(d, "verify.required_lenses", list(DEFAULT_REQUIRED_LENSES), path)
+    # 목록 자리의 문자열은 글자로 쪼개져 조용히 받아들여졌다("src" → s · r · c). 이제 설정 오류다(T-09)
+    lists = {k: _str_list(d, k, [], path) for k in ("hooks.code_paths", "verify.heavy_processes")}
     git_write = _get(d, "guard.git_write", GUARD_GIT_DEFAULT)
     if not isinstance(git_write, bool):      # "" · [] · 0 을 거짓으로 읽으면 가드가 조용히 꺼진다(T-06)
         raise ConfigError(f"guard.git_write 는 true 또는 false 여야 한다: value={git_write!r} path={path}")
     try:
-        cfg = _build(d, root, gates_raw, lenses_raw, extra_deny, required)
+        cfg = _build(d, root, gates_raw, lenses_raw, extra_deny, required, lists, path)
     except (TypeError, ValueError, AttributeError, OverflowError) as e:   # 값 꼴이 틀렸다(예: 정수 칸에 글자 · inf). 훅이 «설정 오류» 로 알 수 있게 바꾼다
         raise ConfigError(f"설정 값의 꼴이 틀렸다: path={path} error={e}") from None
-    return dataclasses.replace(cfg, docsets=_docsets(d, cfg, path))
+    return dataclasses.replace(cfg, docsets=_docsets(d, cfg, path), notes=_unknown_keys(d, path))
+
+
+def _unknown_keys(d: dict, path: str) -> tuple[str, ...]:
+    """읽지 않는 키를 알림 문구로 모은다(T-13).
+
+    옛 설정 호환(계획 §0.2)을 깨지 않으려고 오류로 막지 않는다. 하네스 명령이 stderr 에 ℹ 로 낸다(훅은 내지 않는다).
+    ``[docs]`` 아래의 하위 표 · ``[docsets.<이름>]`` 의 모르는 키는 ``_docsets`` 가 설정 오류로 막으므로 여기서 세지 않는다.
+    """
+    notes: list[str] = []
+    top = sorted(set(d) - set(TOP_KEYS))
+    if top:
+        notes.append(f"설정 최상위의 모르는 표 · 키 {top} 는 읽지 않는다 — 쓸 수 있는 표: {', '.join(TOP_KEYS)} path={path}")
+    for table, keys in KNOWN_KEYS.items():
+        t = d.get(table)
+        if t is not None and not isinstance(t, dict):   # [[hooks]] · guard = false 꼴 — 표 전체를 읽지 않는다
+            notes.append(f"[{table}] 는 표여야 하는데 {type(t).__name__} 다 — 읽지 않고 기본값으로 돈다 path={path}")
+        if not isinstance(t, dict):
+            continue
+        extra = sorted(k for k in set(t) - set(keys) if not (table == "docs" and isinstance(t[k], dict)))
+        if extra:
+            hint = " · 기본 셋의 state_column · done_regex 는 [plan] 에 둔다" if table == "docs" and {"state_column", "done_regex"} & set(extra) else ""
+            notes.append(f"[{table}] 의 모르는 키 {extra} 는 읽지 않는다 — 쓸 수 있는 키: {', '.join(keys)}{hint} path={path}")
+    gates_raw = d.get("gates")
+    for i, g in enumerate(gates_raw if isinstance(gates_raw, list) else [], 1):
+        extra = sorted(set(g) - set(GATE_KEYS)) if isinstance(g, dict) else []
+        if extra:
+            name = g.get("name") or f"gate{i}"
+            notes.append(f"[[gates]] {name} 의 모르는 키 {extra} 는 읽지 않는다 — 쓸 수 있는 키: {', '.join(GATE_KEYS)} path={path}")
+    return tuple(notes)
 
 
 def _regex(pat: object, key: str, path: str) -> str:
@@ -250,15 +323,20 @@ def _docsets(d: dict, cfg: Config, path: str) -> tuple[DocSet, ...]:
     return tuple(sets)
 
 
-def _str_list(d: dict, dotted: str, default: list[str], path: str) -> list[str]:
-    """문자열 목록 키를 읽는다. 목록이 아니거나 문자열이 아닌 원소가 있으면 ConfigError."""
-    v = _get(d, dotted, default)
+def _strs(v: object, key: str, path: str) -> list[str]:
+    """문자열 목록 값. 목록이 아니거나(문자열 하나 포함 — T-09) 문자열이 아닌 원소가 있으면 ConfigError."""
     if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
-        raise ConfigError(f"{dotted} 는 문자열 목록이어야 한다: value={v!r} path={path}")
+        raise ConfigError(f"{key} 는 문자열 목록이어야 한다: value={v!r} path={path}")
     return v
 
 
-def _build(d: dict, root: str, gates_raw: list, lenses_raw: dict, extra_deny: list[str], required: list[str]) -> Config:
+def _str_list(d: dict, dotted: str, default: list[str], path: str) -> list[str]:
+    """문자열 목록 키를 읽는다. 목록이 아니거나 문자열이 아닌 원소가 있으면 ConfigError."""
+    return _strs(_get(d, dotted, default), dotted, path)
+
+
+def _build(d: dict, root: str, gates_raw: list, lenses_raw: dict, extra_deny: list[str], required: list[str],
+           lists: dict[str, list[str]], path: str) -> Config:
     """읽은 TOML 사전으로 Config 를 만든다. 값 꼴 오류(TypeError · ValueError)는 ``load`` 가 ConfigError 로 바꾼다."""
     return Config(
         root=root,
@@ -276,10 +354,10 @@ def _build(d: dict, root: str, gates_raw: list, lenses_raw: dict, extra_deny: li
         guard_extra_deny=tuple(extra_deny),
         hook_session_start=bool(_get(d, "hooks.session_start", True)),
         hook_stop_reminder=bool(_get(d, "hooks.stop_reminder", True)),
-        code_paths=tuple(str(x) for x in _get(d, "hooks.code_paths", [])),
-        heavy_processes=tuple(str(x) for x in _get(d, "verify.heavy_processes", [])),
+        code_paths=tuple(lists["hooks.code_paths"]),
+        heavy_processes=tuple(lists["verify.heavy_processes"]),
         lenses=tuple((str(k), str(v)) for k, v in lenses_raw.items()),
-        gates=tuple(_gate(g, i) for i, g in enumerate(gates_raw, 1)),
+        gates=tuple(_gate(g, i, path) for i, g in enumerate(gates_raw, 1)),
         plan_state_column=str(_get(d, "plan.state_column", "상태")),
         required_lenses=tuple(required),
         plan_done_regex=_get(d, "plan.done_regex", DEFAULT_DONE_REGEX),
