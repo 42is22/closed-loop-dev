@@ -117,8 +117,9 @@ def load(start: str = ".") -> Config:
     try:
         with open(path, "rb") as f:
             d = tomllib.load(f)
-    except (OSError, tomllib.TOMLDecodeError) as e:
-        raise ConfigError(f"설정을 읽지 못했다: path={path} error={e}") from None
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:   # UTF-8 이 아닌 파일(cp949 · UTF-16)은 UnicodeDecodeError 다
+        hint = " — 설정은 UTF-8 로 저장한다" if isinstance(e, UnicodeDecodeError) else ""
+        raise ConfigError(f"설정을 읽지 못했다: path={path} error={e}{hint}") from None
     gates_raw = d.get("gates", [])
     if not isinstance(gates_raw, list):
         raise ConfigError(f"[[gates]] 는 표의 배열이어야 한다: path={path}")
@@ -129,12 +130,12 @@ def load(start: str = ".") -> Config:
     for pat in extra_deny:
         try:
             re.compile(pat)
-        except re.error as e:
+        except (re.error, OverflowError, RecursionError) as e:   # 반복 수가 너무 큰 꼴 · 너무 깊은 중첩도 틀린 정규식이다
             raise ConfigError(f"guard.extra_deny 의 정규식이 틀렸다: pattern={pat!r} error={e} path={path}") from None
     required = _str_list(d, "verify.required_lenses", list(DEFAULT_REQUIRED_LENSES), path)
     try:
         return _build(d, root, gates_raw, lenses_raw, extra_deny, required)
-    except (TypeError, ValueError, AttributeError) as e:   # 값 꼴이 틀렸다(예: 정수 칸에 글자). 훅이 «설정 오류» 로 알 수 있게 바꾼다
+    except (TypeError, ValueError, AttributeError, OverflowError) as e:   # 값 꼴이 틀렸다(예: 정수 칸에 글자 · inf). 훅이 «설정 오류» 로 알 수 있게 바꾼다
         raise ConfigError(f"설정 값의 꼴이 틀렸다: path={path} error={e}") from None
 
 

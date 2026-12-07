@@ -244,12 +244,20 @@ class TestGitGuard(unittest.TestCase):
             "(git commit -m x)", "Invoke-Expression \"git push\"", "cmd /c git push", "pwsh -Command \"git reset --hard\"",
             "bash -lc \"git push\"", "$(git push)", "& { git push }", "& \"C:\\Program Files\\Git\\cmd\\git.exe\" push",
             "C:/Git/cmd/git.exe commit -m x", "iex 'git tag v1'", "powershell.exe -NoProfile -Command \"cd x; git stash\"",
-            "cmd.exe /C git commit -m x", "Set-Location x; git reset --hard", "sh -c 'git checkout -- f'"]
+            "cmd.exe /C git commit -m x", "Set-Location x; git reset --hard", "sh -c 'git checkout -- f'",
+            # 여러 줄 · 줄 이음(0.2.2)
+            "cd repo\ngit commit -m x", "Set-Location C:/repo\r\ngit push origin main", "git add -A && \\\n  git commit -m x",
+            "git -C repo \\\n  push origin main", "Set-Location C:\\repo\\\ngit push", "x=`git rev-parse HEAD`\ngit push",
+            "git -C x `\n  commit -m y", "bash -c \"cd x\ngit push\"", "cd x\ngit commit -m \"it's",
+            "# It's time to commit\ngit commit -am wip\n# That's it", "<# Don't #>\r\ngit push\r\n<# That's it #>",
+            "git status # it's fine\ngit push\necho done # that's all", "echo " + "\\" * 2000 + "\ngit push origin main"]
     ALLOW = ["git status", "git --no-pager diff", "git log --oneline -n 5", "git show HEAD", "git tag", "git tag -l",
              "git branch", "git branch -a", "git stash list", "git blame f", "git fetch", "git config --get user.name",
              "git archive HEAD", "echo git commit", "grep -n 'git commit' f", "git remote -v", "python -c 'x'",
              "bash -c \"git status\"", "pwsh -Command \"git log -n 1\"", "echo bash -c \"git push\"", "Invoke-Expression \"git diff\"",
-             "(git status)", "cmd /c \"git log\"", "awk '{print $1}' f", "Get-ChildItem | Select-Object { $_.Name }"]
+             "(git status)", "cmd /c \"git log\"", "awk '{print $1}' f", "Get-ChildItem | Select-Object { $_.Name }",
+             "echo hi\ngit status", "git log -n 1 \\\n  --oneline", "cat > a.md <<'EOF'\nuse git commit later\nEOF",
+             "echo \"line1\nsee git push docs\""]
 
     def test_matrix(self):
         for c in self.DENY:
@@ -287,11 +295,15 @@ class TestHooks(InitedRepo):
     def test_broken_config_keeps_guard(self):
         cfgp = os.path.join(self.tmp, ".cld", "config.toml")
         good = Path(cfgp).read_text(encoding="utf-8")
-        breaks = {"gate cmd 문자열": good + '\n[[gates]]\nname = "s"\ncmd = "echo hi"\n',
-                  "TOML 문법": good + "\n[[[\n",
-                  "정수 칸에 글자": good.replace("header_max_lines = 10", 'header_max_lines = "x"', 1)}
-        for what, text in breaks.items():
-            Path(cfgp).write_text(text, encoding="utf-8")
+        breaks = {"gate cmd 문자열": (good + '\n[[gates]]\nname = "s"\ncmd = "echo hi"\n').encode("utf-8"),
+                  "TOML 문법": (good + "\n[[[\n").encode("utf-8"),
+                  "정수 칸에 글자": good.replace("header_max_lines = 10", 'header_max_lines = "x"', 1).encode("utf-8"),
+                  # 0.2.2: UTF-8 이 아닌 파일(Windows PowerShell 5.1 의 Set-Content · Out-File 기본값) · 정수 칸의 inf
+                  "cp949 바이트": good.encode("cp949", "replace"),
+                  "UTF-16": good.encode("utf-16"),
+                  "정수 칸에 inf": good.replace("header_max_lines = 10", "header_max_lines = inf", 1).encode("utf-8")}
+        for what, data in breaks.items():
+            Path(cfgp).write_bytes(data)
             ev = {"cwd": self.tmp, "tool_name": "Bash", "tool_input": {"command": "git push origin main"}}
             r = _run(["hook", "pre-bash"], self.tmp, json.dumps(ev))
             self.assertEqual(r.returncode, 0, what)
@@ -316,6 +328,10 @@ class TestHooks(InitedRepo):
         out = json.loads(_run(["hook", "pre-bash"], self.tmp, json.dumps(ev)).stdout)["hookSpecificOutput"]
         self.assertEqual(out["permissionDecision"], "deny")                       # 틀린 정규식이어도 가드는 돈다
         self.assertIn("pip(install", out["permissionDecisionReason"])
+        Path(cfgp).write_text(good.replace("extra_deny = []", "extra_deny = ['a{4294967296}']", 1), encoding="utf-8")
+        r = _run(["status"], self.tmp)                                            # 0.2.2: 반복 수 넘침(OverflowError)도 틀린 정규식이다
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("a{4294967296}", r.stderr)
         Path(cfgp).write_text(good.replace("extra_deny = []", "extra_deny = ['\\bpip\\s+install\\b']", 1), encoding="utf-8")
         ev["tool_input"]["command"] = "pip install x"
         out = json.loads(_run(["hook", "pre-bash"], self.tmp, json.dumps(ev)).stdout)["hookSpecificOutput"]

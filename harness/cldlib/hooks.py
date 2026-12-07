@@ -36,6 +36,7 @@ BREAKS = SEPARATORS | set(OPENERS) | set(CLOSERS)
 HEAD_PREFIX = ("sudo", "env", "command", "exec", "time")
 SHELL_WORDS = {"bash", "sh", "pwsh", "powershell", "cmd", "invoke-expression", "iex"}   # 인자를 명령으로 다시 본다
 TAG_READ = {"-l", "--list", "--contains", "--no-contains", "--points-at", "--merged", "--no-merged", "-v", "--verify"}
+CONTINUATION_RE = re.compile(r"[\\`]\r?\n")   # 줄 이음 꼴: bash 의 \ · PowerShell 의 ` 바로 뒤 줄바꿈
 
 
 def _read_event() -> dict:
@@ -56,12 +57,17 @@ def _tokens(command: str) -> list[str]:
 
     구분자(&& · ; · | · 줄바꿈)는 따로 떼어 토큰으로 둔다. 토큰 앞의 ``(`` · ``$(`` · ``{`` 와
     끝의 ``)`` · ``}`` 도 떼어 따로 둔다(PowerShell ``(git push)`` · ``& { git push }`` 꼴).
+    따옴표 안의 줄바꿈은 인자 글자로 남는다.
     """
     spaced = re.sub(r"(&&|\|\||;|\||\n)", r" \1 ", command)
     try:
-        raw = shlex.split(spaced, posix=True)
+        lex = shlex.shlex(spaced, posix=True)
+        lex.whitespace = " \t\r"          # 줄바꿈은 공백이 아니라 구분자다(shlex.split 은 줄바꿈을 공백으로 먹는다)
+        lex.whitespace_split = True
+        lex.commenters = ""               # shlex.split 과 같게 # 를 주석으로 보지 않는다
+        raw = list(lex)
     except ValueError:
-        raw = spaced.split()
+        raw = [t for t in re.split(r"[ \t\r]+", spaced) if t]
     out: list[str] = []
     for t in raw:
         while t.startswith(OPENERS):
@@ -102,7 +108,26 @@ def _inner_command(shell: str, args: list[str]) -> str:
 
 
 def git_write_reason(command: str) -> Optional[str]:
-    """명령 안에 에이전트가 하지 않는 git 쓰기가 있으면 그 사유를, 없으면 None."""
+    """명령 안에 에이전트가 하지 않는 git 쓰기가 있으면 그 사유를, 없으면 None.
+
+    줄 끝의 ``\\`` · ``` ` ``` 는 줄 이음(bash · PowerShell)일 수도, 줄 끝 글자(PowerShell 경로 끝 ``\\`` ·
+    bash 치환을 닫는 ``` ` ``)일 수도 있다. 토큰만으로는 가를 수 없어 이은 판과 끊은 판을 모두 본다.
+    여러 줄이면 명령 전체와 함께 줄 하나하나도 본다. 주석 속 ``'``(Let's · Don't)가 짝을 이뤄 따옴표로 읽히면
+    그 사이 줄이 인자 하나로 묶이기 때문이다. 어느 하나라도 걸리면 낸다(닫히는 쪽).
+    """
+    variants = [command]
+    if CONTINUATION_RE.search(command):      # 재귀하지 않는다 — 줄 끝 \ 가 수천 개여도 판은 둘이다
+        variants = [CONTINUATION_RE.sub(" ", command), CONTINUATION_RE.sub(lambda m: m.group(0)[1:], command)]
+    for v in variants:
+        for part in [v, *(v.splitlines() if "\n" in v or "\r" in v else ())]:
+            reason = _reason_in(part)
+            if reason:
+                return reason
+    return None
+
+
+def _reason_in(command: str) -> Optional[str]:
+    """한 판(명령 전체 또는 줄 하나)의 토큰에서 git 쓰기를 찾는다. 셸을 부르는 낱말의 인자는 git_write_reason 으로 다시 본다."""
     toks = _tokens(command)
     i = 0
     while i < len(toks):
@@ -161,7 +186,7 @@ def _config_for(ev: dict) -> tuple[Optional[str], Optional[cfgmod.Config], str]:
 
     Returns:
         (저장소 루트, 설정, 오류 요약). 설정 파일이 없으면 ``(None, None, "")`` 이다.
-        파일이 있는데 읽지 못하면 ``(루트, None, 오류 요약)`` 이다.
+        파일이 있는데 읽지 못하면 ``(루트, None, 오류 요약)`` 이다. ConfigError 가 아닌 예외도 같다.
     """
     start = ev.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
     root = cfgmod.find_root(start)
@@ -171,6 +196,8 @@ def _config_for(ev: dict) -> tuple[Optional[str], Optional[cfgmod.Config], str]:
         return root, cfgmod.load(root), ""
     except cfgmod.ConfigError as e:
         return root, None, str(e).splitlines()[0][:300]
+    except Exception as e:  # noqa: BLE001 — 설정 읽기의 예상 밖 예외에도 가드는 기본 규칙으로 돈다(fail-closed). 사유는 문구로 남긴다
+        return root, None, f"{type(e).__name__}: {e}".splitlines()[0][:300]
 
 
 def pre_bash() -> int:
