@@ -64,7 +64,7 @@ def new_entry(doc_text: str, sid: str, title: str, date: str) -> str:
     """표식 아래에 새 항목을 넣은 문서 텍스트를 돌려준다(줄 끝은 호출자가 보존)."""
     if doc_text.count(MARKER) != 1:
         raise HandoverError(f"표식 {MARKER} 이 {doc_text.count(MARKER)}개다(1 이어야 한다)")
-    if any(s.id == sid for s in mdtext.sections(doc_text)):
+    if any(s.id == sid for s in entries(doc_text)):          # 표식 앞의 틀 절(## 0. · ## 1.)은 항목이 아니다
         raise HandoverError(f"절 `## {sid}. …` 이 이미 있다 — 같은 Phase 의 다음 커밋은 기존 항목을 고친다")
     entry = ENTRY_TEMPLATE.format(sid=sid, title=title, date=date)
     return doc_text.replace(MARKER, MARKER + "\n\n" + entry.rstrip("\n") + "\n", 1)

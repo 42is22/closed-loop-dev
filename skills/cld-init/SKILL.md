@@ -2,6 +2,7 @@
 name: cld-init
 description: 저장소에 폐루프 개발 틀(마스터 플랜 · Phase 세션 프롬프트 · 인수인계 · tasks · 규칙 · 하네스 · 설정)을 깐다. 사용자가 이 프로세스를 새 프로젝트에 도입하자고 할 때 쓴다.
 argument-hint: "[프로젝트 이름]"
+disable-model-invocation: true
 ---
 
 # 폐루프 틀 깔기

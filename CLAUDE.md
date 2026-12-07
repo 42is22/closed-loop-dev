@@ -14,7 +14,7 @@
 
 - 문서 형식(절 `## <id>.` · 블록 `cld-common` · `cld-multi` · `cld-head` · `cld-body` · 표식 `<!-- cld:handover-insert -->` · Phase 표 `Phase` · `상태` 열)을 바꾸면 `templates/` · `harness/cldlib/` · 스킬 · README 를 같은 변경에서 고친다.
 - 하네스는 셸을 거치지 않는다(`subprocess` 는 인자 목록). 게이트 `cmd` 도 목록이다.
-- 훅은 세션을 막지 않는다 — 예외는 exit 0 으로 삼킨다. 설정이 없으면 출력도 없다.
+- 훅은 세션을 막지 않는다 — 예외는 exit 0 으로 삼킨다. 설정이 없으면 출력도 없다. git 가드만 설정이 깨져도 기본 규칙으로 돈다.
 - 🟢 · 🟡 프롬프트에 울트라코드 영문 낱말이 들어가면 모드가 켜진다. 틀 · 스킬 본문에서 그 낱말을 쓰지 않는다(README · 하네스 기본값만).
 - 스킬 · 규칙 · 틀은 한국어다. 식별자 · 명령 · 경로만 영문.
 
@@ -26,4 +26,4 @@ claude plugin validate .
 claude plugin validate .claude-plugin/plugin.json
 ```
 
-버전은 `VERSION` · `CHANGELOG.md` · `.claude-plugin/plugin.json` · `marketplace.json` 의 version 을 함께 올린다. 커밋 · 태그는 사용자가 한다.
+버전은 `VERSION` · `CHANGELOG.md` · `.claude-plugin/plugin.json` · `marketplace.json` 의 version · `harness/cldlib/__init__.py` 의 `__version__` 다섯 곳을 함께 올린다(시험이 대 본다). 커밋 · 태그는 사용자가 한다.

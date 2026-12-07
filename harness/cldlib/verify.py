@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """독립 검증의 범위를 잡는다 — 커밋 목록 · 바뀐 파일 · 관점 제안 · 에이전트 공통 규칙.
 
-관점 제안은 설정 ``[verify.lenses]`` 의 glob → 관점 이름 표를 바뀐 파일에 대 본다. 표가 비면 기본 관점 넷을 낸다.
-에이전트 공통 규칙은 검증 에이전트(에이전트는 세션 프롬프트를 못 본다)마다 넣을 문장이다.
+관점 제안은 «필수 관점 + glob 적중» 이다. 필수 관점은 설정 ``[verify] required_lenses``(기본 셋 · [] 면 끈다)다.
+glob 적중은 ``[verify.lenses]`` 의 glob → 관점 이름 표를 바뀐 파일에 대 본 것이고, 적중이 없으면 기본 관점 넷을 낸다.
+이름(«—» 앞)이 같은 관점은 한 번만 낸다. 에이전트 공통 규칙은 검증 에이전트(에이전트는 세션 프롬프트를 못 본다)마다 넣을 문장이다.
 """
 from __future__ import annotations
 
@@ -40,12 +41,15 @@ def _git(cfg: Config, *args: str) -> str:
 def scope(cfg: Config, base: str, head: str) -> Scope:
     commits = tuple(l for l in _git(cfg, "log", "--format=%h %ad %s", "--date=format:%m-%d %H:%M", f"{base}..{head}").splitlines() if l)
     files = tuple(l for l in _git(cfg, "diff", "--name-only", base, head).splitlines() if l)
-    hits: list[str] = []
-    for pat, lens in cfg.lenses:
-        if any(fnmatch.fnmatch(f, pat) for f in files) and lens not in hits:
-            hits.append(lens)
-    lenses = tuple(hits) if hits else DEFAULT_LENSES
-    return Scope(base=base, head=head, commits=commits, files=files, lenses=lenses)
+    hits = [lens for pat, lens in cfg.lenses if any(fnmatch.fnmatch(f, pat) for f in files)]
+    lenses: list[str] = []
+    seen: set[str] = set()
+    for lens in [*cfg.required_lenses, *(hits or DEFAULT_LENSES)]:
+        key = lens.split("—", 1)[0].strip()       # 이름이 같으면 겹친 것이다(설명이 달라도)
+        if key not in seen:
+            seen.add(key)
+            lenses.append(lens)
+    return Scope(base=base, head=head, commits=commits, files=files, lenses=tuple(lenses))
 
 
 def agent_rules(cfg: Config, scratch: str) -> str:
@@ -54,6 +58,7 @@ def agent_rules(cfg: Config, scratch: str) -> str:
     return (
         "규칙(반드시 지킨다):\n"
         f"- 저장소({cfg.root}) 파일을 고치지 않는다. git 은 읽기 전용(status · diff · log · show · grep · blame)만 쓴다.\n"
+        "- git 출력으로 파일을 가를 때는 `-c core.quotepath=false` 를 쓴다(한글 경로가 8진 이스케이프로 나와 대조가 어긋난다).\n"
         f"- 무거운 프로세스를 띄우지 않는다: {heavy}. 메인 세션이 게이트와 빌드를 돌리고 있다.\n"
         "- 저장소의 시험 스크립트를 저장소 위치에서 돌리지 않는다(메인이 돌린다). 돌연변이 · 재현은 사본 트리에서 한다:\n"
         f"  `git -C {cfg.root} -c core.autocrlf=false archive <rev> | tar -x -C <폴더>/tree` (또는 `cld.py tree <rev> --out <폴더>/tree`).\n"

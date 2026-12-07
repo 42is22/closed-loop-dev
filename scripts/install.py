@@ -4,7 +4,7 @@
 플러그인과 같은 것을 저장소 안에 둔다:
     skills/*           → <대상>/.claude/skills/<이름>/
     agents/*.md        → <대상>/.claude/agents/
-    hooks/hooks.json   → <대상>/.claude/settings.json 의 hooks 에 합친다(있는 설정은 보존 · 백업 .cldbak)
+    hooks/hooks.json   → <대상>/.claude/settings.json 의 hooks 에 합친다(있는 설정은 보존 · 옛 판 matcher 는 고침 · 백업 .cldbak)
     harness/           → <대상>/.cld/harness/
     + cld.py init      → 문서 셋 · tasks · 규칙 · 설정(있는 파일은 건너뜀)
     --cursor           → <대상>/.cursor/rules/cld-*.mdc (규칙은 항상 적용 · 스킬은 요청 시)
@@ -33,6 +33,8 @@ from cldlib import initcmd  # noqa: E402
 HOOK_MARK = "harness/cld.py"      # json.dumps 가 따옴표를 이스케이프하므로 따옴표 없는 조각으로 찾는다
 PLUGIN_CMD = "\"${CLAUDE_PLUGIN_ROOT}/harness/cld.py\""
 PROJECT_CMD = "\"$CLAUDE_PROJECT_DIR/.cld/harness/cld.py\""
+# 옛 판이 깐 matcher. 이 값이면 hooks.json 의 matcher 로 고친다(사용자가 바꾼 matcher 는 그대로 둔다)
+OLD_MATCHERS = {"PreToolUse": ("Bash",), "SessionStart": ("startup|resume|clear|compact",)}
 
 
 def _frontmatter(text: str) -> tuple[dict, str]:
@@ -66,7 +68,7 @@ def _copy_tree(src: str, dst: str, force: bool, dry: bool, out: list) -> None:
 
 
 def merge_hooks(settings_path: str, dry: bool) -> str:
-    """플러그인 hooks.json 을 프로젝트 settings.json 에 합친다(이미 있으면 그대로)."""
+    """플러그인 hooks.json 을 프로젝트 settings.json 에 합친다(이미 있으면 옛 판 matcher 만 고친다 · 항목은 늘지 않는다)."""
     with open(os.path.join(TOOL_ROOT, "hooks", "hooks.json"), encoding="utf-8") as f:
         plugin = json.load(f)["hooks"]
     settings: dict = {}
@@ -78,14 +80,21 @@ def merge_hooks(settings_path: str, dry: bool) -> str:
             raise SystemExit(f"settings.json 을 읽지 못했다(고치지 않았다): path={settings_path} error={e}")
     hooks = settings.setdefault("hooks", {})
     added = 0
+    updated = 0
     for event, entries in plugin.items():
         cur = hooks.setdefault(event, [])
-        if any(HOOK_MARK in json.dumps(e, ensure_ascii=False) for e in cur):
+        mine = [e for e in cur if HOOK_MARK in json.dumps(e, ensure_ascii=False)]
+        if mine:
+            new = entries[0].get("matcher")
+            for e in mine:
+                if new is not None and e.get("matcher") in OLD_MATCHERS.get(event, ()) and e.get("matcher") != new:
+                    e["matcher"] = new
+                    updated += 1
             continue
         for e in entries:
             cur.append(json.loads(json.dumps(e).replace(json.dumps(PLUGIN_CMD)[1:-1], json.dumps(PROJECT_CMD)[1:-1])))
             added += 1
-    if added and not dry:
+    if (added or updated) and not dry:
         os.makedirs(os.path.dirname(settings_path), exist_ok=True)
         if os.path.exists(settings_path):
             shutil.copy2(settings_path, settings_path + ".cldbak")
@@ -94,7 +103,8 @@ def merge_hooks(settings_path: str, dry: bool) -> str:
             json.dump(settings, f, ensure_ascii=False, indent=2)
             f.write("\n")
         os.replace(tmp, settings_path)
-    return f"훅 {added}개 더함" if added else "훅 이미 있음(그대로)"
+    done = ([f"훅 {added}개 더함"] if added else []) + ([f"matcher {updated}개 갱신"] if updated else [])
+    return " · ".join(done) if done else "훅 이미 있음(그대로)"
 
 
 def cursor_rules(target: str, values: dict, force: bool, dry: bool, out: list, rules: list[str]) -> None:

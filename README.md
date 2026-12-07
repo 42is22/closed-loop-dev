@@ -33,7 +33,7 @@ flowchart LR
 마스터 세션의 주 역할은 마스터 플랜의 일정(§2.2 일정 표 · §2.3 바깥 대기 표)을 지키는 것이다. 모든 디벨롭 · 검증 세션은 마스터 세션이 준 프롬프트로 열고, 마스터 세션은 개발을 하지 않는다. 할 일 목록은 규칙 `cld-process` 의 «마스터 세션이 하는 일» 이다.
 
 에이전트 둘: `cld-reviewer`(관점 하나 · 읽기 전용 검토) · `cld-refuter`(반증 담당).
-훅 셋: 세션 시작 때 상태 주입 · 에이전트의 git 쓰기 거부(가드레일) · 코드가 바뀌었는데 인수인계가 그대로면 멈출 때 알림.
+훅 셋: 세션 시작 때 상태 주입 · 에이전트의 git 쓰기 거부(Bash · PowerShell 도구 · 가드레일) · 코드가 바뀌었는데 인수인계가 그대로면 멈출 때 알림.
 
 ## 왜 이렇게 하나 — 원칙 여섯
 
@@ -56,9 +56,9 @@ claude plugin install closed-loop-dev@closed-loop-dev
 클론해 둔 폴더를 쓰려면 `claude plugin marketplace add <클론 경로>` 다.
 
 세션 안에서는 `/plugin marketplace add …` · `/plugin install closed-loop-dev@closed-loop-dev` 이고, 설치 뒤 `/reload-plugins` 또는 새 세션.
-스킬은 `/closed-loop-dev:cld-plan` 처럼 부른다(설명이 맞으면 자동으로도 불린다).
+스킬은 `/closed-loop-dev:cld-plan` 처럼 부른다(설명이 맞으면 자동으로도 불린다). `cld-init` 은 저장소에 파일을 까므로 모델이 스스로 부르지 않는다.
 
-그다음 대상 저장소 루트에서 스킬 `cld-init` 을 부르거나 직접:
+그다음 대상 저장소 루트에서 `/closed-loop-dev:cld-init` 로 부르거나 직접:
 
 ```
 python "<closed-loop-dev>/harness/cld.py" init --target . --name "<프로젝트>" --slug <ascii>
@@ -75,7 +75,7 @@ python "<closed-loop-dev>/scripts/install.py" --target <저장소> --name "<프�
 | 넣는 곳 | 무엇 |
 |---|---|
 | `.claude/skills/cld-*` · `.claude/agents/cld-*.md` | 스킬 · 에이전트(플러그인과 같은 파일) |
-| `.claude/settings.json` | 훅 셋을 합친다(있는 설정 보존 · `.cldbak` 백업 · 다시 돌려도 한 번만) |
+| `.claude/settings.json` | 훅 셋을 합친다(있는 설정 보존 · `.cldbak` 백업 · 다시 돌려도 한 번만 · 옛 판이 깐 matcher 는 새 판으로 고친다) |
 | `.cursor/rules/cld-*.mdc` | `--cursor` 일 때 — 규칙은 항상 적용, 스킬은 요청 시 |
 | 나머지 | A 의 `init` 과 같다 |
 
@@ -116,7 +116,7 @@ Python 3.11+ 표준 라이브러리만 쓴다. 대상 저장소에서 `python .c
 | 명령 | 하는 일 |
 |---|---|
 | `status [--short]` | Phase 표(완료 · 다음) · 인수인계 맨 위 항목 · 다음 Phase 의 프롬프트 절 유무 |
-| `prompt build <id> [--mode 🔴\|🟡\|🟢] [--out f]` | 머리 + 공통 블록 + Phase 블록(+ 🔴 · 🟡 면 다중 에이전트 블록). 머리 열 줄 초과 · 🟢/🟡 의 울트라코드 낱말 · 블록 누락을 막는다 |
+| `prompt build <id> [--mode 🔴\|🟡\|🟢] [--out f]` | 머리 + 공통 블록 + Phase 블록(+ 🔴 · 🟡 면 다중 에이전트 블록). 머리 열 줄 초과 · 🟢/🟡 의 울트라코드 낱말 · 블록 누락을 막는다. 머리 첫 줄의 모드 이모지가 고른 모드와 다르면 첫 줄을 고른 모드로 맞추고 알린다 |
 | `handover new --phase <id> --title <t>` · `handover check [--phase id]` | 맨 위에 네 칸 틀 · 네 칸 유무 · 순서 · 빈 칸 · 자리표시 · 길이 |
 | `gates list` · `gates run [--out d] [--only a,b]` | `[[gates]]` 를 group 순서로(같은 group 은 동시) · 로그 · `summary.txt` · 하나라도 실패면 exit 1 |
 | `patch <spec.json> [--check]` | 정확한 자리 치환 — 자리는 정확히 N번 · 줄 끝(CRLF · LF) 보존 · 전부 또는 전무 |
@@ -147,12 +147,13 @@ Python 3.11+ 표준 라이브러리만 쓴다. 대상 저장소에서 `python .c
 | `[handover]` | `max_section_lines`(80) | 항목 권고 상한(넘으면 경고) |
 | `[guard]` | `git_write`(true) · `extra_deny`(정규식 목록) | PreToolUse 가드 |
 | `[hooks]` | `session_start` · `stop_reminder` · `code_paths` | 훅 켜고 끄기 · «코드» 경로 |
-| `[verify]` | `heavy_processes` · `[verify.lenses]`(glob = 관점) | 에이전트 금지 프로세스 · 관점 제안 |
+| `[verify]` | `heavy_processes` · `required_lenses` · `[verify.lenses]`(glob = 관점) | 에이전트 금지 프로세스 · 늘 내는 필수 관점(기본 셋 · `[]` 면 끈다) · 관점 제안(필수 + glob 적중, 적중이 없으면 필수 + 기본 넷) |
 | `[[gates]]` | `name` · `cmd`(인자 목록) · `group` · `expect`(정규식) · `timeout` · `cwd` · `env` | 게이트 |
 
 ## 한계 · 주의
 
-- **git 가드는 실수 방지 가드레일이지 보안 경계가 아니다.** 명령 문자열을 토큰으로 볼 뿐이라 다른 셸 · 스크립트로 부르면 지나간다. 규칙(`cld-git.md`)이 우선이다.
+- **git 가드는 실수 방지 가드레일이지 보안 경계가 아니다.** 명령 문자열을 토큰으로 볼 뿐이다. `bash -c` · `pwsh -Command` · `cmd /c` · `Invoke-Expression` 의 인자는 다시 보지만, `python -c` 나 스크립트 파일로 부르면 지나간다. 규칙(`cld-git.md`)이 우선이다.
+- `.cld/config.toml` 이 깨지면 하네스 명령은 멈추고(exit 2), git 가드는 기본 규칙(`git_write = true` · `extra_deny` 없음)으로 돈다. 세션 시작 훅이 그 오류를 알린다.
 - 훅은 `python` 을 부른다. PATH 에 Python 3.11+ 가 없으면 훅이 실패하고(막지 않는 오류) 가드가 열린다. Windows 에서 훅은 Git Bash 로 돈다.
 - 하네스는 문서 형식의 약속에 기댄다. 형식을 바꾸면 `templates/` 와 `harness/cldlib/mdtext.py` 를 함께 고친다.
 - 스킬 · 규칙은 한국어다.

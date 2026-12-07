@@ -72,6 +72,8 @@ def cmd_prompt(a) -> int:
     cfg = cfgmod.load(a.root)
     doc = _read(cfg.path(cfg.session_prompts))
     b = prompt.build(doc, a.phase, cfg.project, a.mode, cfg.header_max_lines, cfg.ultracode_keyword)
+    for n in b.notes:
+        print(f"⚠ {n}", file=sys.stderr)          # 표준 출력은 프롬프트 본문이라 알림은 stderr 로 낸다
     if a.out:
         with open(a.out, "w", encoding="utf-8", newline="\n") as f:
             f.write(b.text)

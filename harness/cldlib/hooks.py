@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
 """Claude Code 훅 진입점 — stdin 으로 사건 JSON 을 받고 stdout 으로 JSON 을 낸다.
 
-    session-start : 설정이 있으면 폐루프 상태를 추가 문맥으로 넣는다.
-    pre-bash      : 에이전트의 git 쓰기(commit · push · tag 만들기 · reset …)를 거부한다(설정 guard.git_write).
-    stop          : 코드가 바뀌었는데 인수인계가 안 바뀌었으면 알린다(막지 않는다).
+    session-start : 설정이 있으면 폐루프 상태를 추가 문맥으로 넣는다. 설정을 못 읽으면 그 오류를 넣는다.
+    pre-bash      : Bash · PowerShell 도구에서 에이전트의 git 쓰기(commit · push · tag 만들기 · reset …)를 거부한다
+                    (설정 guard.git_write). 설정이 깨졌으면 기본 규칙(git_write=true · extra_deny 없음)으로 돈다.
+    stop          : 코드가 바뀌었는데 인수인계가 안 바뀌었으면 사용자에게 알린다(막지 않는다).
 
-🔴 git 가드는 실수 방지 가드레일이지 보안 경계가 아니다. 명령 문자열을 토큰으로 볼 뿐이라
-``powershell -Command …`` · ``python -c …`` 로 부르면 지나간다. 규칙(.claude/rules/cld-git.md)이 우선이다.
-설정이 없는 저장소에서는 세 훅 모두 아무것도 하지 않는다(exit 0 · 출력 없음).
+🔴 git 가드는 실수 방지 가드레일이지 보안 경계가 아니다. 명령 문자열을 토큰으로 볼 뿐이다.
+``bash -c`` · ``pwsh -Command`` · ``cmd /c`` · ``Invoke-Expression`` 의 인자는 명령으로 다시 보지만,
+``python -c …`` · 스크립트 파일로 부르면 지나간다. 규칙(.claude/rules/cld-git.md)이 우선이다.
+설정 파일이 없는 저장소에서는 세 훅 모두 아무것도 하지 않는다(exit 0 · 출력 없음).
 """
 from __future__ import annotations
 
@@ -28,6 +30,11 @@ GIT_WRITE = {"commit", "push", "reset", "clean", "checkout", "restore", "stash",
              "switch", "revert", "am", "apply", "pull", "worktree", "filter-branch", "gc", "prune", "update-ref"}
 GIT_GLOBAL_OPT_WITH_ARG = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
 SEPARATORS = {"&&", "||", ";", "|", "&", "\n"}
+OPENERS = ("$(", "(", "{")           # 토큰 앞에 붙으면 떼어 구분자로 본다($( 를 ( 보다 먼저 본다)
+CLOSERS = (")", "}")                 # 토큰 끝에 붙으면 떼어 구분자로 본다
+BREAKS = SEPARATORS | set(OPENERS) | set(CLOSERS)
+HEAD_PREFIX = ("sudo", "env", "command", "exec", "time")
+SHELL_WORDS = {"bash", "sh", "pwsh", "powershell", "cmd", "invoke-expression", "iex"}   # 인자를 명령으로 다시 본다
 TAG_READ = {"-l", "--list", "--contains", "--no-contains", "--points-at", "--merged", "--no-merged", "-v", "--verify"}
 
 
@@ -45,12 +52,53 @@ def _emit(obj: dict) -> None:
 
 
 def _tokens(command: str) -> list[str]:
-    """명령을 토큰으로 자른다. 구분자(&& · ; · | · 줄바꿈)는 따로 떼어 토큰으로 둔다."""
+    """명령을 토큰으로 자른다.
+
+    구분자(&& · ; · | · 줄바꿈)는 따로 떼어 토큰으로 둔다. 토큰 앞의 ``(`` · ``$(`` · ``{`` 와
+    끝의 ``)`` · ``}`` 도 떼어 따로 둔다(PowerShell ``(git push)`` · ``& { git push }`` 꼴).
+    """
     spaced = re.sub(r"(&&|\|\||;|\||\n)", r" \1 ", command)
     try:
-        return shlex.split(spaced, posix=True)
+        raw = shlex.split(spaced, posix=True)
     except ValueError:
-        return spaced.split()
+        raw = spaced.split()
+    out: list[str] = []
+    for t in raw:
+        while t.startswith(OPENERS):
+            p = next(o for o in OPENERS if t.startswith(o))
+            out.append(p)
+            t = t[len(p):]
+        tail: list[str] = []
+        while t.endswith(CLOSERS):
+            tail.append(t[-1])
+            t = t[:-1]
+        if t:
+            out.append(t)
+        out.extend(reversed(tail))
+    return out
+
+
+def _exe(token: str) -> str:
+    """토큰의 실행 파일 이름(소문자 · ``.exe`` 를 뗀다). ``/`` 와 ``\\`` 를 모두 경로 구분자로 본다."""
+    base = re.split(r"[\\/]", token)[-1].lower()
+    return base[:-4] if base.endswith(".exe") else base
+
+
+def _inner_command(shell: str, args: list[str]) -> str:
+    """셸을 부르는 낱말의 인자 가운데 명령으로 돌 문자열. 없으면 빈 문자열.
+
+    bash · sh 는 ``-c``(``-lc`` 같은 묶음 포함) 뒤, pwsh · powershell 은 ``-c`` · ``-Command`` 뒤,
+    cmd 는 ``/c`` · ``/k`` 뒤, Invoke-Expression · iex 는 인자 전부(앞의 ``-Command`` 는 뗀다)다.
+    """
+    if shell in ("invoke-expression", "iex"):
+        return " ".join(args[1:] if args and args[0].lower() == "-command" else args)
+    for j, a in enumerate(args):
+        low = a.lower()
+        if ((shell in ("bash", "sh") and re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a))
+                or (shell in ("pwsh", "powershell") and low in ("-c", "-command"))
+                or (shell == "cmd" and low in ("/c", "/k"))):
+            return " ".join(args[j + 1:])
+    return ""
 
 
 def git_write_reason(command: str) -> Optional[str]:
@@ -59,8 +107,19 @@ def git_write_reason(command: str) -> Optional[str]:
     i = 0
     while i < len(toks):
         t = toks[i]
-        base = os.path.basename(t).lower()
-        if base in ("git", "git.exe") and (i == 0 or toks[i - 1] in SEPARATORS or toks[i - 1] in ("sudo", "env", "command", "exec", "time")):
+        name = _exe(t)
+        at_head = i == 0 or toks[i - 1] in BREAKS or toks[i - 1] in HEAD_PREFIX
+        if at_head and name in SHELL_WORDS:
+            args: list[str] = []
+            k = i + 1
+            while k < len(toks) and toks[k] not in BREAKS:
+                args.append(toks[k])
+                k += 1
+            inner = _inner_command(name, args)
+            reason = git_write_reason(inner) if inner else None
+            if reason:
+                return reason
+        if name == "git" and at_head:
             j = i + 1
             while j < len(toks) and toks[j].startswith("-"):
                 j += 2 if toks[j] in GIT_GLOBAL_OPT_WITH_ARG else 1
@@ -68,7 +127,7 @@ def git_write_reason(command: str) -> Optional[str]:
                 sub = toks[j]
                 rest = []
                 k = j + 1
-                while k < len(toks) and toks[k] not in SEPARATORS:
+                while k < len(toks) and toks[k] not in BREAKS:
                     rest.append(toks[k])
                     k += 1
                 first = rest[0] if rest else ""
@@ -89,45 +148,67 @@ def git_write_reason(command: str) -> Optional[str]:
     return None
 
 
-def _deny_extra(cfg: cfgmod.Config, command: str) -> Optional[str]:
-    for pat in cfg.guard_extra_deny:
-        try:
-            if re.search(pat, command):
-                return f"설정 guard.extra_deny 에 걸렸다: {pat}"
-        except re.error:
-            continue
+def _deny_extra(patterns: tuple[str, ...], command: str) -> Optional[str]:
+    """``guard.extra_deny`` 정규식에 걸리면 그 사유. 정규식은 설정 읽기(config.load)가 이미 검사했다."""
+    for pat in patterns:
+        if re.search(pat, command):
+            return f"설정 guard.extra_deny 에 걸렸다: {pat}"
     return None
 
 
-def _config_for(ev: dict) -> Optional[cfgmod.Config]:
+def _config_for(ev: dict) -> tuple[Optional[str], Optional[cfgmod.Config], str]:
+    """사건의 저장소 설정을 읽는다.
+
+    Returns:
+        (저장소 루트, 설정, 오류 요약). 설정 파일이 없으면 ``(None, None, "")`` 이다.
+        파일이 있는데 읽지 못하면 ``(루트, None, 오류 요약)`` 이다.
+    """
     start = ev.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    root = cfgmod.find_root(start)
+    if root is None:
+        return None, None, ""
     try:
-        return cfgmod.load(start)
-    except cfgmod.ConfigError:
-        return None
+        return root, cfgmod.load(root), ""
+    except cfgmod.ConfigError as e:
+        return root, None, str(e).splitlines()[0][:300]
 
 
 def pre_bash() -> int:
     ev = _read_event()
-    cfg = _config_for(ev)
-    if cfg is None:
+    root, cfg, err = _config_for(ev)
+    if root is None:
         return 0
     cmd = ((ev.get("tool_input") or {}).get("command") or "")
-    reason = (git_write_reason(cmd) if cfg.guard_git else None) or _deny_extra(cfg, cmd)
+    # 설정을 못 읽었으면 기본 규칙으로 돈다(git_write 기본값 · extra_deny 없음). 가드만 fail-closed 다
+    git_on = cfg.guard_git if cfg is not None else cfgmod.GUARD_GIT_DEFAULT
+    extra = cfg.guard_extra_deny if cfg is not None else ()
+    reason = (git_write_reason(cmd) if git_on else None) or _deny_extra(extra, cmd)
     if reason:
+        rule = (".claude/rules/cld-git.md" if os.path.isfile(os.path.join(root, ".claude", "rules", "cld-git.md"))
+                else "closed-loop-dev git 가드 · 설정 guard.git_write")
+        text = (f"closed-loop-dev 가드: 에이전트는 {reason} 을 실행하지 않는다({rule}). "
+                "읽기 전용 git(status · diff · log · show · blame)은 된다. 커밋 · 푸시 · 태그는 명령 초안만 사용자에게 준다.")
+        if err:
+            text += f" 설정 오류: {err}"
         _emit({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
-            "permissionDecisionReason": (f"closed-loop-dev 가드: 에이전트는 {reason} 을 실행하지 않는다(.claude/rules/cld-git.md). "
-                                         "읽기 전용 git(status · diff · log · show · blame)은 된다. 커밋 · 푸시 · 태그는 명령 초안만 사용자에게 준다."),
+            "permissionDecisionReason": text,
         }})
     return 0
 
 
 def session_start() -> int:
     ev = _read_event()
-    cfg = _config_for(ev)
-    if cfg is None or not cfg.hook_session_start:
+    root, cfg, err = _config_for(ev)
+    if root is None:
+        return 0
+    if cfg is None:
+        _emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": (
+            f"[closed-loop-dev] 설정 오류: {err}\n  하네스 명령은 멈춘다. git 가드는 기본 규칙(guard.git_write=true · extra_deny 없음)으로 돈다. "
+            ".cld/config.toml 을 고친다.")}})
+        return 0
+    if not cfg.hook_session_start:
         return 0
     try:
         st = statusmod.collect(cfg)
@@ -155,7 +236,7 @@ def stop() -> int:
     ev = _read_event()
     if ev.get("stop_hook_active"):
         return 0
-    cfg = _config_for(ev)
+    _root, cfg, _err = _config_for(ev)
     if cfg is None or not cfg.hook_stop_reminder or not cfg.code_paths or not cfg.handover:
         return 0
     changed = _changed(cfg)
@@ -168,8 +249,9 @@ def stop() -> int:
         mark = _once_marker(ev)
         if mark is not None and os.path.exists(mark):
             return 0      # 이 세션에서 이미 알렸다 — 응답마다 알리면 소음이 된다
-        _emit({"systemMessage": (f"[closed-loop-dev] 코드 {len(code)}개 파일이 바뀌었는데 인수인계({cfg.handover})가 그대로다. "
-                                 "커밋 전에 맨 위 항목(네 칸)을 쓰거나 고친다 — `cld.py handover new|check`. (이 세션에서 한 번만 알린다)")})
+        _emit({"systemMessage": (f"[closed-loop-dev] 코드 {len(code)}개 파일이 바뀌었는데 인수인계({cfg.handover})가 그대로입니다. "
+                                 "디벨롭 세션이면 커밋 전에 맨 위 항목을 쓰게 하세요(`cld.py handover new` · `check`). "
+                                 "이 세션에서는 한 번만 알립니다.")})
         if mark is not None:
             try:
                 with open(mark, "w", encoding="utf-8") as f:

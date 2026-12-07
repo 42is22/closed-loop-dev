@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Optional
+from typing import Iterator, Optional
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
 SECTION_RE = re.compile(r"^##\s+(?P<id>[^\s.]+)\.\s+(?P<title>.*?)\s*$")
@@ -40,22 +40,33 @@ def split_lines(text: str) -> list[str]:
     return text.replace("\r\n", "\n").split("\n")
 
 
-def sections(text: str) -> list[Section]:
-    """문서의 ``## <id>. `` 절 목록(울타리 블록 안의 줄은 무시)."""
-    lines = split_lines(text)
-    heads: list[tuple[int, str, str]] = []
+def unfenced(lines: list[str], start: int = 0, end: Optional[int] = None) -> Iterator[tuple[int, str]]:
+    """[start, end) 에서 울타리 블록 밖의 (줄 번호, 줄). 울타리 줄 자신은 내지 않는다.
+
+    닫는 울타리는 여는 것과 같은 문자 · 같거나 긴 길이 · 정보 문자열 없음이다.
+    그래서 네 개 울타리 안의 세 개 울타리는 본문이다.
+    """
+    end = len(lines) if end is None else end
     fence: Optional[str] = None
-    for i, line in enumerate(lines):
+    for i in range(start, end):
+        line = lines[i]
         m = FENCE_RE.match(line)
         if m:
             f = m.group("fence")
             if fence is None:
-                fence = f[0] * len(f)
+                fence = f
             elif f[0] == fence[0] and len(f) >= len(fence) and not m.group("info"):
                 fence = None
             continue
-        if fence is not None:
-            continue
+        if fence is None:
+            yield i, line
+
+
+def sections(text: str) -> list[Section]:
+    """문서의 ``## <id>. `` 절 목록(울타리 블록 안의 줄은 무시)."""
+    lines = split_lines(text)
+    heads: list[tuple[int, str, str]] = []
+    for i, line in unfenced(lines):
         if line.startswith("## "):
             sm = SECTION_RE.match(line)
             heads.append((i, sm.group("id") if sm else "", sm.group("title") if sm else line[3:].strip()))
@@ -124,15 +135,7 @@ def optional_block(text: str, info: str, section: Optional[Section] = None) -> O
 
 def section_mode(text: str, section: Section) -> Optional[str]:
     """절 안의 ``권고 모드: X`` 값(울타리 밖 첫 줄). 없으면 None."""
-    lines = split_lines(text)
-    fence: Optional[str] = None
-    for line in lines[section.start:section.end]:
-        m = FENCE_RE.match(line)
-        if m:
-            fence = None if fence else m.group("fence")
-            continue
-        if fence:
-            continue
+    for _i, line in unfenced(split_lines(text), section.start, section.end):
         mm = MODE_RE.search(line)
         if mm:
             return mm.group(1)
