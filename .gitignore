@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 *.cldtmp
 *.cldbak
+# 자기 적용(cld 로 cld 를 개발) — 설치 사본 · 설정은 출하본에서 깔고 추적하지 않는다
+.cld/
+.claude/
