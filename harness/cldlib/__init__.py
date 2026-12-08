@@ -20,4 +20,4 @@
     checks   — 끝내기 · 출하 점검(check · ship check · 읽기만)
 """
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"

@@ -2126,8 +2126,12 @@ class _S4Repo(InitedRepo):
         _w(path, Path(path).read_text(encoding="utf-8") + add)
 
     def real_change(self) -> None:
-        """디벨롭 세션이 끝낼 때의 변경 — 코드 · 계획 행 상태 · CHANGELOG [Unreleased]."""
+        """디벨롭 세션이 끝낼 때의 변경 — 코드 · 인수인계 항목 · 계획 행 상태 · CHANGELOG [Unreleased].
+
+        S6(T-23 · 사용자 승인 2026-12-08): 인수인계 항목도 고친다. HEAD 판과 같은 항목은 이제 check 1 ✗ 다.
+        """
         _w(os.path.join(self.tmp, "src", "a.py"), "x = 2\n")
+        self.edit(self.ho, "독립 검증: 출하 전으로 미룸 — 시험", "독립 검증: 출하 전으로 미룸 — 시험(이번 변경)")
         self.edit(self.plan, "| 1 | 대기 |", "| 1 | 진행 |")
         self.append(self.cl, "\n- S4 시험 변경: x 를 2 로\n")
 
@@ -2141,10 +2145,15 @@ class TestCheck(_S4Repo):
         return r.returncode, _marks(r.stdout), r.stdout
 
     def test_unchanged_tree_is_not_vacuous(self):
-        """🔴 멈춤 조건: 아무것도 안 바꾼 트리에서 check 가 ✓ 만 내면 공허 통과다."""
+        """🔴 멈춤 조건: 아무것도 안 바꾼 트리에서 check 가 ✓ 만 내면 공허 통과다.
+
+        S6(T-23 · 사용자 승인 2026-12-08): 1 의 기대값을 ✓ 에서 ✗ 로 바꿨다. HEAD 판과 같은 항목은 이번 세션의 항목이 아니다.
+        2 는 1 이 고른 항목을 그대로 쓴다(판정 줄은 있다).
+        """
         rc, m, out = self.check("--gates", self.gates())
         self.assertEqual(rc, 1, out)
-        self.assertEqual((m[1], m[2], m[3], m[4], m[5]), (["✓"], ["✓"], ["✗"], ["✗"], ["✓"]), out)
+        self.assertEqual((m[1], m[2], m[3], m[4], m[5]), (["✗"], ["✓"], ["✗"], ["✗"], ["✓"]), out)
+        self.assertIn("이번 세션의 항목이 아니다", out)
         self.assertIn("HEAD 판과 같다", out)
         rc, m, out = self.check()
         self.assertEqual(m[5], ["✗"])
@@ -2984,6 +2993,322 @@ class TestS4ReviewSchedule(unittest.TestCase):
         self.assertEqual(status.schedule_late(t, datetime.date(2027, 1, 7)), [("S5", 2), ("S9", 18)])   # 12-20 은 작년이다
         glued = "| 단계 | 목표일 | 실제 |\n|---|---|---|\n| A | 12-01까지 | |\n| B | 2026-12-02(화) | |\n| C | 착수 뒤 10-12일 | |\n"
         self.assertEqual(status.schedule_late(glued, datetime.date(2026, 12, 7)), [("A", 6), ("B", 5)])   # 붙은 한글 · 기간
+
+
+class TestS6CheckEntryT23(_S4Repo):
+    """S6 T-23(0.3.1): check 1 은 HEAD 판과 같은 인수인계 항목을 ✗ 로 낸다 — 커밋 단계 세션이 `handover new` 를 빠뜨린 공허 통과."""
+
+    def check(self, *args: str) -> tuple[int, dict[int, list[str]], str]:
+        r = _run(["check", *args], self.tmp)
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        return r.returncode, _marks(r.stdout), r.stdout
+
+    def line(self, out: str, no: int) -> str:
+        return next(l for l in out.splitlines() if l.startswith(f"  {no} "))
+
+    def c1_committed(self) -> None:
+        """커밋 단계 C1 세션이 항목 «P1 C1» 을 넣고 커밋했다."""
+        _w(self.ho, _filled(Path(self.ho).read_text(encoding="utf-8"), "P1 C1"))
+        self.commit("P1 C1")
+
+    def c2_work(self) -> None:
+        """C2 세션의 코드 · 계획 행(P1 을 나눠 쓴다) · CHANGELOG 변경 — 인수인계는 손대지 않았다."""
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 3\n")
+        self.edit(self.plan, "| 1 | 대기 |", "| 1 | 진행 |")
+        self.append(self.cl, "\n- C2 변경\n")
+
+    def test_commit_step_without_entry_fails(self):
+        """T-23 사실 4 의 재현. 0.3.0 은 1 ~ 7 이 모두 ✓ · exit 0 이었다."""
+        self.c1_committed()
+        self.c2_work()
+        rc, m, out = self.check("--gates", self.gates())
+        self.assertEqual((rc, m[1], m[3], m[4], m[5]), (1, ["✗"], ["✓"], ["✓"], ["✓"]), out)
+        self.assertIn("항목 P1 C1", out)
+        self.assertIn("이번 세션의 항목이 아니다", self.line(out, 1))
+        self.assertEqual(self.check("--phase", "P1 C2")[1][1], ["✗"])               # 그 단계 항목이 없다
+        _w(self.ho, _filled(Path(self.ho).read_text(encoding="utf-8"), "P1 C2"))    # handover new 로 이 단계 항목을 넣었다
+        rc, m, out = self.check("--gates", self.gates())
+        self.assertEqual((rc, m[1], m[2]), (0, ["✓"], ["✓"]), out)
+        self.assertIn("P1 C2 · 네 칸 OK", self.line(out, 1))
+
+    def test_redo_same_step_edits_entry(self):
+        """같은 커밋 단계를 다시 한 세션은 그 항목을 고친다(✓). 빈 줄 · 줄 끝 공백만 바꾼 것은 고친 것이 아니다(✗)."""
+        self.c1_committed()
+        self.c2_work()
+        text = Path(self.ho).read_text(encoding="utf-8")
+        i = text.index("## P1 C1.")
+        self.assertLess(i, text.index("## P1."))
+        _w(self.ho, text[:i] + text[i:].replace("### 되돌리는 법\n", "### 되돌리는 법   \n\n\n", 1))
+        self.assertEqual(self.check()[1][1], ["✗"])
+        _w(self.ho, text[:i] + text[i:].replace("독립 검증: 출하 전으로 미룸 — 시험", "독립 검증: 출하 전으로 미룸 — 시험(다시 함)", 1))
+        rc, m, out = self.check()
+        self.assertEqual(m[1], ["✓"], out)
+        self.assertIn("P1 C1 · 네 칸 OK", self.line(out, 1))
+
+    def test_unverifiable_handover_is_info(self):
+        """HEAD 판과 대 보지 못하면(git 밖 문서 · HEAD 에 없는 문서) ✓ 가 아니라 ℹ 다."""
+        notes = tempfile.mkdtemp(prefix="cld_s6notes_")
+        self.addCleanup(shutil.rmtree, notes, True)
+        ext = os.path.join(notes, "handover.md").replace("\\", "/")
+        shutil.copy(self.ho, ext)
+        rel = os.path.relpath(self.ho, self.tmp).replace("\\", "/")
+        self.edit(self.cfgp, f'"{rel}"', f'"{ext}"')
+        rc, m, out = self.check()
+        self.assertEqual(m[1], ["ℹ"], out)
+        self.assertIn("git 밖 문서", self.line(out, 1))
+        shutil.copy(self.ho, os.path.join(self.tmp, "docs", "new_handover.md"))       # 저장소 안 · 추적 안 한 새 문서
+        self.edit(self.cfgp, f'"{ext}"', '"docs/new_handover.md"')
+        rc, m, out = self.check()
+        self.assertEqual(m[1], ["ℹ"], out)
+        self.assertIn("HEAD 에 new_handover.md 가 없다", self.line(out, 1))
+
+    def test_compare_is_the_chosen_entry_only(self):
+        """같은 id 항목끼리 · 그 항목 구간만 대 본다(S6 검토 돌연변이: 문서 전체 · HEAD 맨 위 항목 · --phase 건너뜀 · 머리 줄 뺌)."""
+        self.c1_committed()
+        self.c2_work()
+        text = Path(self.ho).read_text(encoding="utf-8")
+        j, k = text.index("## P1 C1."), text.index("## P1.")
+        _w(self.ho, text[:k] + text[k:].replace("독립 검증: 출하 전으로 미룸 — 시험", "독립 검증: 출하 전으로 미룸 — 시험(옛 항목 고침)", 1))
+        self.assertEqual(self.check()[1][1], ["✗"])                     # 아래 항목만 고쳤다 — 맨 위 P1 C1 은 그대로
+        _w(self.ho, text)
+        self.assertEqual(self.check("--phase", "P1")[1][1], ["✗"])      # 이미 있던 항목을 --phase 로 골랐다
+        e = text.find("\n## ", k + 3) + 1 or len(text)
+        _w(self.ho, text[:j] + text[k:e] + text[j:k] + text[e:])        # 순서만 바꿨다 — 맨 위 P1 은 HEAD 의 P1 과 같다
+        rc, m, out = self.check()
+        self.assertEqual(m[1], ["✗"], out)
+        self.assertIn("항목 P1\n", out)
+        _w(self.ho, text.replace("## P1 C1. 제목", "## P1 C1. 제목 고침", 1))    # 머리 줄만 고쳐도 고친 것이다
+        self.assertEqual(self.check()[1][1], ["✓"])
+
+    def test_head_without_marker_compares_same_id_section(self):
+        """HEAD 판에 표식이 없어도(도입 때 표식을 손으로 넣는 커밋) 같은 id 절과 대 본다 — 항목이 그대로면 ✗(S6 검토)."""
+        text = Path(self.ho).read_text(encoding="utf-8")
+        self.assertIn(handover.MARKER + "\n", text)
+        _w(self.ho, text.replace(handover.MARKER + "\n", "", 1))
+        self.commit("no marker")
+        _w(self.ho, text)
+        rc, m, out = self.check()
+        self.assertEqual(m[1], ["✗"], out)
+        self.assertIn("이번 세션의 항목이 아니다", self.line(out, 1))
+        self.assertIn("--title <제목>", self.line(out, 1))
+        above = text.replace(handover.MARKER + "\n", "", 1)                       # HEAD 에서 항목이 표식 위에 있었고 표식만 옮겼다
+        i = above.rindex("## 변경 이력")
+        _w(self.ho, above[:i] + handover.MARKER + "\n\n" + above[i:])
+        self.commit("entry above marker")
+        _w(self.ho, text)
+        self.assertEqual(self.check()[1][1], ["✗"])
+
+    def test_unread_new_head_shows_cause(self):
+        """새 항목 머리를 못 읽는 꼴로 쓰면 ✗ 문구가 못 읽는 머리를 함께 보인다(S6 검토)."""
+        self.c1_committed()
+        self.c2_work()
+        text = Path(self.ho).read_text(encoding="utf-8")
+        _w(self.ho, text.replace(handover.MARKER + "\n", handover.MARKER + "\n\n## P1 C2 — 둘째 단계\n\n없음\n", 1))
+        rc, m, out = self.check()
+        self.assertEqual(m[1], ["✗"], out)
+        self.assertIn("못 읽는 머리 1개: «P1 C2 — 둘째 단계»", self.line(out, 1))
+
+
+class TestS6GateExpectT28(InitedRepo):
+    """S6 T-28(0.3.1): expect 도 읽을 때 꼴을 본다 · 설정 틀의 unittest 예가 실제 unittest 출력에서 모두 건너뜀을 잡는다."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        self.good = Path(self.cfgp).read_text(encoding="utf-8")
+
+    def test_expect_shape_is_config_error(self):
+        """0.3.0: 목록은 글자 클래스 정규식이 되어 늘 통과 · 틀린 정규식과 빈 목록은 judge 의 트레이스백 · 수는 글자로 FAIL."""
+        gate = '\n[[gates]]\nname = "g"\ncmd = ["python", "-c", "print(1)"]\nexpect = {}\n'
+        for bad in ("['불일치 0']", "[]", "'PASS('", "0", "false"):
+            _w(self.cfgp, self.good + gate.format(bad))
+            with self.assertRaises(config.ConfigError, msg=bad) as cm:
+                self.cfg()
+            self.assertIn("게이트 g expect", str(cm.exception))
+            r = _run(["gates", "list"], self.tmp)
+            self.assertEqual(r.returncode, 2, (bad, r.stdout, r.stderr))
+            self.assertIn("expect", r.stderr)
+        _w(self.cfgp, self.good + gate.format("'(?s)R0 정상.*R6 정상'"))
+        self.assertEqual(self.cfg().gates[0].expect, "(?s)R0 정상.*R6 정상")        # 문자열 정규식은 그대로 읽는다
+        _w(self.cfgp, self.good + '\n[[gates]]\nname = "g"\ncmd = ["python", "-c", "print(1)"]\n')
+        self.assertEqual(self.cfg().gates[0].expect, "")                           # 키가 없으면 0.2.x 와 같다
+
+    def test_template_example_on_real_unittest_output(self):
+        """T-28 사실 9 ~ 13: 모두 건너뜀 셋은 FAIL · 통과와 일부 건너뜀은 PASS · 시험이 찍은 « in » 없는 Ran 글 · 줄 중간의 Ran 글은 세지 않는다."""
+        from cldlib import gates
+        tmpl = Path(ROOT, "templates", "config.toml").read_text(encoding="utf-8")
+        block = tmpl[tmpl.index("# [[gates]]"):]
+        _w(self.cfgp, self.good + "\n" + "\n".join(l[2:] for l in block.splitlines() if l.startswith("# ")) + "\n")
+        g = self.cfg().gates[0]
+        head = "import unittest\n\n"
+        two = "    def test_a(self):\n        pass\n\n    def test_b(self):\n        pass\n"
+        cases = {
+            "통과": (head + "class T(unittest.TestCase):\n" + two, True),
+            "일부 건너뜀": (head + "class T(unittest.TestCase):\n" + two.replace("    def test_b", "    @unittest.skip('x')\n    def test_b"), True),
+            "클래스 skip": (head + "@unittest.skip('x')\nclass T(unittest.TestCase):\n" + two, False),
+            "setUp SkipTest": (head + "class T(unittest.TestCase):\n    def setUp(self):\n        raise unittest.SkipTest('x')\n\n" + two, False),
+            "모듈 SkipTest": (head + "raise unittest.SkipTest('x')\n", False),
+            "0 시험": (None, False),
+            "시험이 찍은 Ran 글": (head + "class T(unittest.TestCase):\n    def test_a(self):\n        print('Ran 99 tests')\n"
+                                  "        print('결과: Ran 98 tests in 1.0s')\n", True),
+        }
+        for what, (src, want) in cases.items():
+            with self.subTest(what):
+                d = tempfile.mkdtemp(prefix="cld_s6ut_")
+                self.addCleanup(shutil.rmtree, d, True)
+                os.makedirs(os.path.join(d, "tests"))
+                if src is not None:
+                    _w(os.path.join(d, "tests", "test_x.py"), src)
+                log = os.path.join(d, "out.log")
+                with open(log, "wb") as f:                                            # gates._run_one 처럼 stdout + stderr 를 한 로그에
+                    p = subprocess.run([sys.executable, *g.cmd[1:]], cwd=d, stdout=f, stderr=subprocess.STDOUT, timeout=120,
+                                       env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+                text = Path(log).read_bytes().decode("utf-8", errors="replace")
+                ok, note, n = gates.judge(g, p.returncode, False, text)
+                self.assertEqual(ok, want, (note, text))
+                if what.endswith("skip") or what.endswith("SkipTest"):
+                    self.assertTrue(note.startswith("금지 문구"), note)
+                if what == "시험이 찍은 Ran 글":
+                    self.assertEqual(n, 1, text)                                     # 줄 머리의 unittest 요약만 센다
+                    self.assertEqual(gates._count(r"Ran (\d+) tests?", text)[0], 98, text)   # 0.3.0 틀의 count 는 찍은 글을 셌다
+
+
+class TestS6EtalsFormsT29(_S4Repo):
+    """S6 T-29(0.3.1): ETALS 문서 꼴 — Phase 칸 앞 순번 기호 · 하이픈 커밋 단계. 정확한 행을 먼저 찾으므로 지금 맞는 id 는 그대로다."""
+
+    TABLE = "| 순번 | Phase | 무엇 | 게이트 | 세션 | 상태 |\n|---|---|---|---|---|---|\n| ① | P1 | | | 1 | 대기 |\n"
+    FRAMEALIGN = ("| Phase | 내용 | 게이트 | 세션 | 상태 |\n|---|---|---|---|---|\n"
+                  "| ④ P4 C2 | 앞 단계 | g | 1 | 완료(abc) |\n| ④ P4 검증 | 검증 | g | 1 | 완료(def) |\n"
+                  "| ⑤ P5 C2 | 이번 단계 | g | 1 | 대기 |\n")
+
+    def check3(self) -> str:
+        r = _run(["check"], self.tmp)
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        return next(l for l in r.stdout.splitlines() if l.startswith("  3 "))
+
+    def test_ordinal_phase_cell(self):
+        """framealign 꼴(순번 열 없음 · Phase 칸 «⑤ P5 C2»). 0.3.0: check 3 ✗ «P5 C2 행이 없다» · «다음: ⑤ P5 C2 ⑤ P5 C2» · «## ⑤.» 안내."""
+        self.edit(self.plan, self.TABLE, self.FRAMEALIGN)
+        self.commit("framealign table")
+        _w(self.ho, _filled(Path(self.ho).read_text(encoding="utf-8"), "P5 C2"))
+        self.edit(self.plan, "| 1 | 대기 |", "| 1 | 진행 |")
+        line = self.check3()
+        self.assertIn("3 ✓", line)
+        self.assertIn("P5 C2 «대기» → «진행»", line)
+        rows = status.phase_rows(Path(self.plan).read_text(encoding="utf-8"))
+        self.assertEqual([(r.order, r.phase) for r in rows], [("④", "P4 C2"), ("④", "P4 검증"), ("⑤", "P5 C2")])
+        self.assertEqual([(r.order, r.phase) for r in status.phase_rows("| Phase | 상태 |\n|---|---|\n| ⑥ | 대기 |\n| P7 | 대기 |\n")],
+                         [("⑥", "⑥"), ("P7", "P7")])                                # 기호만 든 칸 · 기호 없는 칸은 그대로
+        out = status.render(self.cfg(), status.collect(self.cfg()))
+        self.assertIn("다음: ⑤ P5 C2 — 이번 단계", out)
+        self.assertIn("`## P5 C2. …` 절", out)
+        self.assertNotIn("## ⑤.", out)
+
+    def test_hyphen_commit_step_and_exact_row_first(self):
+        """web3d 꼴(`## P1-C1.` · 행 P1) ✓. autocalib 꼴(`## P1 C2.` · 행 P1)은 그대로 ✓. 정확한 행이 있으면 그 행이다."""
+        from cldlib import checks
+        _w(self.ho, _filled(Path(self.ho).read_text(encoding="utf-8"), "P1-C1"))
+        self.edit(self.plan, "| 1 | 대기 |", "| 1 | 진행 |")
+        line = self.check3()
+        self.assertIn("3 ✓", line)
+        self.assertIn("P1 «대기» → «진행»", line)
+        text = Path(self.ho).read_text(encoding="utf-8")
+        _w(self.ho, text.replace("## P1-C1.", "## P1 C2.", 1))
+        self.assertIn("3 ✓ 계획 행: P1 «대기» → «진행»", self.check3())
+        rows = [status.PhaseRow("①", "P1", "", "대기"), status.PhaseRow("②", "P1-C1", "", "진행"), status.PhaseRow("③", "4M", "", "대기")]
+        self.assertEqual(checks._row(rows, "P1-C1").phase, "P1-C1")
+        self.assertEqual(checks._row(rows[:1], "P1-C1").phase, "P1")
+        self.assertEqual(checks._row(rows, "P1-C2b").phase, "P1")
+        self.assertEqual(checks._row(rows, "4M-C1").phase, "4M")
+        self.assertIsNone(checks._row(rows[:1], "P1-X1"))
+        self.assertIsNone(checks._row(rows[:1], "P2-C1"))
+
+    def test_new_exact_hyphen_row_is_new_row(self):
+        """이번 변경이 정확한 행 `P1-C2` 를 새로 더하면 HEAD 의 `P1` 행과 대 보지 않는다 — «새 행» ✓(0.3.0 과 같다 · S6 검토)."""
+        from cldlib import checks
+        self.edit(self.plan, "| ① | P1 | | | 1 | 대기 |\n", "| ① | P1 | | | 1 | 대기 |\n| ② | P1-C2 | | | 1 | 대기 |\n")
+        _w(self.ho, _filled(Path(self.ho).read_text(encoding="utf-8"), "P1-C2"))
+        self.assertIn("3 ✓ 계획 행: P1-C2 새 행 · 상태 «대기»", self.check3())
+        self.assertIsNone(checks._row([status.PhaseRow("①", "P1", "", "대기")], "P1-C2", hyphen=False))
+
+    def test_ordinal_id_commit_step_kept(self):
+        """칸 전체가 읽히는 id 면(순번 기호가 id 인 커밋 단계 `① C2`) 기호를 떼지 않는다 — 0.3.0 처럼 정확한 행이다(S6 검토)."""
+        self.edit(self.plan, self.TABLE, "| 순번 | Phase | 무엇 | 게이트 | 세션 | 상태 |\n|---|---|---|---|---|---|\n"
+                  "| 1 | ① | 준비 | | 1 | 완료(abc) |\n| 2 | ① C2 | 둘 | | 1 | 대기 |\n")
+        self.commit("ordinal ids")
+        _w(self.ho, _filled(Path(self.ho).read_text(encoding="utf-8"), "① C2"))
+        self.edit(self.plan, "| 1 | 대기 |", "| 1 | 진행 |")
+        self.assertIn("3 ✓ 계획 행: ① C2 «대기» → «진행»", self.check3())
+        rows = status.phase_rows("| Phase | 상태 |\n|---|---|\n| ① C2 | 대기 |\n| Ⓐ C1 | 대기 |\n| ⑤ P5 C2 | 대기 |\n")
+        self.assertEqual([(r.order, r.phase) for r in rows], [("① C2", "① C2"), ("Ⓐ C1", "Ⓐ C1"), ("⑤", "P5 C2")])
+
+
+class TestS6StatusT29(InitedRepo):
+    """S6 T-29(0.3.1): 울타리 경고는 삼켜진 머리만 · 세션 시작 문맥을 잘라도 장부 줄이 남는다."""
+
+    SECOND = TestDocsets.SECOND
+
+    def test_unfenced_section_without_body_is_not_fence_warning(self):
+        """틀의 `## 1. 공통 블록` 은 울타리 밖 절이다. 0.3.0 은 «머리가 울타리 안에 있다» 로 오진했다(삼켜진 머리는 TestCommitStepId)."""
+        cfg = self.cfg()
+        plan = cfg.path(cfg.master_plan)
+        Path(plan).write_text(Path(plan).read_text(encoding="utf-8").replace("| P1 |", "| 1 |", 1), encoding="utf-8")
+        st = status.collect(self.cfg())
+        self.assertIs(st.prompt_section, False)
+        self.assertFalse(any("울타리" in n for n in st.notes), st.notes)
+        self.assertIn("`## 1. …` 절(```cld-body 를 가진 절)이 없다", status.render(self.cfg(), st))
+
+    def test_session_start_cap_keeps_ledger_line(self):
+        cfg = self.cfg()
+        os.makedirs(os.path.join(self.tmp, "docs2"))
+        Path(self.tmp, "docs2", "plan.md").write_text(
+            "# 둘째\n\n| 순번 | Phase | 무엇 | 상태 |\n|---|---|---|---|\n| ① | Q1 | 둘째 일 | 대기 |\n", encoding="utf-8")
+        shutil.copy(cfg.path(cfg.session_prompts), os.path.join(self.tmp, "docs2", "prompts.md"))
+        shutil.copy(cfg.path(cfg.handover), os.path.join(self.tmp, "docs2", "handover.md"))
+        self.cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        self.good = Path(self.cfgp).read_text(encoding="utf-8")
+        Path(self.cfgp).write_text(self.good + self.SECOND, encoding="utf-8")
+        ev = json.dumps({"cwd": self.tmp})
+        ctx = json.loads(_run(["hook", "session-start"], self.tmp, ev).stdout)["hookSpecificOutput"]["additionalContext"]
+        cfg = self.cfg()
+        repo = status.collect_repo(cfg)
+        self.assertIn("검증 장부", repo)
+        self.assertTrue(ctx.startswith(status.render_all(cfg, status.collect_all(cfg), short=True, repo=repo) + "\n  폐루프:"), ctx)   # 안 잘리면 출력이 그대로다
+        many = "".join(self.SECOND.replace("second", f"s{i:03d}") for i in range(150))
+        Path(self.cfgp).write_text(self.good + many, encoding="utf-8")
+        ctx = json.loads(_run(["hook", "session-start"], self.tmp, ev).stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertLessEqual(len(ctx), hooks.CONTEXT_MAX)
+        self.assertLess(ctx.index("잘렸다"), ctx.index("  " + repo), ctx[-600:])              # 0.3.0: 장부 줄이 먼저 잘렸다
+        self.assertLess(ctx.index("  " + repo), ctx.index("폐루프: 마스터 세션"))
+
+    def test_swallowed_head_colliding_with_unfenced_section(self):
+        """Phase `1` 머리가 울타리에 삼켜지면 틀의 `## 1. 공통 블록` 이 울타리 밖에 있어도 울타리 경고다(수로 가른다 · S6 검토)."""
+        cfg = self.cfg()
+        plan, sp = cfg.path(cfg.master_plan), cfg.path(cfg.session_prompts)
+        Path(plan).write_text(Path(plan).read_text(encoding="utf-8").replace("| P1 |", "| 1 |", 1), encoding="utf-8")
+        text = Path(sp).read_text(encoding="utf-8")
+        self.assertIn("## P1. ", text)
+        Path(sp).write_text(text.replace("## P1. ", "```text\n열린 울타리\n\n## 1. ", 1), encoding="utf-8")
+        st = status.collect(self.cfg())
+        self.assertTrue(any("`## 1. …` 머리가 울타리 안에 있다" in n for n in st.notes), st.notes)
+
+    def test_session_start_long_ledger_line_stays_under_cap(self):
+        """장부 줄이 아주 길어도 세션 시작 문맥은 상한 안이고 상태 머리가 남는다(장부 줄도 자른다 · S6 검토)."""
+        import contextlib
+        orig, buf = status.collect_repo, io.StringIO()
+        try:
+            status.collect_repo = lambda _cfg: "⚠ " + "가" * 5000
+            with contextlib.redirect_stdout(buf):
+                old, sys.stdin = sys.stdin, io.StringIO(json.dumps({"cwd": self.tmp}))
+                try:
+                    hooks.session_start()
+                finally:
+                    sys.stdin = old
+        finally:
+            status.collect_repo = orig
+        ctx = json.loads(buf.getvalue())["hookSpecificOutput"]["additionalContext"]
+        self.assertLessEqual(len(ctx), hooks.CONTEXT_MAX)
+        self.assertIn("[closed-loop-dev]", ctx)
 
 
 if __name__ == "__main__":

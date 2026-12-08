@@ -4,7 +4,8 @@
 항목마다 ✓ · ✗ · ⚠ · ℹ 를 찍는다. ✗ 가 하나라도 있으면 exit 1 이다(``exit_code``).
 
 ``check``(디벨롭 세션이 끝낼 때 · 계획 §S4):
-    1 인수인계 항목이 ``handover check`` 를 통과한다(판정 줄은 2 가 본다)  2 «다음 사람에게» 에 판정 줄이 있다
+    1 인수인계 항목이 ``handover check`` 를 통과하고 HEAD 판의 같은 id 항목과 다르다(T-23 · 판정 줄은 2 가 본다)
+    2 «다음 사람에게» 에 판정 줄이 있다
     3 마스터 플랜의 그 Phase 행 상태 칸이 HEAD 판과 다르다  4 CHANGELOG 에 이번 변경이 더한 글이 있다(``[Unreleased]`` ·
       판을 끊었으면 새 판 절도 — 옮긴 글은 세지 않는다 · T-17)
     5 게이트 증거가 지금의 작업 트리의 것이고 전부 PASS 다(``evidence.worktree_problem``)
@@ -37,6 +38,7 @@ RELEASE_RE = re.compile(r"^##\s+\[(v?\d[^\]]*)\]")    # 판 절 머리(``## [0.3
 CRITERIA_TITLE = "완료 기준"      # 마스터 플랜의 완료 기준 절(``_criteria``)
 CRITERIA_EXACT_RE = re.compile(r"(?:[\d.]+\s*)?완료\s*기준")   # 번호를 뗀 제목이 «완료 기준» 인 머리(«0.2 완료 기준»)
 CRITERIA_MSG = "판정 기준을 건드렸다. 판정 줄을 «지금 필요»로 할지 검토한다"
+HYPHEN_STEP_RE = re.compile(r"(?P<token>.+)-C\d+[0-9A-Za-z]*")   # 하이픈 커밋 단계 id(``P1-C1`` · ``P5-C1b``) — T-29
 
 
 @dataclass(frozen=True)
@@ -88,9 +90,12 @@ def _at_head(path: str) -> tuple[Optional[str], str]:
         return None, f"HEAD 판과 대 보지 못했다(HEAD 판 {os.path.basename(path)} 가 UTF-8 이 아니다)"
 
 
-def _row(rows: list[PhaseRow], sid: str) -> Optional[PhaseRow]:
-    """Phase 표에서 ``sid`` 행 — 전체 id 로 먼저, 없으면 첫 토큰(커밋 단계 ``P4 C2`` 의 ``P4``)."""
-    for want in dict.fromkeys((sid, sid.split()[0])):
+def _row(rows: list[PhaseRow], sid: str, hyphen: bool = True) -> Optional[PhaseRow]:
+    """Phase 표에서 ``sid`` 행 — 전체 id 로 먼저, 없으면 첫 토큰(커밋 단계 ``P4 C2`` 의 ``P4``), 그래도 없으면
+    하이픈 커밋 단계의 앞 토큰(``P1-C1`` 의 ``P1`` · T-29 · ``hyphen``). 정확한 행을 먼저 찾으므로 ``4M-C1`` 행이 있으면 그 행이다."""
+    first = sid.split()[0]
+    hy = HYPHEN_STEP_RE.fullmatch(first) if hyphen else None
+    for want in dict.fromkeys((sid, first, *((hy.group("token"),) if hy else ()))):
         hit = next((r for r in rows if r.phase == want), None)
         if hit:
             return hit
@@ -239,8 +244,19 @@ def check(cfg: Config, phase: Optional[str], gates_dir: Optional[str]) -> tuple[
             sid = handover.entry(ho, sid).id
             res = handover.check(ho, sid, cfg.handover_max_lines, max_chars=cfg.handover_max_chars, max_head=cfg.handover_max_head,
                                  require_verdict=False, required_lines=cfg.handover_required_lines)
-            items.append(Item(1, OK if res.ok else FAIL, "인수인계 항목",
-                              f"{sid} · 네 칸 OK" if res.ok else f"{sid} · " + " · ".join(res.problems[:3])))
+            if not res.ok:
+                items.append(Item(1, FAIL, "인수인계 항목", f"{sid} · " + " · ".join(res.problems[:3])))
+            else:
+                same, hwhy = _entry_unchanged(ho_path, ho, sid)
+                if same:
+                    unread = handover.unread_heads(ho)     # 새 항목 머리를 못 읽는 꼴로 썼으면 원인부터 보인다
+                    items.append(Item(1, FAIL, "인수인계 항목", f"{sid} · HEAD 판과 같다 — 이번 세션의 항목이 아니다. "
+                                      "`handover new --phase <id> --title <제목>` 으로 이 단계의 항목을 넣거나, 같은 단계를 다시 했으면 그 항목을 고친다"
+                                      + (f" · {handover.unread_warning(unread)}" if unread else "")))
+                elif same is None:
+                    items.append(Item(1, INFO, "인수인계 항목", f"{sid} · 네 칸 OK — {hwhy}"))
+                else:
+                    items.append(Item(1, OK, "인수인계 항목", f"{sid} · 네 칸 OK"))
         except handover.HandoverError as e:
             items.append(Item(1, FAIL, "인수인계 항목", str(e)))
     if res is None:
@@ -257,6 +273,31 @@ def check(cfg: Config, phase: Optional[str], gates_dir: Optional[str]) -> tuple[
     return sid or "?", items
 
 
+def _entry_unchanged(path: str, now: str, sid: str) -> tuple[Optional[bool], str]:
+    """(지금 항목 ``sid`` 가 HEAD 판의 같은 id 항목과 같은가, 대 보지 못한 까닭) — T-23.
+
+    빈 줄 · 줄 끝 공백만 다르면 같다(``_solid``). HEAD 판에 그 id 절이 없으면(새 항목) 같지 않다. HEAD 판에서 항목으로 읽지 못하면
+    (표식이 없다 · 그 절이 표식 위에 있다) 표식과 상관없이 같은 id 절 모두와 대 보고, 절이 표식 줄을 품으면 그 앞에서 자른다.
+    HEAD 판과 대 보지 못하면(git 밖 문서 · HEAD 에 없는 문서) None 이다.
+    """
+    head, why = _at_head(path)
+    if head is None:
+        return None, why
+    try:
+        olds = [handover.entry(head, sid)]
+    except handover.HandoverError:
+        olds = [s for s in mdtext.sections(head) if s.id == sid]     # 틀의 앞 절(`## 1.`)과 겹쳐도 같은 것이 하나라도 있으면 같다
+    cur = handover.entry(now, sid)
+    mine = _solid(mdtext.split_lines(now)[cur.start:cur.end])
+    lines = mdtext.split_lines(head)
+    for s in olds:
+        seg = lines[s.start:s.end]
+        seg = seg[:next((k for k, l in enumerate(seg) if l.strip() == handover.MARKER), len(seg))]
+        if _solid(seg) == mine:
+            return True, ""
+    return False, ""
+
+
 def _plan_row(cfg: Config, sid: Optional[str]) -> Item:
     t = "계획 행"
     if not sid:
@@ -271,7 +312,9 @@ def _plan_row(cfg: Config, sid: Optional[str]) -> Item:
     head, hwhy = _at_head(path)
     if head is None:
         return Item(3, INFO, t, f"{row.phase} 상태 «{row.state[:60]}» — {hwhy}")
-    old = _row(phase_rows(head, cfg.plan_state_column, cfg.plan_done_regex), sid)
+    # HEAD 판에서는 지금 판이 찾은 행의 id 로 찾는다 — 하이픈 폴백은 지금 판이 그 폴백으로 찾았을 때만(새 정확한 행 ``P1-C2`` 를 HEAD 의 ``P1`` 과 대 보지 않는다)
+    via_hyphen = row.phase not in (sid, sid.split()[0])
+    old = _row(phase_rows(head, cfg.plan_state_column, cfg.plan_done_regex), row.phase if via_hyphen else sid, hyphen=False)
     if old is None:
         return Item(3, OK, t, f"{row.phase} 새 행 · 상태 «{row.state[:60]}»")
     if old.state == row.state:

@@ -65,16 +65,19 @@ heavy_processes = []           # 검증 에이전트가 띄우면 안 되는 것
 
 # 게이트 — 같은 group 은 동시에, group 은 오름차순. cmd 는 인자 목록(셸을 거치지 않는다).
 # 판정 순서: 시간 안 · exit 0 · reject 가 출력에 없다 · expect 가 출력에 있다 · count 로 뽑은 수가 count_min · count_eq 에 맞는다.
-# reject · count · count_min · count_eq · watches · needs_git 은 선택이다.
+# reject · count · count_min · count_eq · watches · needs_git 은 선택이다. expect · reject · count 는 정규식 문자열이다(목록 · 수 · 틀린 정규식은 설정 오류).
+# unittest 는 건너뛴 시험도 «Ran N» 에 센다. 그래서 아래 reject 가 0개와 함께 모두 건너뜀(«OK (skipped=N)» 의 N 이 Ran 수와 같음)을 막는다.
+# subTest 안의 건너뜀은 subTest 마다 skipped 에 세므로 이 reject 가 틀린다. 시험이 줄 머리에 «Ran N tests in …» 을 찍으면 count 가 틀린다(README «게이트»).
+# pytest 면 count = '(\d+) passed' · count_min = 1 — 모두 건너뜀은 «passed» 가 없어 «수 없음» 으로 실패한다.
 # [[gates]]
 # name = "unit"
 # cmd = ["python", "-m", "unittest", "discover", "-s", "tests"]
 # group = 1
 # expect = "OK"
-# reject = 'Ran 0 tests'           # 출력에 있으면 실패(공허 통과 문구)
-# count = 'Ran (\d+) tests?'       # 그룹 하나로 수를 뽑는다(마지막 일치). 못 뽑으면 실패
+# reject = 'Ran 0 tests|Ran (\d+) tests? in [0-9.]+s\s+OK \(skipped=\1\)'   # 출력에 있으면 실패(공허 통과 — 0개 · 모두 건너뜀)
+# count = '(?m)^Ran (\d+) tests? in '   # 그룹 하나로 수를 뽑는다(마지막 일치 · 줄 머리의 «Ran N test(s) in » 만 — 줄 머리가 아니거나 « in » 이 없는 글은 세지 않는다). 못 뽑으면 실패
 # count_min = 1                    # count 와 함께 쓴다. 수가 정확해야 하면 count_eq = <수>
-# watches = ["src/*", "tests/*"]   # `gates run --changed <base>` 때 바뀐 파일이 하나라도 맞으면 돈다(없으면 늘 돈다 · * 는 / 도 넘는다)
+# watches = ["src/*", "tests/*"]   # `gates run --changed <base>` 때 바뀐 파일이 하나라도 맞으면 돈다(없으면 늘 돈다 · * 는 / 도 넘는다 · code_paths 와 달리 폴더 이름 "src" 만으로는 맞지 않는다)
 # needs_git = false                # `gates run --tree <rev>` 때 GIT_DIR · GIT_WORK_TREE 를 넣는다(게이트가 git 을 읽을 때)
 # timeout = 1800
-# env = { PYTHONIOENCODING = "utf-8" }
+# env = { PYTHONIOENCODING = "utf-8", PYTHON_COLORS = "0" }   # PYTHON_COLORS: 3.14 의 색 출력(FORCE_COLOR 등)이 위 reject 를 비켜 가지 않게

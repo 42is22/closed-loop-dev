@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import Optional
 
@@ -23,6 +24,8 @@ from . import handover, ledger, mdtext, tree
 from .config import DEFAULT_DONE_REGEX, Config
 
 DONE_WORD_RE = re.compile(r"(?<!미)완료|\bdone\b|✅", re.IGNORECASE)    # 끝난 것 같은데 세지 않은 행(«미완료» 만 뺀다 · «구현완료» 는 센다)
+# Phase 칸 앞의 순번 기호 토큰(``⑤ P5 C2`` 의 ``⑤`` — 동그라미 · 괄호 숫자 등). 순번 열이 없는 표가 Phase 칸에 함께 쓴다(T-29)
+ORDINAL_PREFIX_RE = re.compile(r"((?:[①-⓿❶-➓㉑-㉟㊱-㊿]+\s+)+)(\S.*)")
 # YYYY-MM-DD 또는 MM-DD(가까운 해) — 두 자리 꼴만(«1-2일» 은 날짜가 아니다 · «12-01까지» 는 날짜다). 뒤에 «일» 이 오면 기간이다
 DATE_RE = re.compile(r"(?<![\d-])(?:(\d{4})-)?(\d{2})-(\d{2})(?![\d-]|일)")
 LATE_SHOWN = 3                                                          # 목표일 지남 줄을 몇 개까지 보이나
@@ -41,8 +44,18 @@ def _cells(line: str) -> list[str]:
     return [c.strip() for c in line.strip().strip("|").split("|")]
 
 
+def _split_ordinal(cell: str) -> tuple[str, str]:
+    """(앞 순번 기호, 나머지 id). 칸 전체가 읽히는 id 면 떼지 않는다(``④`` 만 든 칸 · 순번 기호가 id 인 커밋 단계 ``④ C2``)."""
+    m = None if _readable(cell) else ORDINAL_PREFIX_RE.fullmatch(cell)
+    return (m.group(1).strip(), m.group(2)) if m else ("", cell)
+
+
 def phase_rows(plan_text: str, state_col: str = "상태", done_regex: str = DEFAULT_DONE_REGEX) -> list[PhaseRow]:
-    """Phase 표의 행. 표가 없으면 빈 목록. ``done_regex`` 는 볼드를 뗀 상태 칸에 search 한다(대소문자 무시)."""
+    """Phase 표의 행. 표가 없으면 빈 목록. ``done_regex`` 는 볼드를 뗀 상태 칸에 search 한다(대소문자 무시).
+
+    Phase 칸 앞의 순번 기호는 떼고 id 만 둔다(T-29 · ``⑤ P5 C2`` → ``P5 C2`` · 칸 전체가 id 인 ``④ C2`` 는 그대로). Phase 칸이 첫 칸이면
+    그 순번 기호를 ``order`` 로 쓴다(«다음» 에 Phase 칸을 두 번 찍지 않는다).
+    """
     done_re = re.compile(done_regex, re.IGNORECASE)
     lines = mdtext.split_lines(plan_text)
     for i, line in enumerate(lines):
@@ -60,7 +73,8 @@ def phase_rows(plan_text: str, state_col: str = "상태", done_regex: str = DEFA
                 c = _cells(row)
                 if len(c) < len(head):
                     c += [""] * (len(head) - len(c))
-                rows.append(PhaseRow(order=c[io], phase=mdtext.norm_id(c[ip].replace("*", "")), what=c[iw], state=c[ist],
+                num, pid = _split_ordinal(mdtext.norm_id(c[ip].replace("*", "")))
+                rows.append(PhaseRow(order=num if ip == io and num else c[io], phase=pid, what=c[iw], state=c[ist],
                                      done=bool(done_re.search(c[ist].replace("*", "").strip()))))
             return rows
     return []
@@ -207,7 +221,7 @@ def collect(cfg: Config, today: Optional[_dt.date] = None) -> Status:
         ids, broken = _phase_section_ids(sp)
         want = [nxt.phase, nxt.phase.split()[0]]                     # 전체 id 먼저, 없으면 첫 토큰
         hit = next((w for w in want if w in ids or w in broken), None)
-        hidden = next((w for w in want if w in _raw_heads(sp)), None) if hit is None else None
+        hidden = next((w for w in want if w in _swallowed_heads(sp)), None) if hit is None else None
         if hit in broken:                                           # 절은 있는데 울타리가 깨졌다 — «절이 없다» 로 오진하지 않는다
             notes.append(f"세션 프롬프트 문서의 `## {hit}. …` 절에 닫히지 않은 울타리가 있다 — `prompt build {hit}` 가 줄 번호를 알린다")
         elif hidden is not None:                                    # 앞 절의 닫히지 않은 울타리가 머리를 삼켰다
@@ -259,9 +273,19 @@ def _phase_section_ids(doc_text: str) -> tuple[set[str], set[str]]:
     return ids, broken
 
 
-def _raw_heads(doc_text: str) -> set[str]:
-    """울타리와 무관하게 줄 머리에서 읽은 절 id(울타리에 삼켜진 머리를 찾는 데만 쓴다)."""
-    return {mdtext.norm_id(m.group("id")) for line in mdtext.split_lines(doc_text) if (m := mdtext.SECTION_RE.match(line))}
+def _raw_heads(doc_text: str) -> Counter[str]:
+    """울타리와 무관하게 줄 머리에서 읽은 절 id 와 그 수(울타리에 삼켜진 머리를 찾는 데만 쓴다)."""
+    return Counter(mdtext.norm_id(m.group("id")) for line in mdtext.split_lines(doc_text) if (m := mdtext.SECTION_RE.match(line)))
+
+
+def _swallowed_heads(doc_text: str) -> set[str]:
+    """절로 읽히지 않는 머리의 id — 줄 머리에서 읽은 수가 울타리 밖 절(``mdtext.sections``)의 수보다 많은 id(T-29).
+
+    울타리에 삼켜진 머리가 여기 든다. 같은 id 의 절이 울타리 밖에 따로 있어도(틀의 ``## 1. 공통 블록`` 과 Phase ``1``) 수로 가른다.
+    울타리 밖에 있지만 cld-body 가 없는 절은 여기 들지 않는다. 그 절은 «절이 없다» 로 알린다. 다만 같은 id 의 머리가 닫힌 울타리
+    안(예시)에도 있으면 수가 넘쳐 여기 든다 — 수로는 닫힌 예시와 삼킨 울타리를 가르지 못한다(그때는 울타리 경고가 먼저다).
+    """
+    return set(_raw_heads(doc_text) - Counter(s.id for s in mdtext.sections(doc_text)))
 
 
 def _readable(sid: str) -> bool:

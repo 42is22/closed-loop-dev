@@ -194,7 +194,9 @@ def _gate(raw: dict, idx: int, path: str) -> Gate:
     timeout = raw.get("timeout", 1800)
     if not isinstance(group, int) or not isinstance(timeout, int) or timeout <= 0:
         raise ConfigError(f"게이트 group · timeout 은 정수(timeout > 0)여야 한다: gate={name} group={group!r} timeout={timeout!r} path={path}")
-    # S3 칸 — 틀리면 공허 게이트가 되므로 읽을 때 막는다(목록 자리의 문자열은 T-09)
+    # S3 칸 — 틀리면 공허 게이트가 되므로 읽을 때 막는다(목록 자리의 문자열은 T-09). expect 도 같다(T-28 — 0.3.0 까지는
+    # str() 로 읽어 목록이 글자 클래스 정규식이 되어 늘 통과했고, 틀린 정규식은 judge 의 트레이스백이었다)
+    expect = _regex(raw.get("expect", ""), f"게이트 {name} expect", path)
     reject = _regex(raw.get("reject", ""), f"게이트 {name} reject", path)
     count = _regex(raw.get("count", ""), f"게이트 {name} count", path)
     if count and re.compile(count).groups < 1:
@@ -209,7 +211,7 @@ def _gate(raw: dict, idx: int, path: str) -> Gate:
     needs_git = raw.get("needs_git", False)
     if not isinstance(needs_git, bool):
         raise ConfigError(f"게이트 needs_git 은 true 또는 false 여야 한다: gate={name} needs_git={needs_git!r} path={path}")
-    return Gate(name=name, cmd=tuple(cmd), group=group, expect=str(raw.get("expect", "")), timeout=timeout,
+    return Gate(name=name, cmd=tuple(cmd), group=group, expect=expect, timeout=timeout,
                 cwd=str(raw.get("cwd", ".")), env=tuple((str(k), str(v)) for k, v in env.items()),
                 reject=reject, count=count, count_min=bounds["count_min"], count_eq=bounds["count_eq"],
                 watches=tuple(watches), needs_git=needs_git)

@@ -514,16 +514,19 @@ def session_start() -> int:
         repo: Optional[str] = statusmod.collect_repo(cfg)
     except Exception as e:  # noqa: BLE001 — 훅은 세션을 막지 않는다. 사유는 그 줄에 남긴다
         repo = f"⚠ 검증 장부 줄을 읽지 못했다: {type(e).__name__}: {e}"
-    try:
-        text = statusmod.render_all(cfg, statusmod.collect_all(cfg), short=True, repo=repo)
+    try:                    # 장부 줄은 짧은 꼴의 맨 끝 줄이다(render_all) — 따로 붙여 자를 때도 남긴다(T-29)
+        text = statusmod.render_all(cfg, statusmod.collect_all(cfg), short=True)
     except Exception as e:  # noqa: BLE001 — 훅은 세션을 막지 않는다. 사유는 문맥으로 남긴다
         text = f"[closed-loop-dev] 상태를 읽지 못했다: {type(e).__name__}: {e}"
+    ledger_line = f"\n  {repo}" if repo else ""
     tail = ("\n  폐루프: 마스터 세션(일정 · 프롬프트 · 결정) → 디벨롭 세션(프롬프트로 연다 · 한 Phase) → 독립 검증 세션(필요할 때만 · 출하 직전 필수)"
             " → 마스터 세션. 프롬프트(cld-head) 없이 연 세션은 마스터 세션이다(스킬 cld-master). 규칙: .claude/rules/cld-*.md")
-    if len(text) + len(tail) > CONTEXT_MAX:
+    if len(text) + len(ledger_line) + len(tail) > CONTEXT_MAX:
         cut = "\n  … 잘렸다 — 전체는 `python .cld/harness/cld.py status`"
-        text = text[:CONTEXT_MAX - len(tail) - len(cut)].rstrip() + cut
-    _emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text + tail}})
+        if len(ledger_line) > CONTEXT_MAX // 4:          # 장부 줄이 상한을 다 먹지 않게(실제 줄은 백여 자)
+            ledger_line = ledger_line[:CONTEXT_MAX // 4 - 1] + "…"
+        text = text[:max(0, CONTEXT_MAX - len(tail) - len(cut) - len(ledger_line))].rstrip() + cut
+    _emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text + ledger_line + tail}})
     return 0
 
 
