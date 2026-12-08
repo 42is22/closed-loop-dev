@@ -143,7 +143,7 @@ def cmd_prompt(a) -> int:
     if b.total_lines > cfg.prompt_total_warn_lines:
         print(f"⚠ 조립본이 {b.total_lines}줄이다(권고 {cfg.prompt_total_warn_lines} — 설정 prompt.total_warn_lines). "
               "끝난 단계 · 이력 · 일화 · 중복을 뺀다", file=sys.stderr)
-    dirty = [rel for rel in dict.fromkeys((cfg.master_plan, cfg.session_prompts, cfg.handover))
+    dirty = [rel for rel in dict.fromkeys((cfg.master_plan, cfg.session_prompts, cfg.handover, cfg.decisions))   # 결정 기록 문서도(0.3.0)
              if rel and tree.doc_dirty(cfg.path(rel))]
     if dirty:
         print(f"⚠ 문서 셋 문서에 커밋 안 된 변경이 있다: {' · '.join(dirty)} — 새 세션을 열기 전에 문서 변경을 커밋한다",
@@ -469,7 +469,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_doctor)
 
     s = sub.add_parser("hook", help="Claude Code 훅 진입점(stdin JSON)")
-    s.add_argument("which", choices=["session-start", "pre-bash", "stop"])
+    s.add_argument("which", choices=["session-start", "pre-bash", "stop", "pre-compact"])
     s.set_defaults(fn=cmd_hook)
     return p
 

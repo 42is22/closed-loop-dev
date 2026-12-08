@@ -22,13 +22,13 @@ CONFIG_REL = os.path.join(".cld", "config.toml")
 GUARD_GIT_DEFAULT = True      # guard.git_write 기본값. 설정을 못 읽을 때 git 가드도 이 값으로 돈다
 DEFAULT_SET_NAME = "main"     # [docs] name 기본값
 DEFAULT_DONE_REGEX = r"^\W*(완료|done|✅)"   # [plan] done_regex 기본값: 상태 칸(볼드 뗌)의 첫 낱말이 완료면 끝난 행
-DOCSET_KEYS = ("master_plan", "session_prompts", "handover", "state_column", "done_regex", "active")
+DOCSET_KEYS = ("master_plan", "session_prompts", "handover", "state_column", "done_regex", "active", "decisions")
 GATE_KEYS = ("name", "cmd", "group", "expect", "timeout", "cwd", "env",
              "reject", "count", "count_min", "count_eq", "watches", "needs_git")
 # 표마다 읽는 키(T-13). 여기 없는 키는 읽지 않고 ℹ 로 알린다. [docsets.<이름>] 은 _docsets 가 거부하고, [verify.lenses] 는 키가 glob 이다
 KNOWN_KEYS: dict[str, tuple[str, ...]] = {
     "project": ("name", "lang"),
-    "docs": ("master_plan", "session_prompts", "handover", "tasks_dir", "changelog", "name", "active"),
+    "docs": ("master_plan", "session_prompts", "handover", "tasks_dir", "changelog", "name", "active", "decisions"),
     "plan": ("state_column", "done_regex"),
     "prompt": ("header_max_lines", "ultracode_keyword", "total_warn_lines"),
     "handover": ("max_section_lines", "max_section_chars", "max_head_chars", "require_verdict", "required_lines"),
@@ -88,6 +88,7 @@ class DocSet:
     done_regex: str           # 상태 칸이 이 정규식에 맞으면 끝난 행(대소문자 무시 · search)
     active: bool = True       # 끝난 셋은 false — status · 훅이 보지 않는다(--set 으로는 고를 수 있다)
     default: bool = False     # [docs] 에서 온 기본 셋인가
+    decisions: str = ""       # 결정 기록 문서(0.3.0). 비면 마스터 플랜 안의 «결정 기록» 절이다
 
 
 @dataclass(frozen=True)
@@ -133,6 +134,7 @@ class Config:
     evidence_dir: str = ""                                       # 비지 않으면 verify scope 의 기본 --out 이 <여기>/V-NN_<head>/scope.md
     criteria_paths: tuple[str, ...] = DEFAULT_CRITERIA_PATHS     # check 6 — 판정 기준 경로
     ship_version_file: str = "VERSION"                           # ship check 1 — 판 파일
+    decisions: str = ""                                          # 0.3.0 — set_name 셋의 결정 기록 문서(비면 마스터 플랜 안의 «결정 기록» 절)
 
     def path(self, rel: str) -> str:
         """저장소 루트 기준 상대 경로를 절대 경로로. 절대 경로(저장소 밖 문서)는 그대로 둔다."""
@@ -154,7 +156,8 @@ class Config:
     def using(self, ds: DocSet) -> "Config":
         """문서 필드가 ``ds`` 를 가리키는 설정. 나머지 값은 그대로다."""
         return dataclasses.replace(self, master_plan=ds.master_plan, session_prompts=ds.session_prompts, handover=ds.handover,
-                                   plan_state_column=ds.state_column, plan_done_regex=ds.done_regex, set_name=ds.name)
+                                   plan_state_column=ds.state_column, plan_done_regex=ds.done_regex, set_name=ds.name,
+                                   decisions=ds.decisions)
 
 
 def find_root(start: str) -> Optional[str]:
@@ -249,10 +252,12 @@ def load(start: str = ".") -> Config:
     if not isinstance(verdict, bool):        # T-06 과 같은 꼴 — "" · 0 을 거짓으로 읽어 검사가 조용히 꺼지지 않게
         raise ConfigError(f"handover.require_verdict 는 true 또는 false 여야 한다: value={verdict!r} path={path}")
     # S4 키 — 꼴이 틀리면 검사가 조용히 꺼지거나(장부 «5» · 판 파일 «») 엉뚱한 경로를 본다. 읽을 때 막는다
-    for key, default in (("verify.ledger", DEFAULT_LEDGER), ("ship.version_file", "VERSION"), ("verify.evidence_dir", "")):
+    for key, default in (("verify.ledger", DEFAULT_LEDGER), ("ship.version_file", "VERSION"), ("verify.evidence_dir", ""),
+                         ("docs.decisions", "")):
         v = _get(d, key, default)
-        if not isinstance(v, str) or (key != "verify.evidence_dir" and not v.strip()):
-            raise ConfigError(f"{key} 는 {'' if key == 'verify.evidence_dir' else '비지 않은 '}문자열(경로)이어야 한다: value={v!r} path={path}")
+        may_empty = key in ("verify.evidence_dir", "docs.decisions")
+        if not isinstance(v, str) or (not may_empty and not v.strip()):
+            raise ConfigError(f"{key} 는 {'' if may_empty else '비지 않은 '}문자열(경로)이어야 한다: value={v!r} path={path}")
     for key in ("prompt.total_warn_lines", "handover.max_section_chars", "handover.max_head_chars"):
         v = _get(d, key, 1)
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
@@ -321,7 +326,7 @@ def _docsets(d: dict, cfg: Config, path: str) -> tuple[DocSet, ...]:
         raise ConfigError(f"[docs] 아래의 표 {sub} 는 쓰지 않는다 — 셋은 [docsets.<이름>] 표로 둔다: path={path}")
     done = _regex(cfg.plan_done_regex, "plan.done_regex", path)
     sets = [DocSet(name=name, master_plan=cfg.master_plan, session_prompts=cfg.session_prompts, handover=cfg.handover,
-                   state_column=cfg.plan_state_column, done_regex=done, active=active, default=True)]
+                   state_column=cfg.plan_state_column, done_regex=done, active=active, default=True, decisions=cfg.decisions)]
     raw = d.get("docsets", {})
     if not isinstance(raw, dict):
         raise ConfigError(f"[docsets] 는 [docsets.<이름>] 표여야 한다: path={path}")
@@ -345,10 +350,12 @@ def _docsets(d: dict, cfg: Config, path: str) -> tuple[DocSet, ...]:
             raise ConfigError(f"{where} 에 문서 경로 {bad} 가 없다(비지 않은 문자열): path={path}")
         col = t.get("state_column", cfg.plan_state_column)
         on = t.get("active", True)
-        if not isinstance(col, str) or not isinstance(on, bool):
-            raise ConfigError(f"{where} state_column 은 문자열, active 는 true · false 여야 한다: state_column={col!r} active={on!r} path={path}")
+        dec = t.get("decisions", "")          # 셋마다 따로다 — [docs] decisions 를 물려받지 않는다(셋의 마스터 플랜에 제 결정 절이 있다)
+        if not isinstance(col, str) or not isinstance(on, bool) or not isinstance(dec, str):
+            raise ConfigError(f"{where} state_column · decisions 는 문자열, active 는 true · false 여야 한다: state_column={col!r} "
+                              f"decisions={dec!r} active={on!r} path={path}")
         sets.append(DocSet(name=sname, state_column=col, done_regex=_regex(t.get("done_regex", done), f"{where} done_regex", path),
-                           active=on, **docs))
+                           active=on, decisions=dec, **docs))
     return tuple(sets)
 
 
@@ -400,4 +407,5 @@ def _build(d: dict, root: str, gates_raw: list, lenses_raw: dict, extra_deny: li
         evidence_dir=str(_get(d, "verify.evidence_dir", "")),
         criteria_paths=tuple(lists["verify.criteria_paths"]),
         ship_version_file=str(_get(d, "ship.version_file", "VERSION")),
+        decisions=str(_get(d, "docs.decisions", "")),
     )

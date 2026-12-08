@@ -8,6 +8,7 @@ lang = "ko"
 [docs]                         # 기본 문서 셋 + 저장소 공통(tasks_dir · changelog)
 # name = "main"                # 셋 이름(기본 "main") — `cld.py --set <이름>` 이 쓴다
 # active = true                # 끝난 셋은 false(status · 훅이 보지 않는다)
+# decisions = ""               # 결정 기록 문서(비면 마스터 플랜 안의 «결정 기록» 절 · 자리는 `cld.py status` 가 보인다)
 master_plan = "{{MASTER_PLAN}}"
 session_prompts = "{{SESSION_PROMPTS}}"
 handover = "{{HANDOVER}}"
@@ -22,6 +23,7 @@ changelog = "{{CHANGELOG}}"
 # state_column = "상태"        # 선택 — 없으면 [plan] state_column
 # done_regex = '…'             # 선택 — 없으면 [plan] done_regex
 # active = true                # 선택 — 끝난 셋은 false
+# decisions = "docs/….md"      # 선택 — 그 셋의 결정 기록 문서(없으면 그 셋 마스터 플랜 안의 결정 절 · [docs] decisions 를 물려받지 않는다)
 
 [plan]
 state_column = "{{PLAN_STATE_COLUMN}}"      # 마스터 플랜 Phase 표에서 상태를 읽는 열

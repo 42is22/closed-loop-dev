@@ -15,7 +15,9 @@ alwaysApply: true
 
 ## 가드레일의 성격
 
-- 훅(`closed-loop-dev` PreToolUse 가드)과 `permissions.deny` 는 **실수 방지 가드레일이지 보안 경계가 아니다.** 명령 문자열만 본다 — 다른 셸 · 스크립트로 부르면 지나간다.
+- 훅(`closed-loop-dev` PreToolUse 가드)과 `permissions.deny` 는 **실수 방지 가드레일이지 보안 경계가 아니다.** 둘 다 명령 문자열만 본다.
+- 가드가 다시 보는 것: `bash -c` · `sh -c` · `pwsh` · `powershell`(`-Command` 와 그 약어 · 위치 인자) · `cmd /c` · `Invoke-Expression` 의 인자, `$( … )` · `@( … )` · `<( … )` · 백틱 치환의 안(작은따옴표 · 주석 · 따옴표 붙은 heredoc 안은 빼고), 앞말(`A=B` · `env` · `timeout` · `xargs` · `nohup` · `then` · `find -exec` 등) 뒤의 git 이다.
+- 가드가 보지 않는 것: `python -c` 같은 스크립트 인자 · 스크립트 파일 · `-EncodedCommand` · 변수 · 별칭 · 함수에 담은 명령 · `Start-Process` · `env -S` 의 인자다. 이렇게 부르면 지나간다.
 - 따라서 가드에 걸리지 않았다고 해도 되는 것이 아니다. 이 규칙이 우선이다.
 
 ## 커밋 메시지
@@ -25,5 +27,5 @@ alwaysApply: true
 
 ## 버전
 
-- 버전 · CHANGELOG · 태그는 한 묶음이다. 버전을 끊을 때 에이전트는 태그 명령(`git tag -a vX.Y.Z -m "…"`)을 커밋 명령 옆에 함께 제시한다. 태그는 사용자가 단다.
-- 개발 기간에 버전을 고정하는지(예: `X.Y.Z-dev`)는 마스터 플랜 §4 결정 기록을 따른다.
+- 버전 · CHANGELOG · 태그는 한 묶음이다. 버전을 끊을 때 에이전트는 태그 명령(`git tag -a vX.Y.Z -m "…"`)을 커밋 명령 옆에 함께 제시한다. 태그는 사용자가 단다. 출하 직전 독립 검증을 하는 판은 그 검증과 `ship check` 를 통과한 뒤에 단다.
+- 개발 기간에 버전을 고정하는지(예: `X.Y.Z-dev`)는 결정 기록(자리는 `cld.py status` 가 보인다)을 따른다.

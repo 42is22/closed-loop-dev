@@ -33,7 +33,7 @@ flowchart LR
 마스터 세션의 주 역할은 마스터 플랜의 일정(§2.2 일정 표 · §2.3 바깥 대기 표)을 지키는 것이다. 모든 디벨롭 · 검증 세션은 마스터 세션이 준 프롬프트로 열고, 마스터 세션은 개발을 하지 않는다. 할 일 목록은 규칙 `cld-process` 의 «마스터 세션이 하는 일» 이다.
 
 에이전트 둘: `cld-reviewer`(관점 하나 · 읽기 전용 검토) · `cld-refuter`(반증 담당).
-훅 셋: 세션 시작 때 상태 주입 · 에이전트의 git 쓰기 거부(Bash · PowerShell 도구 · 가드레일) · 코드가 바뀌었는데 인수인계가 그대로면 멈출 때 알림.
+훅 넷: 세션 시작 때 상태 주입 · 에이전트의 git 쓰기 거부(Bash · PowerShell 도구 · 가드레일) · 코드가 바뀌었는데 인수인계가 그대로면 멈출 때 알림 · 압축 직전 요약 지시(PreCompact).
 
 ## 왜 이렇게 하나 — 원칙 여섯
 
@@ -41,8 +41,26 @@ flowchart LR
 2. **안 읽히는 문서는 없는 것보다 나쁘다.** 인수인계는 네 칸 고정(깨지기 쉬운 것 · 되돌리는 법 · 믿지 말 것 · 다음 사람에게)이고 항목 하나가 한 쪽을 넘지 않는다.
 3. **검증은 구현과 다른 세션이 하되, 필요할 때와 출하 직전에만 한다.** 커밋마다 검증하면 일정의 절반이 검증이 된다. 출하 직전에는 반드시 한 번 하고, 그 전에는 밖으로 나가는 출력 · 안전 경로가 바뀐 위에 다음 단계가 쌓일 때만 연다. 지금 고치는 결함은 🔴(운용 · 안전 · 데이터 손실)뿐이고 🟡 · ⚪ 는 과제로 넘긴다. 평문 게이트가 원리상 못 보는 경로(난독화 · 패키징 · 설치 · 외부 장비)는 산출물로 다시 시험한다.
 4. **값 불변 주장은 흔든 입력으로 증명한다.** 기본값이 우연히 같아 가려지는 결함이 있다.
-5. **프롬프트는 짧게, 모드는 근거와 먼저.** 🔴 울트라코드 · 🟡 검토 워크플로 한 번 · 🟢 MAX(기본). 머리는 열 줄 안쪽.
+5. **프롬프트는 짧게, 모드는 근거와 먼저.** 🔴 울트라코드 · 🟡 검토 워크플로 한 번 · 🟢 MAX. 권고는 기준 ⓐ ~ ⓓ(변경면 · 게이트가 못 보는 위험 · 되돌리기 어려움 · 독립 질문)로 고른다. 어느 기준에도 걸리지 않으면 🟢 다. 머리는 열 줄 안쪽.
 6. **결정은 사용자, 기록은 날짜와 함께. 일정은 마스터 세션이 지킨다.** 세션은 결정을 다시 묻지 않는다. Phase 와 커밋 단계를 늘리지 않는다 — 합치기부터 검토한다. 늘어날 기미는 마스터 세션이 먼저 알린다.
+
+## 장치마다의 가정 — 언제 걷나
+
+하네스의 장치는 모두 «모델이 혼자서는 못 한다» 는 가정을 담는다. 모델이나 플랫폼이 바뀌면 그 가정을 다시 본다. 걷는 조건은 그 장치를 줄이거나 뺄지 다시 볼 사건이다. 효과는 대부분 이 저장소에서 시험하지 않았다.
+
+| 장치 | 가정 | 근거 | 걷는 조건 |
+|---|---|---|---|
+| 문서 셋 · 인수인계 네 칸 | 세션은 기억을 물려받지 못한다 | Anthropic «Effective harnesses for long-running agents»(2025-11) | 세션 사이 기억을 플랫폼이 보장하고, «믿지 말 것» 칸이 여러 판 동안 빈다 |
+| 인수인계 한 쪽 상한(줄 · 글자) | 긴 항목은 건너뛰어 읽힌다 | ETALS 항목 101개 가운데 92개가 3,000자를 넘었다(2026-12-07 실측) | 상한 경고가 늘 무시된다 |
+| 되읽기 블록 | 받는 쪽이 잘못 읽어도 드러날 자리가 없다 | I-PASS(Starmer 2014). 묶음 전체의 효과이고 되읽기 단독 몫은 재지 않았다 | 되읽기 ⑤(프롬프트와 인수인계의 차이)가 여러 판 동안 나오지 않는다 |
+| 독립 검증 세션 | 구현 세션은 자기 경로 밖을 돌리지 않는다. 자기 검토는 후하다 | ETALS 7-4 C3 🔴. 자기 검토 뒤에도 독립 검증이 구현 세션이 돌리지 않은 경로에서 결함을 찾았다 | 출하 직전 검증이 여러 판 연속 🔴 0 이다. 그러면 범위 · 관점 수를 다시 본다(0.2.0 이 한 번 줄였다) |
+| 다른 모델 검토자(선택) | 같은 모델은 맹점을 함께 가진다 | Panickssery 2024(평가자가 자기 출력을 높게 본다) | 다른 모델 검토자가 여러 번 새 발견을 내지 못한다 |
+| 판정 기준 변경 ⚠(`check` 6) | 에이전트는 막히면 시험을 고친다 | ImpossibleBench(2025-10). Claude 계열 부정행위의 79 % 이상이 시험 수정이었다 | 시험을 읽기 전용으로 두는 장치가 생긴다 |
+| `check` · `ship check` | 끝낼 때 · 출하 때 목록 대조를 빠뜨린다 | WHO 수술 안전 체크리스트(Haynes 2009 · 전후 비교). 하네스는 직전 검증이 어느 커밋인지 몰랐다 | 항목이 늘 ✓ 이고 빠뜨린 사례가 없다. 반대로 ✗ 를 넘기는 습관이 보이면 항목을 고친다 |
+| 게이트 증거 `summary.json` | «다 통과» 라는 말은 증거가 아니다 | Claude Code best practices · ETALS 방법론 §6(증거가 임시 폴더에만 남았다) | 게이트를 CI 가 커밋에 묶어 돌리고 그 기록을 남긴다 |
+| git 가드 | 에이전트는 규칙을 알아도 git 쓰기를 실행할 수 있다 | V1 🔴 B(실제 하위 세션의 여러 줄 명령에서 가드가 열렸다) | 플랫폼 권한 규칙이 하위 셸 · 치환까지 펼쳐 본다 |
+| 마스터 세션 | 일정 · 결정 · 범위를 한 곳이 쥐어야 단계가 늘지 않는다 | 근거가 약하다. ETALS 0.2.0 에서 일정은 병목이 아니었고 마스터성 문서 커밋이 47 % 였다 | 마스터 일이 표 칸 채우기에 머문다. 그러면 칸 자동 채우기를 검토한다 |
+| PreCompact 지시 | 압축 요약은 역할 · 미결 결정 · 기록 전 사실을 잃을 수 있다 | 규칙 `cld-process` «마스터 세션도 압축되면 기억을 잃는다». 측정은 없다(추정) | 압축 요약이 이것들을 늘 남기는 것을 확인한다 |
 
 ## 설치
 
@@ -75,7 +93,7 @@ python "<closed-loop-dev>/scripts/install.py" --target <저장소> --name "<프�
 | 넣는 곳 | 무엇 |
 |---|---|
 | `.claude/skills/cld-*` · `.claude/agents/cld-*.md` | 스킬 · 에이전트(플러그인과 같은 파일) |
-| `.claude/settings.json` | 훅 셋을 합친다(있는 설정 보존 · `.cldbak` 백업 · 다시 돌려도 한 번만 · 옛 판이 깐 matcher 는 새 판으로 고친다 · 남의 훅과 한 묶음이면 cld 훅만 새 묶음으로 뗀다) |
+| `.claude/settings.json` | 훅 넷을 합친다(있는 설정 보존 · `.cldbak` 백업 · 다시 돌려도 한 번만 · 옛 판이 깐 matcher 는 새 판으로 고친다 · 남의 훅과 한 묶음이면 cld 훅만 새 묶음으로 뗀다 · 빠진 사건의 cld 훅은 더한다 — 0.2.x 사본의 PreCompact) |
 | `.cursor/rules/cld-*.mdc` | `--cursor` 일 때 — 규칙은 항상 적용, 스킬은 요청 시 |
 | 나머지 | A 의 `init` 과 같다 |
 
@@ -92,6 +110,30 @@ python "<새 closed-loop-dev>/harness/cld.py" init --target <저장소> --upgrad
 - `--upgrade-copies` 는 원본과 다른 스킬 · 에이전트 사본만 바꾸고 `<파일>.cldbak` 을 남긴다(다른 내용의 백업이 이미 있으면 `.cldbak.2` …). 사본이 깔린 저장소면 빠진 사본 파일과 빠진 사건의 cld 훅도 더한다. 옛 판이 깐 훅 matcher 는 고치고, 사용자가 바꾼 matcher 는 두므로 손으로 고친다. 규칙은 손으로 고친 흔적이 흔하므로 `--force-rules` 를 줄 때만 바꾼다.
 - 둘 다 도구(플러그인 · 클론)의 `harness/cld.py` 로 돈다. 대상 저장소의 `.cld/harness` 사본에는 원본(skills · agents · rules)이 없다. 대상 사본이 도구보다 새 판이면 `init --upgrade-*` 는 거부한다(낡은 도구로 내리지 않는다).
 - 설정은 자동으로 고치지 않는다. 문서 셋을 더하려면 `[docsets.<이름>]` 을 손으로 적는다(아래 «설정»).
+
+### 0.2.x 에서 0.3.0 으로 옮기기
+
+0.3.0 의 새 명령 · 설정 키는 모두 선택이다. 키가 없으면 0.2.x 와 같게 돈다. 0.3.0 이 더한 것은 아래와 같다.
+
+| 더한 것 | 무엇 | 쓰는 세션 |
+|---|---|---|
+| `--set <셋>` · `[docsets.<이름>]` | 한 저장소에 문서 셋 여럿 | 마스터 |
+| `doctor` · `init --upgrade-copies` | 설치 진단 · 사본 갱신 | 사용자 · 마스터 |
+| `gates run --changed` · `--tree` · `--overlay` · 게이트 칸 `reject` · `count` · `watches` · `needs_git` · `summary.json` | 게이트 고르기 · 깨끗한 트리 · 증거 | 디벨롭 · 검증 |
+| `check` | 끝내기 점검 | 디벨롭 |
+| `verify record` · 검증 장부 · `ship check <판>` | 검증 기록 · 출하 점검 | 검증 · 마스터 |
+| PreCompact 훅 | 압축 요약 지시 | 모든 세션(저절로 돈다) |
+| `[docs] decisions` · 결정 표의 «다시 열 조건» · «상태» | 결정 기록 | 마스터 |
+| 세션 프롬프트 공통 블록의 «되읽기» | 받는 쪽 되읽기 | 디벨롭 · 검증 |
+
+옮기는 순서다.
+
+1. 새 판 도구로 `doctor` 를 돈다. 그다음 `init --target <저장소> --upgrade-harness --upgrade-copies` 로 하네스 · 스킬 · 에이전트 사본과 훅을 올린다. 복사 설치는 이때 PreCompact 훅이 더해진다. 플러그인 설치는 플러그인을 갱신한다.
+2. 규칙은 `doctor` 의 «다름» 목록을 보고 손으로 합친다. 손으로 고친 흔적이 없으면 `--force-rules` 로 바꾼다(`.cldbak` 백업).
+3. 진행 중인 문서 셋을 `[docsets.<이름>]` 으로 등록한다. 끝난 셋은 `active = false` 로 둔다.
+4. 검증 장부를 시작한다. 첫 줄은 마지막 출하 직전 검증을 손으로 적는다. 머리 꼴은 «문서 형식의 약속» 이고, head 는 커밋 해시나 태그다.
+5. 게이트에 `watches` 를 단다. 손으로 고르던 선택표가 있으면 옮긴다. 공허 통과를 긴 `expect` 로 막던 게이트는 `count` · `reject` 로 나눈다.
+6. 틀이 새로 쓰는 것은 손으로 옮긴다. `[handover] require_verdict = true`(판정 줄 필수) · 세션 프롬프트 공통 블록의 «되읽기» 와 «끝낼 때» 의 게이트 · `check` 줄 · «쓰는 법» 의 모드 기준 문구 · 마스터 플랜 결정 표의 두 칸이다. 틀은 새로 까는 저장소에만 들어간다.
 
 ### C. 기존 문서가 있는 저장소(도입)
 
@@ -130,19 +172,19 @@ Python 3.11+ 표준 라이브러리만 쓴다. 대상 저장소에서 `python .c
 | 명령 | 하는 일 |
 |---|---|
 | `--set <셋>` (명령 앞) | 문서 셋을 고른다. `status` · `prompt` · `handover` · `check` 가 쓴다. 없으면 기본 셋(`[docs]`) — `status` 는 활성 셋 전부 |
-| `status [--short]` | 셋마다 Phase 표(완료 · 다음) · 인수인계 맨 위 항목과 그 판정 줄 · 다음 Phase 의 프롬프트 절 유무 · 못 읽는 머리 · 일정 표의 목표일 지남(⚠) · 바깥 대기 표의 처리 전 건수와 가장 오래된 요청. 셋 묶음 뒤에 검증 장부 한 줄(«직전 V-NN 뒤 커밋 N개(코드 M개)» · 장부가 없으면 ℹ) |
+| `status [--short]` | 셋마다 Phase 표(완료 · 다음) · 긴 꼴은 문서 자리(결정 기록 포함) · 인수인계 맨 위 항목과 그 판정 줄 · 다음 Phase 의 프롬프트 절 유무 · 못 읽는 머리 · 일정 표의 목표일 지남(⚠) · 바깥 대기 표의 처리 전 건수와 가장 오래된 요청. 셋 묶음 뒤에 검증 장부 한 줄(«직전 V-NN 뒤 커밋 N개(코드 M개)» · 장부가 없으면 ℹ) |
 | `prompt build <id> [--mode 🔴\|🟡\|🟢] [--out f]` | 머리 + 공통 블록 + Phase 블록(+ 🔴 · 🟡 면 다중 에이전트 블록). 머리 열 줄 초과 · 🟢/🟡 의 울트라코드 낱말 · 블록 누락을 막는다. 머리 첫 줄의 모드 이모지가 고른 모드와 다르면 첫 줄을 고른 모드로 맞추고 알린다. 기본 셋이 아니면 기본 머리에 셋 안내 줄을 넣는다. 조립본이 `total_warn_lines` 를 넘거나 그 셋의 세 문서에 커밋 안 된 변경이 있으면(문서가 든 git 저장소 기준) stderr 로 경고한다 |
 | `handover new --phase <id> --title <t>` · `handover check [--phase id]` | 맨 위에 네 칸 틀 · 네 칸 유무 · 순서 · 빈 칸 · 자리표시 · 판정 줄(`require_verdict`) · 필수 줄(`required_lines`) · 줄 수 · 글자 수 · 머리 길이 · 못 읽는 머리. 커밋 단계는 `--phase "P4 C2"` |
 | `check [--phase id] [--gates d]` | 끝내기 점검(읽기만) — 아래 «끝내기 · 출하 점검». ✗ 가 있으면 exit 1 |
 | `ship check <판> [--gates d]` | 출하 점검(읽기만) — 아래 «끝내기 · 출하 점검». 태그는 달지 않고 명령만 보인다 |
 | `doctor` | 설치 진단(읽기만) — 하네스 판 · 복사본 · 규칙 · 훅 matcher · 문서 셋 · Python. 설정을 읽으면 경고가 있어도 exit 0. 도구의 `cld.py` 로 돈다 |
-| `init --target <저장소> --upgrade-harness` · `--upgrade-copies [--force-rules]` | 하네스 사본 · 스킬 · 에이전트 사본 · 훅 matcher(· 규칙)를 새 판으로(`.cldbak` 백업). 도구의 `cld.py` 로 돈다. 대상 사본이 도구보다 새 판이면 거부한다 |
+| `init --target <저장소> --upgrade-harness` · `--upgrade-copies [--force-rules]` | 하네스 사본 · 스킬 · 에이전트 사본 · 훅 matcher(· 규칙)를 새 판으로(`.cldbak` 백업). 복사 설치면 빠진 사건의 cld 훅도 더한다(0.2.x 사본의 PreCompact). 도구의 `cld.py` 로 돈다. 대상 사본이 도구보다 새 판이면 거부한다 |
 | `gates list` · `gates run [--out d] [--only a,b \| --changed <base>] [--tree <rev> [--eol repo\|checkout] [--overlay]]` | `[[gates]]` 를 group 순서로(같은 group 은 동시) · 로그 · `summary.txt` · `summary.json`(증거) · 하나라도 실패면 exit 1. 아래 «게이트» |
 | `patch <spec.json> [--check]` | 정확한 자리 치환 — 자리는 정확히 N번 · 줄 끝(CRLF · LF) 보존 · 전부 또는 전무 |
 | `tree <rev> --out d [--subst T:]` | 커밋을 깨끗한 트리로(`git archive` · 추적 파일만) · Windows 긴 경로면 짧은 드라이브 |
 | `verify scope [<base> [<head>]] [--out f]` | 커밋 · 바뀐 파일 · 제안 관점 · 에이전트 공통 규칙 문장. `base` 가 없으면 검증 장부 마지막 줄의 head(장부가 없거나 비었으면 exit 2), `head` 기본은 `HEAD`. `[verify] evidence_dir` 가 있으면 기본 `--out` 은 `<evidence_dir>/V-NN_<head>/scope.md` |
 | `verify record --base r --head r --gates d --red N --yellow N --white N --lenses N [--carry T-12,T-13] [--evidence p] [--date d]` | 검증 장부에 한 줄을 붙인다(ID `V-NN` · 범위 `abc1234..def5678` · 게이트 `41/41`). `--gates` 는 head 커밋의 증거여야 한다 — 아래 «끝내기 · 출하 점검». 장부 파일이 없으면 만든다 |
-| `hook session-start\|pre-bash\|stop` | 훅 진입점(stdin JSON). 설정이 없는 저장소에서는 아무것도 하지 않는다 |
+| `hook session-start\|pre-bash\|stop\|pre-compact` | 훅 진입점(stdin JSON). `pre-compact` 는 압축 요약에 남길 것을 글로 낸다(Claude Code 가 그 stdout 을 요약 지시로 쓴다). 설정이 없는 저장소에서는 아무것도 하지 않는다 |
 
 문서 셋을 둘 이상 둔 설정의 예:
 
@@ -213,10 +255,10 @@ handover = "C:/notes/b_handover.md"   # 저장소 밖 문서도 된다
 | 1 인수인계 항목 | `--phase` 항목(없으면 맨 위)이 `handover check` 를 통과한다(판정 줄은 2 가 본다) |
 | 2 판정 줄 | 항목의 «다음 사람에게» 칸에 `독립 검증: 지금 필요` 또는 `독립 검증: 출하 전으로 미룸` 이 있다 |
 | 3 계획 행 | 마스터 플랜 Phase 표에서 그 Phase 행(전체 id 먼저, 없으면 첫 토큰)의 상태 칸이 HEAD 판과 다르다 |
-| 4 CHANGELOG | `## [Unreleased]` 절에 HEAD 판에 없던 글이 있다(빈 줄만 바꾸거나 지우기만 한 것은 ✗) |
+| 4 CHANGELOG | `## [Unreleased]` 절에 HEAD 판에 없던 글이 있다(빈 줄만 바꾸거나 지우기만 한 것은 ✗). 판을 끊어 판 절(`## [<숫자로 시작하는 판 — 앞 v 허용>]`)이 늘었으면 `[Unreleased]` 와 이름 수가 바뀐 판 절의 글만 줄 다중 집합으로 HEAD 판과 대 본다. 옮긴 글 · 옮기며 바꾼 순서 · 판 절 이름 바꿈은 더한 글이 아니고, 그대로인 옛 판 절(검증 한 줄 · 끝의 링크 정의)의 고침도 세지 않는다(T-17 · 옮기기만 한 판 커밋은 ✗) |
 | 5 게이트 증거 | `--gates` 의 `summary.json` 이 지금의 작업 트리 것이다. 끝난 실행이고, 고른 게이트가 1 이상이며 전부 PASS 다. `--only` 실행은 ✗ 다(`--changed` 는 된다). `head` 가 HEAD 이고 `dirty_digest` 가 지금과 같다. `--tree` 실행이면 그 rev 가 HEAD 이고, 작업 트리가 HEAD 와 다르면 `--overlay` 여야 한다. `source_root`(게이트를 부른 설정 루트)가 지금 설정 루트다(같은 폴더인지는 실체로 본다). `--gates` 가 없으면 ✗ |
 | 6 판정 기준 변경 | HEAD 대비 바뀐 파일이 `criteria_paths` 에 맞거나, `.cld/config.toml` 의 `[[gates]]` 가 HEAD 판과 다르거나(이름 · 칸), 마스터 플랜의 «완료 기준» 절이 바뀌었으면 ⚠ «판정 기준을 건드렸다. 판정 줄을 «지금 필요»로 할지 검토한다». 바뀐 것이 없어도 대 보지 못한 것(추적하지 않는 설정 · «완료 기준» 절 없음)이 있으면 ✓ 가 아니라 ℹ 다 |
-| 7 크기 | 인수인계 항목의 줄 수 · 글자 수 · 머리 길이, 이번 변경이 `[Unreleased]` 에 더한 글(HEAD 판에 없던 줄)의 글자 수가 상한을 넘으면 ⚠. CHANGELOG 상한은 `max_section_chars` 다 |
+| 7 크기 | 인수인계 항목의 줄 수 · 글자 수 · 머리 길이, 이번 변경이 CHANGELOG 에 더한 글(4 와 같은 수)의 글자 수가 상한을 넘으면 ⚠. CHANGELOG 상한은 `max_section_chars` 다 |
 
 5 는 문서까지 다 쓴 뒤 마지막으로 돈 게이트만 통과로 센다. 게이트 뒤에 저장소 안 문서(인수인계 · CHANGELOG)를 고치면 지문이 달라져 ✗ 다.
 
@@ -229,6 +271,8 @@ handover = "C:/notes/b_handover.md"   # 저장소 밖 문서도 된다
 | 5 게이트 증거 | HEAD 커밋의 증거다. 시험한 커밋(`--tree` 면 그 rev, 아니면 `head`)이 HEAD 이고, `--overlay` 가 아니며, `--tree` 가 아니면 `dirty` 가 false 다. `source_root` 가 지금 설정 루트다. `--only` · `--changed` 없이 전부 돈 실행이고 전부 PASS 다 |
 | 6 태그 | `v<판>` 이 HEAD 를 가리키면 ✓, 다른 커밋이면 ⚠, 없으면 ℹ 와 `git tag -a v<판> -m "…"`(태그는 사용자가 단다) |
 
+출하 흐름: 검증 세션이 기록(CHANGELOG 의 검증 한 줄 등)을 쓰고 사용자가 커밋하면 HEAD 가 검증한 head 뒤로 간다. 4 는 그 사이가 문서 커밋뿐이면 ✓ 지만, 5 는 HEAD 의 증거를 요구한다. 그래서 검증 세션이 커밋 뒤 깨끗한 HEAD 에서 `gates run` 을 한 번 더 돌고 그 폴더로 `ship check` 를 돈다. 마스터 세션은 게이트를 돌지 않고, 그 폴더로 `ship check` 를 다시 볼 수만 있다.
+
 `verify record` 의 `--gates` 도 5 와 같은 «커밋의 증거» 여야 한다(시험한 커밋이 `--head`). 다만 일부만 돈 실행도 받고, 게이트 칸에 고른 방법을 붙인다(`3/3 · changed:abc1234`). FAIL 이 있는 실행은 받지 않는다. 범위가 거꾸로(`--head` 가 `--base` 의 조상)면 거부한다. 장부에 줄이 있으면 `--base` 는 마지막 head 이거나 그 앞이어야 한다(코드 내용이 같으면 된다 — squash 뒤). 빈 구간을 만들지 않기 위해서다. `--date` 는 `YYYY-MM-DD` 다.
 
 ## 문서 형식의 약속
@@ -240,6 +284,7 @@ handover = "C:/notes/b_handover.md"   # 저장소 밖 문서도 된다
 - 마스터 플랜 일정 표는 머리에 `목표일` 이 있는 첫 표다. `실제` 로 시작하는 칸이 있어야 하고(없으면 판정하지 않는다), 그 칸이 비었는데 목표일(두 자리 `YYYY-MM-DD` · `MM-DD` — `MM-DD` 는 오늘과 가장 가까운 해 · «1-2일» · «10-12일» 같은 기간은 날짜가 아니다)이 오늘보다 앞이면 `status` 가 ⚠ «목표일 지남 N일: <단계>» 를 낸다. 단계는 `단계` · `Phase` 칸(없으면 첫 칸)이다. 바깥 대기 표는 머리에 `막는 단계` 가 있는 첫 표다. `처리` 칸이 빈 행 수와 `요청` 으로 시작하는 칸의 가장 오래된 날짜를 낸다. 칸이 모두 빈 행(틀의 빈 줄)은 세지 않는다.
 - 인수인계 항목의 판정 줄은 «다음 사람에게» 칸 안의 `독립 검증: 지금 필요` · `독립 검증: 출하 전으로 미룸` 이다(이유를 뒤에 붙인다). 자리표시가 남은 줄 · 두 값을 함께 든 줄 · 울타리 안 줄은 판정이 아니다. `require_verdict` 가 참이면 `handover new` 가 그 자리표시를 넣는다.
 - 마스터 플랜의 완료 기준 절은 번호를 뗀 제목이 «완료 기준» 인 첫 절이다(틀: `### 0.2 완료 기준`). 없으면 머리에 «완료 기준» 이 든 첫 절이다. `check` 6 이 이 절의 변경을 본다.
+- 마스터 플랜의 결정 기록 표는 `| 날짜 | 결정 | 근거 · 버린 대안 | 다시 열 조건 | 상태 |` 다(틀 §4). 상태는 «유효» 또는 «대체됨(날짜 · 무엇으로)» 이고, 뒤집힌 결정은 지우지 않는다. 하네스는 이 표를 읽지 않는다. 머리에 `Phase` 를 쓰지 않는다(Phase 표로 읽힌다). 결정 기록을 다른 문서에 두면 `[docs] decisions` 에 그 경로를 적는다.
 - 검증 장부(`[verify] ledger`)는 머리가 `| ID | 날짜 | 범위 | 게이트 | 🔴 | 🟡 | ⚪ | 관점 | 이월 | 증거 |` 인 표 하나다. 범위 칸은 `<base>..<head>` 이고 마지막 줄의 head 가 «검증된 마지막 커밋» 이다. head 는 커밋 해시나 태그로 적는다(HEAD · 브랜치는 움직여서 거부한다). 줄은 `verify record` 가 표 끝에 붙인다. 도입 전 마지막 검증은 손으로 적어도 된다.
 
 ## 설정 `.cld/config.toml`
@@ -247,8 +292,8 @@ handover = "C:/notes/b_handover.md"   # 저장소 밖 문서도 된다
 | 표 | 키 | 뜻 |
 |---|---|---|
 | `[project]` | `name` · `lang` | 프로젝트 이름 · 언어 |
-| `[docs]` | `master_plan` · `session_prompts` · `handover` · `tasks_dir` · `changelog` · `name`(«main») · `active`(true) | 기본 문서 셋과 저장소 공통 경로. 경로는 저장소 루트 기준 상대 경로이거나 절대 경로(저장소 밖 문서)다 |
-| `[docsets.<이름>]` | `master_plan` · `session_prompts` · `handover`(필수) · `state_column` · `done_regex` · `active` | 더 두는 문서 셋. `tasks_dir` · `changelog` 는 두지 않는다(저장소 공통). 끝난 셋은 `active = false`. 셋 이름(과 `[docs] name`)은 글자 · 숫자 · `_` 로 시작하고 `.` · `-` 를 섞는 낱말이다(한글 가능 · 빈칸 없음) |
+| `[docs]` | `master_plan` · `session_prompts` · `handover` · `tasks_dir` · `changelog` · `name`(«main») · `active`(true) · `decisions`(`""`) | 기본 문서 셋과 저장소 공통 경로. 경로는 저장소 루트 기준 상대 경로이거나 절대 경로(저장소 밖 문서)다. `decisions` 는 결정 기록 문서다. 비면 마스터 플랜 안의 «결정 기록» 절이고, 자리는 `status` 긴 꼴이 보인다 |
+| `[docsets.<이름>]` | `master_plan` · `session_prompts` · `handover`(필수) · `state_column` · `done_regex` · `active` · `decisions` | 더 두는 문서 셋. `decisions` 는 `[docs]` 의 것을 물려받지 않는다(셋의 마스터 플랜에 제 결정 절이 있다). `tasks_dir` · `changelog` 는 두지 않는다(저장소 공통). 끝난 셋은 `active = false`. 셋 이름(과 `[docs] name`)은 글자 · 숫자 · `_` 로 시작하고 `.` · `-` 를 섞는 낱말이다(한글 가능 · 빈칸 없음) |
 | `[plan]` | `state_column`(«상태») · `done_regex`(`^\W*(완료\|done\|✅)`) | Phase 표에서 상태를 읽는 열 · 끝난 행 판정(대소문자 무시 · 칸 어디든 search) |
 | `[prompt]` | `header_max_lines`(10) · `ultracode_keyword` · `total_warn_lines`(200) | 머리 상한 · 🔴 에만 들어가는 낱말 · 조립본 줄 수 경고 |
 | `[handover]` | `max_section_lines`(80) · `max_section_chars`(3000) · `max_head_chars`(200) · `require_verdict`(키가 없으면 false · 틀은 true · 참 · 거짓만) · `required_lines`(정규식 목록 · `[]`) | 항목 줄 수 · 글자 수 · 머리 길이 권고 상한(넘으면 경고 · 3000 · 200 은 제안값이고 시험 전) · 판정 줄이 없으면 실패 · 있어야 하는 줄(없으면 실패) |
@@ -262,10 +307,19 @@ handover = "C:/notes/b_handover.md"   # 저장소 밖 문서도 된다
 
 ## 한계 · 주의
 
-- **git 가드는 실수 방지 가드레일이지 보안 경계가 아니다.** 명령 문자열을 토큰으로 볼 뿐이다. `bash -c` · `pwsh -Command` · `cmd /c` · `Invoke-Expression` 의 인자는 다시 보지만, `python -c` 나 스크립트 파일로 부르면 지나간다. 규칙(`cld-git.md`)이 우선이다. 여러 줄 명령은 명령 전체와 함께 줄마다 본다. 그래서 heredoc · here-string · 따옴표 안 여러 줄 글의 줄이 git 쓰기로 시작하면 거부될 수 있다(닫히는 쪽으로 틀린다). 그런 글은 Write 도구로 쓴다.
+- **git 가드는 실수 방지 가드레일이지 보안 경계가 아니다.** 명령 문자열을 토큰으로 볼 뿐이다. 규칙(`cld-git.md`)이 우선이다.
+  - 다시 보는 것: `bash -c`(뒤의 `--` 포함) · `sh -c` · `pwsh` · `powershell`(`-Command` 와 그 약어 `-c` · `-Com` — 위치를 가리지 않는다 · 위치 인자 · `-File` 뒤 위치 인자는 보지 않는다) · `cmd /c`(붙여 쓴 `/cgit` 포함) · `Invoke-Expression` 의 인자, `$( … )` · `@( … )` · `<( … )` · 백틱 치환의 안(큰따옴표 안 · 대입 오른쪽 · 중첩 · 따옴표 없는 heredoc 본문), PowerShell 의 `&git` · `&{ … }` · `{&"…\git.exe" …}` · `$x = git …` · `$x += git …`(`-=` · `??=` 등 포함) · `[void](git …)`, 따옴표 없는 백슬래시 경로(`C:\Git\cmd\git.exe` — PowerShell 도구 · 셸을 모를 때)다. 셸 낱말의 인자는 shlex 가 자른 그대로 모은다(따옴표 인자 `"& { git push }"` 가 잘리지 않는다).
+  - 치환은 셸이 펼치지 않는 자리에서는 펼치지 않는다: 작은따옴표 안 · `#` 주석 · 따옴표 붙은 heredoc(`<<'EOF'` — 따옴표 · 주석 밖의 것만 · `<<<` 는 heredoc 이 아니다) · PowerShell 작은따옴표 here-string. Bash 도구는 bash 로(`\` 가 이스케이프 · 백틱이 치환), PowerShell 도구는 PowerShell 로(백틱이 이스케이프) 읽고, 셸을 모르면 둘 다로 읽는다. 따옴표 · 괄호 짝이 맞지 않으면 따옴표를 무시하고 한 번 더 펼친다(닫히는 쪽).
+  - PowerShell 위치 인자 후보가 8개를 넘으면 펼쳐 보지 않고 거부한다. 같은 명령 · 깊이 · 셸의 판정은 한 번만 한다(시간 초과로 열리지 않게).
+  - 리다이렉션(`2>/dev/null` · `2>&1` · `&>f` · `> f`)은 git 의 인자로 보지 않는다. 그래서 `git tag 2>/dev/null` · `git branch 2>&1` 은 목록 보기다. `git config <이름>`(이름 하나뿐)과 `git config get` · `list` 는 값 읽기다. 빈 값(`''`) · `--` 뒤 값 · `edit` · `set` · `unset` 하위 명령은 쓰기다. 0.2.x 는 위의 읽기 셋을 거부했다.
+  - 앞말 뒤의 git 도 머리로 본다: bash 대입(`GIT_EDITOR=true git …`) · 셸 낱말(`if` · `then` · `do` · `else` · `while` · `!`) · 감싸는 명령(`sudo` · `env` · `timeout` · `xargs` · `nohup` · `nice` · `stdbuf` · `command` · `exec` · `time`) · `find -exec` · `-execdir` · `-ok`. 감싸는 명령 뒤에서는 옵션 꼴을 가리지 않고 같은 명령 안의 git 을 모두 머리로 본다. 그래서 `xargs echo git push` 처럼 git 을 글자로 넘기는 명령도 거부된다(닫히는 쪽). PowerShell 대입의 `=` 도 그렇다(`echo a = git push`).
+  - 셸 낱말 · 치환이 16겹 넘게 중첩되면 펼쳐 보지 않고 거부한다.
+  - 보지 않는 것: `python -c` 같은 스크립트 인자 · 스크립트 파일 · `-EncodedCommand` · 변수 · 별칭 · 함수에 담은 명령(`$c = 'git'; & $c push`) · `Start-Process git` · `env -S "git push"` · 붙여 쓴 `iex("git push")` 다. 이렇게 부르면 지나간다.
+  - 여러 줄 명령은 명령 전체와 함께 줄마다 본다. 그래서 heredoc · here-string · 따옴표 안 여러 줄 글의 줄이 git 쓰기로 시작하면 거부될 수 있다(닫히는 쪽으로 틀린다). 그런 글은 Write 도구로 쓴다.
 - `.cld/config.toml` 이 깨지면 하네스 명령은 멈추고(exit 2), git 가드는 기본 규칙(`git_write = true` · `extra_deny` 없음)으로 돈다. 세션 시작 훅이 그 오류를 알린다. UTF-8 이 아닌 파일(Windows PowerShell 5.1 의 `Set-Content` · `Out-File` 기본값)과 `git_write` 의 참 · 거짓이 아닌 값(`""` · `0`) · 목록 키의 문자열 · 꼴이 틀린 게이트 칸도 깨진 설정이다. 깨진 설정에서는 `extra_deny` 가 돌지 않는다.
 - 문서 셋이 여럿이면 세션 시작 훅은 활성 셋을 모두 보이고 4,000자에서 자른다. 멈출 때 훅은 활성 셋의 인수인계 가운데 하나라도 바뀌었으면 알리지 않는다. 저장소 밖 인수인계는 git 이 보지 못하므로 mtime 으로 본다(바뀐 코드 파일 가운데 가장 이른 mtime 보다 뒤면 고쳤다).
-- 훅은 `python` 을 부른다. PATH 에 Python 3.11+ 가 없으면 훅이 실패하고(막지 않는 오류) 가드가 열린다. Windows 에서 훅은 Git Bash 로 돈다.
+- 훅은 `python` 을 부른다. PATH 에 Python 3.11+ 가 없으면 훅이 실패하고(막지 않는 오류) 가드가 열린다. Windows 에서 훅은 Git Bash 가 있으면 Git Bash 로, 없으면 PowerShell 로 돈다. PowerShell 에서 `${CLAUDE_PLUGIN_ROOT}` · `$CLAUDE_PROJECT_DIR` 이 어떻게 풀리는지는 확인하지 않았다(Git Bash 를 쓴다).
+- PreCompact 훅이 exit 2 를 내면 Claude Code 는 압축을 막는다. 0.2.x 하네스는 `hook pre-compact` 를 모르는 인자로 보고 exit 2 다(`--upgrade-copies` 만 돌린 복사 설치 · 하네스를 0.2.x 로 되돌린 경우). 그래서 PreCompact 훅 명령만 끝에 `; exit 0` 을 붙여 늘 exit 0 이다(bash · sh · PowerShell 모두 · `|| true` 는 Windows PowerShell 5.1 에서 구문 오류다). 그 경우 지시는 나오지 않는다. 하네스를 함께 올린다.
 - `gates run --out` 은 저장소 밖에 둔다. 안에 두면 로그가 작업 트리를 더럽혀 다음 실행의 `dirty` 가 참이 된다. `--tree` 의 `needs_git` 게이트는 저장소의 `.git`(인덱스 · ref)을 함께 쓴다. 그런 게이트는 git 을 읽기만 한다(`rev-parse` · `log` · `describe`). `--overlay` 는 참조 없는 git 객체를 `.git/objects` 에 남긴다(gc 가 치운다). 저장소의 인덱스와 작업 트리는 건드리지 않는다. 설정 루트가 git 최상위의 하위 폴더면 `needs_git` 의 `GIT_WORK_TREE`(그 폴더만 푼 트리)가 저장소 최상위와 맞지 않는다. 그런 저장소의 `needs_git` 게이트는 `rev-parse HEAD` 처럼 작업 트리를 보지 않는 명령만 쓴다.
 - 하네스는 문서 형식의 약속에 기댄다. 형식을 바꾸면 `templates/` 와 `harness/cldlib/` 의 읽는 곳(`mdtext.py` · `handover.py` · `status.py` 의 일정 · 대기 표 · `ledger.py` · `checks.py` 의 절 찾기)을 함께 고친다.
 - 스킬 · 규칙은 한국어다.
@@ -283,3 +337,5 @@ claude plugin validate .claude-plugin/plugin.json
 ```
 
 구조: `.claude-plugin/`(매니페스트) · `skills/` · `agents/` · `hooks/` · `rules/`(init 이 복사) · `templates/`(init 이 복사) · `harness/`(`cld.py` + `cldlib/`) · `scripts/install.py` · `tests/`.
+
+판은 다섯 곳에 적는다: `VERSION` · `CHANGELOG.md` 의 첫 판 절 · `.claude-plugin/plugin.json` · `.claude-plugin/marketplace.json` 의 `version` · `harness/cldlib/__init__.py` 의 `__version__`. 판을 끊을 때 다섯 곳을 함께 올린다(시험 `test_version_five_places_agree` 가 대 본다). `[Unreleased]` 의 글은 `## [<판>] - <날짜>` 절로 옮기고 빈 `## [Unreleased]` 를 위에 남긴다. 태그는 출하 직전 독립 검증을 통과한 뒤 사용자가 단다.

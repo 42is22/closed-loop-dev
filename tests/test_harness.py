@@ -261,11 +261,101 @@ class TestGitGuard(unittest.TestCase):
              "echo hi\ngit status", "git log -n 1 \\\n  --oneline", "cat > a.md <<'EOF'\nuse git commit later\nEOF",
              "echo \"line1\nsee git push docs\""]
 
+    # T-05(0.3.0): 앞말 뒤의 git · 알려진 우회 꼴 — V1 보고서 · S1 끝 보고
+    DENY_T05 = ["GIT_EDITOR=true git rebase --continue", "env A=B git push", "env -i git push", "if true; then git push; fi",
+                "for f in a; do git commit -m $f; done", "timeout 10 git push", "timeout -s KILL 5 git push",
+                "ls | xargs git checkout --", "nohup git push &", "! git push", "nice -n 5 git commit -m x", "sudo -u git git push",
+                "&{ git push }", "&git push", "@(git push)", "$x = git push", "$x=git push", "$r=(git commit -m x)",
+                "C:\\Git\\cmd\\git.exe push", "& C:\\Git\\cmd\\git.exe commit -m x",
+                "\"$(git push)\"", "echo \"$(git commit -m x)\"", "x=$(git push)", "x=`git push`", "echo `git commit -am x`",
+                "echo \"use `git push` later\"", "echo $(echo $(git push))", "x=$(echo a; git push origin main)",
+                "powershell \"git push\"", "powershell -NoProfile \"git push\"", "powershell -ExecutionPolicy Bypass \"git push\"",
+                "pwsh -Com \"git push\"", "powershell -co \"git reset --hard\"", "powershell /c git push",
+                "find . -name x -exec git checkout -- {} \\;", "find . -execdir git checkout -- {} +",
+                "$(" * 500 + "git push" + ")" * 500]
+    ALLOW_T05 = ["echo $(git status)", "x=$(git rev-parse HEAD)", "echo `git log -n 1`", "powershell -File x.ps1",
+                 "timeout 10 git status", "xargs git log", "env A=B git diff", "GIT_PAGER=cat git log", "nohup python x.py &",
+                 "if true; then git status; fi", "echo then git push", "Write-Output \"$(Get-Date)\"", "$x = git rev-parse HEAD",
+                 "find . -name '*.py' -exec grep -l git {} \\;", "echo 'a = b'", "powershell -c \"git status\"",
+                 "git log --format='%H %s' -n 3", "Get-Content f | Select-String 'git push'", "@(" * 10 + "git status" + ")" * 10]
+
     def test_matrix(self):
         for c in self.DENY:
             self.assertIsNotNone(hooks.git_write_reason(c), c)
         for c in self.ALLOW:
             self.assertIsNone(hooks.git_write_reason(c), c)
+
+    # S5 검토 워크플로가 찾은 꼴 — 🔴 퇴행 둘(따옴표 인자의 & · 값 매개변수 뒤 -Command) · 남은 우회 · 새 거짓 거부
+    DENY_REVIEW = ["powershell -Command \"& { git push }\"",
+                   "powershell -ExecutionPolicy Bypass -WindowStyle Hidden -Command \"git push\"",
+                   "powershell -ExecutionPolicy Bypass -WindowStyle Hidden \"git push\"", "powershell -File x.ps1 -Command \"git push\"",
+                   "bash -c \"( cd x && git push )\"", "bash -c \"{ git push; }\"", "pwsh -Command \"(git push)\"", "iex (\"git push\")",
+                   "cmd /cgit push", "cmd /C\"git push\"", "bash -c -- \"git push\"", "$x += git push", "[void](git push)",
+                   "diff <(git push) x", "cat <<EOF\nx $(git push)\nEOF", "git config user.name x", "git config --unset user.name",
+                   "LC_ALL=C git config --global core.x y", "git tag v1 > /dev/null", "git tag v1 2>&1"]
+    ALLOW_REVIEW = ["echo 'run `git push` later'", "grep -n '$(git push)' f", "cat > n.md <<'EOF'\nrun `git push` later\nEOF",
+                    "GIT_OPTIONAL_LOCKS=0 git tag 2>/dev/null | head -40", "GIT_PAGER=cat git branch 2>&1",
+                    "LC_ALL=C git config user.email", "echo \"$(git config user.email)\"", "email=$(git config user.email)",
+                    "timeout 5 git tag > tags.txt", "git config --global user.name", "python -c 'print(\"$(git push)\")'"]
+    # bash 의 \" 는 따옴표 안 글자다 — Bash 도구에서는 \ 를 글자로 본 판을 보지 않는다(셸을 모르면 본다 · 닫히는 쪽)
+    BASH_JSON = ["curl -d \"{\\\"text\\\":\\\"git commit done\\\"}\" http://x",
+                 "echo \"{\\\"tool_input\\\":{\\\"command\\\":\\\"git commit -m x\\\"}}\" | python h.py"]
+
+    # S5 재검토: 날 토큰의 & · 빈 값 · config 하위 명령 · &> · PowerShell 백틱 · <<< · 주석 속 heredoc 꼴 · 복합 대입
+    PS_GIT = "&\"C:\\Program Files\\Git\\cmd\\git.exe\""
+    DENY_REREVIEW = ["Invoke-Command {" + PS_GIT + " push}", "1 | ForEach-Object {" + PS_GIT + " commit -m x}",
+                     "Write-Output (" + PS_GIT + " push)", "git config core.hooksPath ''", "git config --global user.email \"\"",
+                     "git config edit", "git config --local edit", "git config -- core.abbrev -1", "git tag &>/dev/null v1",
+                     "git branch &>/dev/null newb", "git config &>/dev/null k v", "grep -c a <<< 'abc'\nr=\"$(git commit -m x)\"",
+                     "# use <<'EOF' style\necho \"$(git push)\"", "echo \"cat <<'EOF'\"\nx=\"$(git push)\"",
+                     "$x+=git push", "$x -= git push", "$x ??= git push"]
+    PS_BACKTICK = ["Write-Output \"Result:`n$(git push)\"", "Write-Output \"a`tb\"; $r = \"$(git push)\"", "$m = \"`n$(git push)\"",
+                   "Write-Host \"`$x $(git push)\""]
+    ALLOW_REREVIEW = ["git config --get-regexp k", "git config get user.name", "git config list", "git config k 2>&1"]
+
+    def test_s5_rereview_forms(self):
+        for c in self.DENY_REREVIEW:
+            self.assertIsNotNone(hooks.git_write_reason(c), c)
+        for c in self.PS_BACKTICK:                                         # PowerShell 의 ` 는 이스케이프다
+            self.assertIsNotNone(hooks.git_write_reason(c, shell="ps"), c)
+            self.assertIsNotNone(hooks.git_write_reason(c), c)
+        for c in self.ALLOW_REREVIEW:
+            self.assertIsNone(hooks.git_write_reason(c), c)
+        # 짝이 맞지 않으면 따옴표를 무시하고 한 번 더 펼친다(작은따옴표가 뒤를 다 삼키는 꼴)
+        self.assertIn("git push", hooks._substitutions("echo don't $(git push)", "bash"))
+        import time
+        for deep in ("powershell " + "-X 1 " * 2000 + "-Command \"git push\"",                   # 위치 후보가 제곱으로 늘던 꼴
+                     "echo \"$(git push)\"; " + "cmd /c " * 16 + "git status" + " x" * 40 + " \\"):  # \ 판이 깊이마다 갑절이던 꼴
+            t0 = time.monotonic()
+            self.assertIsNotNone(hooks.git_write_reason(deep))
+            self.assertLess(time.monotonic() - t0, 2.0)
+
+    def test_s5_review_forms(self):
+        for c in self.DENY_REVIEW:
+            self.assertIsNotNone(hooks.git_write_reason(c), c)
+        for c in self.ALLOW_REVIEW:
+            self.assertIsNone(hooks.git_write_reason(c), c)
+        for c in self.BASH_JSON:
+            self.assertIsNone(hooks.git_write_reason(c, shell="bash"), c)
+            self.assertIsNotNone(hooks.git_write_reason(c), c)
+        self.assertIsNotNone(hooks.git_write_reason("C:\\Git\\cmd\\git.exe push", shell="ps"))
+
+    def test_t05_prefixes_and_known_bypasses(self):
+        for c in self.DENY_T05:
+            self.assertIsNotNone(hooks.git_write_reason(c), c)
+        for c in self.ALLOW_T05:
+            self.assertIsNone(hooks.git_write_reason(c), c)
+        # 셸 낱말 · 치환이 16겹 넘게 중첩되면 펼쳐 보지 못한다 — RecursionError · 시간 초과로 열지 않고 거부한다(닫히는 쪽)
+        for inner in ("git push", "git status"):
+            reason = hooks.git_write_reason("bash -c " * 400 + inner)
+            self.assertIsNotNone(reason, inner)
+        for deep in ("bash -c " * 400 + "git status", "@(" * 300 + "git status" + ")" * 300):
+            self.assertIn("중첩", hooks.git_write_reason(deep))
+        import time
+        for deep in ("echo \"" + "$(" * 12000 + "git push" + ")" * 12000 + "\"", "$(" * 20000 + ")" * 20000):
+            t0 = time.monotonic()                                               # S5 검토: 치환 펼침이 10초(훅 시간 초과)를 넘던 꼴
+            self.assertIsNotNone(hooks.git_write_reason(deep))
+            self.assertLess(time.monotonic() - t0, 8.0)
 
 
 class TestHooks(InitedRepo):
@@ -392,6 +482,47 @@ class TestHooks(InitedRepo):
     def test_bad_stdin_does_not_block(self):
         r = _run(["hook", "pre-bash"], self.tmp, "not json")
         self.assertEqual(r.returncode, 0)
+
+    def test_non_ascii_cwd_stdin_is_utf8(self):
+        """S5 검토 🔴(0.1.0 부터): Claude Code 는 사건 JSON 을 UTF-8 로 쓴다. 로캘 코드 페이지로 읽으면 비 ASCII cwd 가 깨져
+        설정을 못 찾고 가드가 조용히 열린다. PYTHONIOENCODING 을 로캘 꼴로 두고 비 ASCII 폴더에서 본다."""
+        base = tempfile.mkdtemp(prefix="cld_한글_")
+        try:
+            repo = os.path.join(base, "작업 폴더")
+            os.makedirs(repo)
+            initcmd.run(repo, "한글", slug="ko", date="2026-12-08")
+            for enc in ("cp949", "latin-1"):
+                for tool in ("Bash", "PowerShell"):
+                    ev = {"cwd": repo, "tool_name": tool, "tool_input": {"command": "git push origin main"}}
+                    r = subprocess.run([sys.executable, CLD, "hook", "pre-bash"], cwd=os.path.dirname(base),
+                                       input=json.dumps(ev, ensure_ascii=False).encode("utf-8"), capture_output=True,
+                                       env=dict(os.environ, PYTHONIOENCODING=f"{enc}:surrogateescape"), timeout=120)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(json.loads(r.stdout.decode("utf-8"))["hookSpecificOutput"]["permissionDecision"], "deny", (enc, tool))
+                r = subprocess.run([sys.executable, CLD, "hook", "pre-compact"], cwd=os.path.dirname(base),
+                                   input=json.dumps({"cwd": repo}, ensure_ascii=False).encode("utf-8"), capture_output=True,
+                                   env=dict(os.environ, PYTHONIOENCODING=f"{enc}:surrogateescape"), timeout=120)
+                self.assertIn("압축 요약", r.stdout.decode("utf-8"), enc)
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    def test_pre_compact_instructions(self):
+        """0.3.0: PreCompact 훅의 stdout(글 · JSON 아님)은 압축 요약의 지시가 된다. 설정이 있을 때만 낸다."""
+        ev = json.dumps({"cwd": self.tmp, "hook_event_name": "PreCompact", "trigger": "auto", "custom_instructions": None})
+        r = _run(["hook", "pre-compact"], self.tmp, ev)
+        self.assertEqual((r.returncode, r.stdout), (0, hooks.COMPACT_INSTRUCTIONS + "\n"), r.stderr)
+        for want in ("역할(마스터 · 디벨롭 · 검증)", "문서 셋 이름", "게이트 증거 경로", "인수인계에 아직 적지 않은 것"):
+            self.assertIn(want, r.stdout)
+        self.assertLess(len(r.stdout), 10000)                                   # Claude Code 의 훅마다 상한
+        Path(self.tmp, ".cld", "config.toml").write_bytes(b"[[[\n")             # 깨진 설정 — 지시는 설정 값을 쓰지 않는다
+        self.assertEqual(_run(["hook", "pre-compact"], self.tmp, ev).stdout, hooks.COMPACT_INSTRUCTIONS + "\n")
+        self.assertEqual(_run(["hook", "pre-compact"], self.tmp, "not json").returncode, 0)
+        empty = tempfile.mkdtemp(prefix="cld_empty_")
+        try:
+            r = _run(["hook", "pre-compact"], empty, json.dumps({"cwd": empty}))
+            self.assertEqual((r.returncode, r.stdout), (0, ""))
+        finally:
+            shutil.rmtree(empty, ignore_errors=True)
 
 
 class TestGates(InitedRepo):
@@ -1721,7 +1852,9 @@ class TestCopies(unittest.TestCase):
         def state(pre: object, start: object = "startup|resume|clear|compact|fork", extra: dict = None) -> tuple[bool, str]:
             ev = {"PreToolUse": [{"hooks": [{"type": "command", "command": cmd + "pre-bash"}]}],
                   "SessionStart": [{"matcher": start, "hooks": [{"type": "command", "command": cmd + "session-start"}]}],
-                  "Stop": [{"hooks": [{"type": "command", "command": cmd + "stop"}]}]}
+                  "Stop": [{"hooks": [{"type": "command", "command": cmd + "stop"}]}],
+                  # 0.3.0: 다 갖춘 cld 훅에 PreCompact 가 든다(사용자 승인 2026-12-07 — 없으면 merge_hooks 가 더해 «이미 있음» 이 아니다)
+                  "PreCompact": [{"hooks": [{"type": "command", "command": cmd + "pre-compact"}]}]}
             if pre is not None:
                 ev["PreToolUse"][0]["matcher"] = pre
             Path(self.tmp, ".claude", "settings.json").write_text(json.dumps({"hooks": ev, **(extra or {})}), encoding="utf-8")
@@ -1807,6 +1940,46 @@ class TestManifests(unittest.TestCase):
         self.assertIn("fork", hooks_json["SessionStart"][0]["matcher"].split("|"))
         head = Path(ROOT, "skills", "cld-init", "SKILL.md").read_text(encoding="utf-8").split("\n---\n", 1)[0]
         self.assertIn("disable-model-invocation: true", head)           # 저장소에 파일을 까는 스킬은 사용자만 부른다
+
+    def test_pre_compact_in_plugin_and_copy_install(self):
+        """0.3.0: PreCompact 는 matcher 없이(manual · auto 모두) 하네스를 부른다. 복사 설치 · 갱신이 빠진 사건으로 더한다."""
+        pc = json.loads(Path(ROOT, "hooks", "hooks.json").read_text(encoding="utf-8"))["hooks"]["PreCompact"]
+        self.assertEqual(len(pc), 1)
+        self.assertNotIn("matcher", pc[0])
+        cmd = pc[0]["hooks"][0]["command"]
+        # PreCompact 의 exit 2 는 압축을 막는다. 0.2.x 하네스는 «pre-compact» 를 모르는 인자로 보고 exit 2 다
+        # (--upgrade-copies 만 돌린 사본 · 하네스 롤백). 그래서 셸 꼬리로 늘 exit 0 이다. Git Bash 가 없는 Windows 는
+        # 훅을 PowerShell 로 돌린다 — 5.1 에서 «|| true» 는 구문 오류라 «; exit 0» 을 쓴다(S5 검토)
+        self.assertTrue(cmd.endswith("harness/cld.py\" hook pre-compact; exit 0"), cmd)
+        fake = tempfile.mkdtemp(prefix="cld_oldharness_")
+        try:
+            os.makedirs(os.path.join(fake, "harness"))
+            Path(fake, "harness", "cld.py").write_text("import sys\nprint('지시')\nsys.exit(2)\n", encoding="utf-8")
+            line = cmd.replace("python", Path(sys.executable).as_posix(), 1).replace("${CLAUDE_PLUGIN_ROOT}", Path(fake).as_posix())
+            shells = [["bash", "-c"], ["sh", "-c"]] + ([["powershell", "-NoProfile", "-Command"]] if os.name == "nt" else [])
+            for sh in (s for s in shells if shutil.which(s[0])):
+                r = subprocess.run([*sh, line], capture_output=True, timeout=60)
+                self.assertEqual(r.returncode, 0, (sh, r.stderr))
+                self.assertIn("지시".encode("utf-8"), r.stdout, sh)                 # stdout 은 그대로 남는다
+                r = subprocess.run([*sh, line.replace("; exit 0", "")], capture_output=True, timeout=60)
+                self.assertNotEqual(r.returncode, 0, sh)                       # 음성 대조 — 꼬리가 없으면 0 이 아니다(bash · sh 는 2 = 압축을 막는다)
+        finally:
+            shutil.rmtree(fake, ignore_errors=True)
+        tmp = tempfile.mkdtemp(prefix="cld_install_")
+        try:
+            self.assertEqual(_install(tmp).returncode, 0)
+            settings = Path(tmp, ".claude", "settings.json")
+            s = json.loads(settings.read_text(encoding="utf-8"))
+            self.assertIn("$CLAUDE_PROJECT_DIR/.cld/harness/cld.py\" hook pre-compact", s["hooks"]["PreCompact"][0]["hooks"][0]["command"])
+            del s["hooks"]["PreCompact"]                                    # 0.2.2 복사 설치가 남긴 꼴
+            settings.write_text(json.dumps(s), encoding="utf-8")
+            r = _run(["init", "--target", tmp, "--upgrade-copies"], tmp)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("훅 1개 더함", r.stdout)
+            self.assertEqual(len(json.loads(settings.read_text(encoding="utf-8"))["hooks"]["PreCompact"]), 1)
+            self.assertIn("훅 이미 있음", _run(["init", "--target", tmp, "--upgrade-copies"], tmp).stdout)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 class TestRepoInvariants(unittest.TestCase):
@@ -2005,6 +2178,130 @@ class TestCheck(_S4Repo):
         self.assertEqual(self.check()[1][3], ["✗"])                              # 그 저장소의 HEAD 와 같다
         self.edit(ext, "| 1 | 대기 |", "| 1 | 진행 |")
         self.assertEqual(self.check()[1][3], ["✓"])
+
+
+class TestDecisionsKey(InitedRepo):
+    """0.3.0 `[docs] decisions` · `[docsets.<이름>] decisions`: 결정 기록 자리. 비면 마스터 플랜 안의 결정 절이다. status 긴 꼴이 보인다."""
+
+    def test_default_override_and_bad_type(self):
+        cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        good = Path(cfgp).read_text(encoding="utf-8")
+        self.assertEqual(self.cfg().decisions, "")
+        self.assertIn("결정 기록 마스터 플랜 안의 «결정 기록» 절", _run(["status"], self.tmp).stdout)
+        self.assertNotIn("결정 기록", json.loads(_run(["hook", "session-start"], self.tmp, json.dumps({"cwd": self.tmp})).stdout)
+                         ["hookSpecificOutput"]["additionalContext"])          # 짧은 꼴(세션 시작 문맥)에는 경로를 넣지 않는다(S2)
+        cfg = self.cfg()
+        extra = (f'\n[docsets.second]\nmaster_plan = "{cfg.master_plan}"\nsession_prompts = "{cfg.session_prompts}"\n'
+                 f'handover = "{cfg.handover}"\ndecisions = "docs/ADR.md"\n')
+        _w(cfgp, good.replace('changelog = "', 'decisions = "docs/DEC.md"\nchangelog = "', 1) + extra)
+        cfg = self.cfg()
+        self.assertEqual(cfg.notes, ())                                          # 모르는 키 ℹ 가 없다
+        self.assertEqual([(d.name, d.decisions) for d in cfg.docsets], [("main", "docs/DEC.md"), ("second", "docs/ADR.md")])
+        self.assertEqual(cfg.using(cfg.docset("second")).decisions, "docs/ADR.md")
+        out = _run(["status"], self.tmp).stdout
+        self.assertIn("결정 기록 docs/DEC.md", out)
+        self.assertIn("결정 기록 docs/ADR.md", out)
+        _w(cfgp, good + extra.replace('decisions = "docs/ADR.md"', ""))       # 셋은 [docs] decisions 를 물려받지 않는다
+        self.assertEqual(self.cfg().docset("second").decisions, "")
+        for bad in ('decisions = 1\n', 'decisions = ["a"]\n'):
+            _w(cfgp, good.replace('changelog = "', bad + 'changelog = "', 1))
+            with self.assertRaises(config.ConfigError):
+                self.cfg()
+            _w(cfgp, good + extra.replace('decisions = "docs/ADR.md"', bad.strip()))
+            with self.assertRaises(config.ConfigError):
+                self.cfg()
+
+
+class TestReleaseCutT17(_S4Repo):
+    """T-17(0.3.0): 판을 끊는 커밋은 [Unreleased] 의 글을 새 판 절로 옮긴다. 옮긴 글은 빼고 이번 변경이 더한 글만 센다(사용자 결정 2026-12-07)."""
+
+    OWN = "\n이번 변경이 새로 쓴 글이다.\n"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.append(self.cl, "\n### 앞 단계\n\n- 앞 단계가 쌓은 글 하나\n- 앞 단계가 쌓은 글 둘\n"
+                             "\n## [0.1.0] - 2026-01-01\n\n- 옛 판 글\n")          # HEAD 에 옛 판 절도 있다(S5 검토 — 살아남던 돌연변이)
+        self.commit("unreleased")
+        self.committed = Path(self.cl).read_text(encoding="utf-8")
+
+    def cut(self, own: str, keep_unreleased: bool = True, moved: bool = True) -> None:
+        head, body = self.committed.split("## [Unreleased]\n", 1)
+        _w(self.cl, head + ("## [Unreleased]\n\n" if keep_unreleased else "") + "## [0.2.0] - 2026-12-07\n" + own + (body if moved else ""))
+
+    def marks(self) -> tuple[dict[int, list[str]], str]:
+        r = _run(["check"], self.tmp)
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        return _marks(r.stdout), r.stdout
+
+    def line(self, out: str, no: int) -> str:
+        return next(l for l in out.splitlines() if l.startswith(f"  {no} "))
+
+    def test_cut_with_own_text_passes_and_counts_only_new_text(self):
+        for keep in (True, False):                                     # 빈 [Unreleased] 를 두든 지우든
+            self.cut(self.OWN, keep_unreleased=keep)
+            m, out = self.marks()
+            self.assertEqual(m[4], ["✓"], out)
+            self.assertIn("새 판 절 [0.2.0] 에 더한 글", self.line(out, 4))
+            self.assertIn("옮긴 글은 세지 않았다", self.line(out, 4))
+            self.assertIn(f"CHANGELOG +{len(self.OWN.strip())}자", self.line(out, 7))   # 옮긴 글은 7 도 세지 않는다
+
+    def test_move_only_delete_only_and_empty_release_fail(self):
+        self.cut("")                                                   # 옮기기만 했다
+        m, out = self.marks()
+        self.assertEqual(m[4], ["✗"], out)
+        self.assertIn("옮기기만", self.line(out, 4))
+        self.cut("", moved=False)                                      # 새 판 절이 비었다(앞 글은 지웠다)
+        m, out = self.marks()
+        self.assertEqual(m[4], ["✗"], out)
+        self.assertIn("새 판 절 [0.2.0] 이 비었다", self.line(out, 4))
+        text = self.committed
+        _w(self.cl, text[:text.index("## [Unreleased]")] + "## [Unreleased]\n")   # [Unreleased] 를 지우기만 했다(그대로 ✗)
+        m, out = self.marks()
+        self.assertEqual(m[4], ["✗"], out)
+        self.assertIn("지우기만 했다", self.line(out, 4))
+        _w(self.cl, text[:text.index("## [Unreleased]")])                           # 절도 판도 없다
+        self.assertIn("## [Unreleased] 절이 없다", self.line(self.marks()[1], 4))
+
+    def test_reorder_rename_bracket_and_bom(self):
+        """S5 검토: 옮기며 순서를 바꿔도 · 판 절 이름만 바꿔도 더한 글이 아니다. 버전이 아닌 대괄호 머리 · BOM 은 판 절이 아니다."""
+        one, two = "- 앞 단계가 쌓은 글 하나\n", "- 앞 단계가 쌓은 글 둘\n"
+        swapped = self.committed.replace(one + two, two + one, 1)
+        head, body = swapped.split("## [Unreleased]\n", 1)
+        _w(self.cl, head + "## [Unreleased]\n\n## [0.2.0] - 2026-12-07\n" + self.OWN + body)    # 순서 바꿈 + 새 글
+        m, out = self.marks()
+        self.assertEqual(m[4], ["✓"], out)
+        self.assertIn(f"CHANGELOG +{len(self.OWN.strip())}자", self.line(out, 7))
+        _w(self.cl, head + "## [Unreleased]\n\n## [0.2.0] - 2026-12-07\n" + body)               # 순서 바꿈만
+        self.assertEqual(self.marks()[0][4], ["✗"])
+        _w(self.cl, head + "## [Unreleased]\n\n## [0.2.0] - 2026-12-07\n"                         # 옮기기만 + 옛 판 절 고침 · 링크 정의
+           + body.replace("- 옛 판 글\n", "- 옛 판 글\n- 독립 검증(2026-12-08): 🔴 0\n\n[0.2.0]: https://x/compare/v0.1.0...v0.2.0\n"))
+        m, out = self.marks()
+        self.assertEqual(m[4], ["✗"], out)                                                      # S5 재검토: 옛 판 절의 고침은 세지 않는다
+        _w(self.cl, head + "## [Unreleased]\n\n## [0.1.0] - 2026-12-07\n" + self.OWN + body)    # 같은 이름 절이 둘
+        m, out = self.marks()
+        self.assertEqual(m[4], ["✓"], out)
+        self.assertIn(f"CHANGELOG +{len(self.OWN.strip())}자", self.line(out, 7))
+        _w(self.cl, self.committed.replace("## [0.1.0] - 2026-01-01", "## [0.1.1] - 2026-01-02", 1))   # 옛 판 절 이름만
+        m, out = self.marks()
+        self.assertEqual(m[4], ["✗"], out)
+        self.assertIn("이름만 바꿨다", self.line(out, 4))
+        _w(self.cl, self.committed + "\n## [노트]\n\n- 버전이 아닌 대괄호 머리\n")                  # 판 절이 아니다 — S4 와 같다
+        m, out = self.marks()
+        self.assertEqual(m[4], ["✗"], out)
+        self.assertNotIn("새 판 절", self.line(out, 4))
+        bom = "﻿## [0.1.0] - 2026-01-01\n\n- 옛 판 글\n"                                    # 첫 줄이 판 머리인 BOM 문서
+        _w(self.cl, bom)
+        self.commit("bom")
+        _w(self.cl, "﻿## [Unreleased]\n\n- 새 글\n\n## [0.1.0] - 2026-01-01\n\n- 옛 판 글\n")
+        m, out = self.marks()
+        self.assertEqual(m[4], ["✓"], out)
+        self.assertNotIn("새 판 절", self.line(out, 4))                                       # HEAD 쪽도 BOM 을 뗀다
+
+    def test_ordinary_change_keeps_old_wording(self):
+        _w(self.cl, self.committed.replace("- 앞 단계가 쌓은 글 둘\n", "- 앞 단계가 쌓은 글 둘\n- 보통 변경\n", 1))
+        m, out = self.marks()
+        self.assertEqual(m[4], ["✓"], out)
+        self.assertRegex(self.line(out, 4), r"✓ CHANGELOG: \[Unreleased\] 에 더한 글 \d+자$")
 
 
 class TestEvidence(unittest.TestCase):
@@ -2279,6 +2576,19 @@ class TestPromptDocsDirty(_S4Repo):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("커밋 안 된 변경", p.stderr)
         self.assertIn(os.path.basename(self.ho), p.stderr)
+
+    def test_decisions_doc_dirty_and_doctor(self):
+        """0.3.0 `[docs] decisions` 문서도 prompt build 의 커밋 안 된 문서 경고 · doctor 의 문서 있음 점검에 든다(S5 검토)."""
+        self.edit(self.cfgp, 'changelog = "', 'decisions = "docs/DEC.md"\nchangelog = "')
+        self.assertIn("없음 docs/DEC.md", _run(["doctor"], self.tmp).stdout)
+        _w(os.path.join(self.tmp, "docs", "DEC.md"), "# 결정\n")
+        self.commit("decisions")
+        self.assertIn("네 문서 있음(결정 기록 포함)", _run(["doctor"], self.tmp).stdout)
+        self.assertNotIn("커밋 안 된 변경", _run(["prompt", "build", "P1"], self.tmp).stderr)
+        self.append(os.path.join(self.tmp, "docs", "DEC.md"), "| 2026-12-08 | 결정 |\n")
+        p = _run(["prompt", "build", "P1"], self.tmp)
+        self.assertIn("커밋 안 된 변경", p.stderr)
+        self.assertIn("docs/DEC.md", p.stderr)
 
 
 @unittest.skipUnless(shutil.which("git"), "git 이 없다")

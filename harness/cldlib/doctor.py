@@ -57,6 +57,8 @@ def _docs_rows(cfg: Config) -> list[Row]:
     rows: list[Row] = []
     for ds in cfg.docsets:
         missing = [p for p in (ds.master_plan, ds.session_prompts, ds.handover) if not p or not os.path.isfile(cfg.path(p))]
+        if ds.decisions and not os.path.isfile(cfg.path(ds.decisions)):   # 결정 기록 문서(0.3.0 · 비면 마스터 플랜 안)
+            missing.append(ds.decisions)
         unread: list[str] = []
         note = ""
         if ds.handover and os.path.isfile(cfg.path(ds.handover)):
@@ -67,7 +69,7 @@ def _docs_rows(cfg: Config) -> list[Row]:
                 note = f" · 인수인계를 읽지 못했다: {e}"
         tag = ("기본" if ds.default else "") + ("" if ds.active else (" · " if ds.default else "") + "비활성")
         name = f"문서 셋 {ds.name}" + (f"({tag})" if tag else "")
-        detail = (f"없는 문서 {len(missing)}" if missing else "세 문서 있음") + f" · 못 읽는 머리 {len(unread)}" + note
+        detail = (f"없는 문서 {len(missing)}" if missing else ("네 문서 있음(결정 기록 포함)" if ds.decisions else "세 문서 있음")) + f" · 못 읽는 머리 {len(unread)}" + note
         items = tuple(f"없음 {p or '(설정 없음)'}" for p in missing) + tuple(f"못 읽는 머리 «{h[:60]}»" for h in unread[:3])
         rows.append(Row(name, WARN if (missing or unread or note) else OK, detail, items))
     return rows

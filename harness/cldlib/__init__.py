@@ -11,10 +11,13 @@
     gates    — 설정의 게이트 실행 · 요약
     tree     — 커밋을 깨끗한 트리로 풀기
     verify   — 검증 범위(커밋 · 바뀐 파일 · 관점 제안)
-    hooks    — Claude Code 훅 진입점(세션 시작 · git 가드 · 멈출 때 알림)
+    hooks    — Claude Code 훅 진입점(세션 시작 · git 가드 · 멈출 때 알림 · 압축 지시)
     initcmd  — 대상 저장소에 틀 깔기
     copies   — 복사본(스킬 · 에이전트 · 규칙 · 훅 설정 · 하네스 사본) 대조 · 갱신
     doctor   — 설치 진단(읽기만)
+    evidence — 게이트 증거(summary.json) 읽기 · 판정
+    ledger   — 검증 장부 읽기 · 줄 붙이기
+    checks   — 끝내기 · 출하 점검(check · ship check · 읽기만)
 """
 
-__version__ = "0.2.2"
+__version__ = "0.3.0"

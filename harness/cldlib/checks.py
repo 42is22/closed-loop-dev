@@ -5,9 +5,10 @@
 
 ``check``(디벨롭 세션이 끝낼 때 · 계획 §S4):
     1 인수인계 항목이 ``handover check`` 를 통과한다(판정 줄은 2 가 본다)  2 «다음 사람에게» 에 판정 줄이 있다
-    3 마스터 플랜의 그 Phase 행 상태 칸이 HEAD 판과 다르다  4 CHANGELOG ``[Unreleased]`` 가 HEAD 판과 다르다
+    3 마스터 플랜의 그 Phase 행 상태 칸이 HEAD 판과 다르다  4 CHANGELOG 에 이번 변경이 더한 글이 있다(``[Unreleased]`` ·
+      판을 끊었으면 새 판 절도 — 옮긴 글은 세지 않는다 · T-17)
     5 게이트 증거가 지금의 작업 트리의 것이고 전부 PASS 다(``evidence.worktree_problem``)
-    6 판정 기준(시험 · 게이트 정의 · 완료 기준)을 건드렸으면 ⚠  7 인수인계 항목 · 이번 변경이 [Unreleased] 에 더한 글이 크면 ⚠
+    6 판정 기준(시험 · 게이트 정의 · 완료 기준)을 건드렸으면 ⚠  7 인수인계 항목 · 이번 변경이 CHANGELOG 에 더한 글(4 와 같은 수)이 크면 ⚠
 ``ship check``(출하 직전):
     1 판 파일  2 CHANGELOG 의 ``## [<version>]``  3 작업 트리가 깨끗하다  4 장부 마지막 검증 뒤 미검증 코드 커밋이 없다
     5 HEAD 커밋의 증거 · 전부 돈 실행 · 전부 PASS  6 태그(없으면 ℹ 와 명령 — 태그는 사용자가 단다)
@@ -22,6 +23,7 @@ import fnmatch
 import os
 import re
 import tomllib
+from collections import Counter
 from dataclasses import dataclass
 from typing import Optional
 
@@ -31,6 +33,7 @@ from .status import PhaseRow, phase_rows
 
 OK, FAIL, WARN, INFO = "✓", "✗", "⚠", "ℹ"
 UNRELEASED_RE = re.compile(r"^##\s*\[Unreleased\]", re.IGNORECASE)
+RELEASE_RE = re.compile(r"^##\s+\[(v?\d[^\]]*)\]")    # 판 절 머리(``## [0.3.0] - 2026-12-07``) — T-17. 숫자로 시작하는 이름만
 CRITERIA_TITLE = "완료 기준"      # 마스터 플랜의 완료 기준 절(``_criteria``)
 CRITERIA_EXACT_RE = re.compile(r"(?:[\d.]+\s*)?완료\s*기준")   # 번호를 뗀 제목이 «완료 기준» 인 머리(«0.2 완료 기준»)
 CRITERIA_MSG = "판정 기준을 건드렸다. 판정 줄을 «지금 필요»로 할지 검토한다"
@@ -80,7 +83,7 @@ def _at_head(path: str) -> tuple[Optional[str], str]:
     if raw is None:
         return None, f"HEAD 판과 대 보지 못했다(HEAD 에 {os.path.basename(path)} 가 없다 — 새 문서 · 추적 안 함)"
     try:
-        return raw.decode("utf-8").replace("\r\n", "\n"), ""
+        return raw.decode("utf-8").replace("\r\n", "\n").lstrip("﻿"), ""   # 지금 판(_text)처럼 BOM 을 뗀다
     except UnicodeDecodeError:
         return None, f"HEAD 판과 대 보지 못했다(HEAD 판 {os.path.basename(path)} 가 UTF-8 이 아니다)"
 
@@ -109,6 +112,66 @@ def _section(text: str, is_head) -> Optional[list[str]]:
 def unreleased(text: str) -> Optional[list[str]]:
     """CHANGELOG 의 ``## [Unreleased]`` 절 본문 줄. 절이 없으면 None."""
     return _section(text, lambda lv, t: lv == 2 and bool(UNRELEASED_RE.match("## " + t)))
+
+
+def _release_names(text: str) -> list[str]:
+    """CHANGELOG 의 판 절 이름(``## [0.3.0] - …`` 의 ``0.3.0`` · ``[Unreleased]`` 빼고 · 울타리 밖 머리만)."""
+    names: list[str] = []
+    for _i, line in mdtext.unfenced(mdtext.split_lines(text)):
+        m = RELEASE_RE.match(line)
+        if m and not UNRELEASED_RE.match(line):
+            names.append(m.group(1))
+    return names
+
+
+def _changelog_change(now: str, head: Optional[str]) -> tuple[Optional[list[str]], list[str], list[str], int]:
+    """(지금 ``[Unreleased]`` 본문 · HEAD 판보다 늘어난 판 절 이름 · HEAD 판 ``[Unreleased]`` 줄 · 이번 변경이 더한 글자 수).
+
+    판 절이 늘지 않은 보통 변경은 S4 그대로다 — HEAD 판 ``[Unreleased]`` 대비 줄 단위 diff 의 더한 줄.
+    판을 끊는 커밋은 ``[Unreleased]`` 의 글을 새 판 절로 옮긴다(T-17). 그때는 ``[Unreleased]`` 와, 이름 수가 바뀐 판 절(새로 생긴 ·
+    이름을 바꿔 사라진 · 같은 이름이 는 절)의 글만 줄 다중 집합으로 HEAD 판과 대 본다. 그래서 옮긴 글 · 옮기며 바꾼 순서 ·
+    판 절 이름 바꿈은 더한 글이 아니고, 그대로인 옛 판 절(검증 한 줄 · 끝의 링크 정의)의 고침도 세지 않는다
+    (사용자 결정 2026-12-07 — check 7 과 같은 뜻). ``head`` 가 None(대 보지 못함)이면 판 절을 가리지 못하므로
+    ``[Unreleased]`` 만 보고 HEAD 쪽은 빈 것으로 센다.
+    """
+    sec = unreleased(now)
+    if head is None:
+        return sec, [], [], _added_chars([], _solid(sec or []))
+    old = _solid(unreleased(head) or [])
+    before, after = Counter(_release_names(head)), Counter(_release_names(now))
+    new_rel = list((after - before).elements())
+    if not new_rel:
+        return sec, [], old, _added_chars(old, _solid(sec or []))
+    moved = set(new_rel) | set((before - after).elements())     # 이름 수가 바뀐 판 절 — 옮긴 글이 들고 나는 자리
+    have = Counter(old + _solid(_changelog_body(head, moved)))
+    added = 0
+    for line in _solid(sec or []) + _solid(_changelog_body(now, moved)):
+        if have[line] > 0:
+            have[line] -= 1
+        else:
+            added += len(line)
+    return sec, new_rel, old, added
+
+
+def _changelog_body(text: str, names: set[str]) -> list[str]:
+    """이름이 ``names`` 에 든 판 절(``RELEASE_RE``)의 본문 줄을 모두 잇는다(울타리 밖 머리 기준 · 같은 이름 절도 모두)."""
+    lines = mdtext.split_lines(text)
+    heads = [(i, len(m.group(1)), line) for i, line in mdtext.unfenced(lines) if (m := mdtext.HEADING_RE.match(line))]
+    out: list[str] = []
+    for k, (i, level, line) in enumerate(heads):
+        rel = RELEASE_RE.match(line)
+        if level == 2 and rel and rel.group(1) in names:
+            end = next((j for j, lv, _l in heads[k + 1:] if lv <= 2), len(lines))
+            out += lines[i + 1:end]
+    return out
+
+
+def _release_section(text: str, name: str) -> Optional[list[str]]:
+    """``## [<name>]`` 판 절 본문 줄. 없으면 None."""
+    def is_head(level: int, title: str) -> bool:
+        m = RELEASE_RE.match("## " + title)
+        return level == 2 and m is not None and m.group(1) == name
+    return _section(text, is_head)
 
 
 def _criteria(text: str) -> Optional[list[str]]:
@@ -222,18 +285,23 @@ def _changelog(cfg: Config) -> Item:
     now, why = _text(path)
     if now is None:
         return Item(4, FAIL, t, f"CHANGELOG 를 읽지 못했다 — {why}")
-    sec = unreleased(now)
-    if sec is None:
-        return Item(4, FAIL, t, "## [Unreleased] 절이 없다 — 이 변경을 그 절에 적는다")
     head, hwhy = _at_head(path)
+    sec, new_rel, old, added = _changelog_change(now, head)
+    if sec is None and not new_rel:
+        return Item(4, FAIL, t, "## [Unreleased] 절이 없다 — 이 변경을 그 절에 적는다")
     if head is None:
-        return Item(4, INFO, t, f"[Unreleased] {sum(1 for l in sec if l.strip())}줄 — {hwhy}")
-    old, new = _solid(unreleased(head) or []), _solid(sec)
-    added = _added_chars(old, new)
-    if old == new or added == 0:
-        what = "HEAD 판과 같다" if old == new else "HEAD 판에 없던 글이 없다(지우기만 했다)"
-        return Item(4, FAIL, t, f"[Unreleased] 가 {what} — 이 변경(무엇 · 왜 · 운용 영향 · 롤백 · 게이트)을 적는다")
-    return Item(4, OK, t, f"[Unreleased] 에 더한 글 {added}자")
+        return Item(4, INFO, t, f"[Unreleased] {sum(1 for l in sec or [] if l.strip())}줄 — {hwhy}")
+    where = "[Unreleased]" + "".join(f" · 새 판 절 [{n}]" for n in new_rel)
+    if added == 0:
+        if new_rel and not any(_solid(_release_section(now, n) or []) for n in new_rel):
+            what = f"{where} 이 비었다"
+        elif new_rel:
+            what = f"{where} 에 HEAD 판에 없던 글이 없다(판 절로 옮기기만 했거나 이름만 바꿨다)"
+        else:
+            what = "[Unreleased] 가 " + ("HEAD 판과 같다" if old == _solid(sec or []) else "HEAD 판에 없던 글이 없다(지우기만 했다)")
+        return Item(4, FAIL, t, f"{what} — 이 변경(무엇 · 왜 · 운용 영향 · 롤백 · 게이트)을 적는다")
+    moved = " · HEAD 판에서 옮긴 글은 세지 않았다" if new_rel else ""
+    return Item(4, OK, t, f"{where} 에 더한 글 {added}자{moved}")
 
 
 def _gates(cfg: Config, gates_dir: Optional[str]) -> Item:
@@ -306,13 +374,13 @@ def _size(cfg: Config, res: Optional[handover.CheckResult]) -> Item:
             over.append(f"인수인계 머리 {res.head_chars}자 > {cfg.handover_max_head}")
     path = cfg.path(cfg.changelog)
     now, _ = _text(path)
-    sec = unreleased(now) if now is not None else None
-    if sec is not None:
+    if now is not None:
         head, _ = _at_head(path)
-        added = _added_chars(_solid(unreleased(head) or []) if head is not None else [], _solid(sec))
-        have.append(f"CHANGELOG +{added}자")
-        if added > cfg.handover_max_chars:          # 사용자 결정 2026-12-07 — 이번 변경이 더한 글 · 인수인계와 같은 상한
-            over.append(f"CHANGELOG [Unreleased] 에 더한 글 {added}자 > {cfg.handover_max_chars}")
+        sec, new_rel, _old, added = _changelog_change(now, head)      # 판 커밋이면 새 판 절에 더한 글도(T-17 · 4 와 같은 수)
+        if sec is not None or new_rel:
+            have.append(f"CHANGELOG +{added}자")
+            if added > cfg.handover_max_chars:      # 사용자 결정 2026-12-07 — 이번 변경이 더한 글 · 인수인계와 같은 상한
+                over.append(f"CHANGELOG [Unreleased] 에 더한 글 {added}자 > {cfg.handover_max_chars}")
     if over:
         return Item(7, WARN, t, " · ".join(over) + " — 조사 · 측정 · 경위는 docs/RPT 로 보낸다")
     return Item(7, OK, t, " · ".join(have) or "잴 것이 없다")

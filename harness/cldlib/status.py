@@ -314,7 +314,8 @@ def _body(cfg: Config, st: Status, short: bool) -> list[str]:
     for n in st.infos:
         out.append(f"  ℹ {n}")
     if not short:
-        out.append(f"  문서: 마스터 플랜 {cfg.master_plan} · 세션 프롬프트 {cfg.session_prompts} · 인수인계 {cfg.handover}")
+        out.append(f"  문서: 마스터 플랜 {cfg.master_plan} · 세션 프롬프트 {cfg.session_prompts} · 인수인계 {cfg.handover}"
+                   f" · 결정 기록 {cfg.decisions or '마스터 플랜 안의 «결정 기록» 절'}")
     return out
 
 
