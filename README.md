@@ -93,7 +93,7 @@ python "<closed-loop-dev>/scripts/install.py" --target <저장소> --name "<프�
 | 넣는 곳 | 무엇 |
 |---|---|
 | `.claude/skills/cld-*` · `.claude/agents/cld-*.md` | 스킬 · 에이전트(플러그인과 같은 파일) |
-| `.claude/settings.json` | 훅 넷을 합친다(있는 설정 보존 · `.cldbak` 백업 · 다시 돌려도 한 번만 · 옛 판이 깐 matcher 는 새 판으로 고친다 · 남의 훅과 한 묶음이면 cld 훅만 새 묶음으로 뗀다 · 빠진 사건의 cld 훅은 더한다 — 0.2.x 사본의 PreCompact) |
+| `.claude/settings.json` | 훅 넷을 합친다(있는 설정 보존 · `.cldbak` 백업 · 다시 돌려도 한 번만 · 옛 판이 깐 matcher 와 맨 `$CLAUDE_PROJECT_DIR` 명령은 새 판으로 고친다 · 남의 훅과 한 묶음이면 cld 훅만 새 묶음으로 뗀다 · 빠진 사건의 cld 훅은 더한다 — 0.2.x 사본의 PreCompact) |
 | `.cursor/rules/cld-*.mdc` | `--cursor` 일 때 — 규칙은 항상 적용, 스킬은 요청 시 |
 | 나머지 | A 의 `init` 과 같다 |
 
@@ -107,13 +107,13 @@ python "<새 closed-loop-dev>/harness/cld.py" init --target <저장소> --upgrad
 ```
 
 - `doctor` 는 하네스 판 · 복사본(스킬 · 에이전트) · 규칙 · 훅 matcher · 문서 셋 · Python 을 표로 낸다. 줄 끝 차이는 무시한다.
-- `--upgrade-copies` 는 원본과 다른 스킬 · 에이전트 사본만 바꾸고 `<파일>.cldbak` 을 남긴다(다른 내용의 백업이 이미 있으면 `.cldbak.2` …). 사본이 깔린 저장소면 빠진 사본 파일과 빠진 사건의 cld 훅도 더한다. 옛 판이 깐 훅 matcher 는 고치고, 사용자가 바꾼 matcher 는 두므로 손으로 고친다. 규칙은 손으로 고친 흔적이 흔하므로 `--force-rules` 를 줄 때만 바꾼다.
+- `--upgrade-copies` 는 원본과 다른 스킬 · 에이전트 사본만 바꾸고 `<파일>.cldbak` 을 남긴다(다른 내용의 백업이 이미 있으면 `.cldbak.2` …). 사본이 깔린 저장소면 빠진 사본 파일과 빠진 사건의 cld 훅도 더한다. 옛 판이 깐 훅 matcher 와 옛 맨 꼴 명령(`$CLAUDE_PROJECT_DIR`)은 고치고, 사용자가 바꾼 matcher 는 두므로 손으로 고친다. 규칙은 손으로 고친 흔적이 흔하므로 `--force-rules` 를 줄 때만 바꾼다.
 - 둘 다 도구(플러그인 · 클론)의 `harness/cld.py` 로 돈다. 대상 저장소의 `.cld/harness` 사본에는 원본(skills · agents · rules)이 없다. 대상 사본이 도구보다 새 판이면 `init --upgrade-*` 는 거부한다(낡은 도구로 내리지 않는다).
 - 설정은 자동으로 고치지 않는다. 문서 셋을 더하려면 `[docsets.<이름>]` 을 손으로 적는다(아래 «설정»).
 
 ### 0.2.x 에서 0.3.0 으로 옮기기
 
-0.3.0 의 새 명령 · 설정 키는 모두 선택이다. 키가 없으면 0.2.x 와 같게 돈다. 0.3.0 이 더한 것은 아래와 같다.
+0.3.0 의 새 명령 · 설정 키는 모두 선택이다. 키가 없으면 0.2.x 와 같게 돈다. 예외는 0.2.x 가 받아 주던 꼴 몇 가지다. 목록 키의 문자열 · `git_write` 의 참 · 거짓이 아닌 값 · `[docs]` 아래의 하위 표는 이제 설정 오류(exit 2)다(«설정»). 옮기기 전에 새 판으로 `status` 를 돌아 설정을 읽는지 본다. 0.3.0 이 더한 것은 아래와 같다.
 
 | 더한 것 | 무엇 | 쓰는 세션 |
 |---|---|---|
@@ -128,10 +128,10 @@ python "<새 closed-loop-dev>/harness/cld.py" init --target <저장소> --upgrad
 
 옮기는 순서다.
 
-1. 새 판 도구로 `doctor` 를 돈다. 그다음 `init --target <저장소> --upgrade-harness --upgrade-copies` 로 하네스 · 스킬 · 에이전트 사본과 훅을 올린다. 복사 설치는 이때 PreCompact 훅이 더해진다. 플러그인 설치는 플러그인을 갱신한다.
+1. 새 판 도구로 `doctor` 를 돈다. 그다음 `init --target <저장소> --upgrade-harness --upgrade-copies` 로 하네스 · 스킬 · 에이전트 사본과 훅을 올린다. 복사 설치는 이때 PreCompact 훅이 더해지고, cld 훅 명령이 중괄호 꼴(`${CLAUDE_PROJECT_DIR}`)로 고쳐진다. 플러그인 설치는 플러그인을 갱신한다.
 2. 규칙은 `doctor` 의 «다름» 목록을 보고 손으로 합친다. 손으로 고친 흔적이 없으면 `--force-rules` 로 바꾼다(`.cldbak` 백업).
 3. 진행 중인 문서 셋을 `[docsets.<이름>]` 으로 등록한다. 끝난 셋은 `active = false` 로 둔다.
-4. 검증 장부를 시작한다. 첫 줄은 마지막 출하 직전 검증을 손으로 적는다. 머리 꼴은 «문서 형식의 약속» 이고, head 는 커밋 해시나 태그다.
+4. 검증 장부를 시작한다. 첫 줄은 마지막 출하 직전 검증을 손으로 적는다. 머리 꼴은 «문서 형식의 약속» 이고, head 는 커밋 해시나 태그다. `ship check` 4 와 `status` 는 `[hooks] code_paths` 안의 변경만 미검증 코드로 센다. 빌드 · 배포가 싣는 출하물(설정 · 모델 · 프런트 빌드 · 매니페스트 등)까지 `code_paths` 를 넓힌다.
 5. 게이트에 `watches` 를 단다. 손으로 고르던 선택표가 있으면 옮긴다. 공허 통과를 긴 `expect` 로 막던 게이트는 `count` · `reject` 로 나눈다.
 6. 틀이 새로 쓰는 것은 손으로 옮긴다. `[handover] require_verdict = true`(판정 줄 필수) · 세션 프롬프트 공통 블록의 «되읽기» 와 «끝낼 때» 의 게이트 · `check` 줄 · «쓰는 법» 의 모드 기준 문구 · 마스터 플랜 결정 표의 두 칸이다. 틀은 새로 까는 저장소에만 들어간다.
 
@@ -178,7 +178,7 @@ Python 3.11+ 표준 라이브러리만 쓴다. 대상 저장소에서 `python .c
 | `check [--phase id] [--gates d]` | 끝내기 점검(읽기만) — 아래 «끝내기 · 출하 점검». ✗ 가 있으면 exit 1 |
 | `ship check <판> [--gates d]` | 출하 점검(읽기만) — 아래 «끝내기 · 출하 점검». 태그는 달지 않고 명령만 보인다 |
 | `doctor` | 설치 진단(읽기만) — 하네스 판 · 복사본 · 규칙 · 훅 matcher · 문서 셋 · Python. 설정을 읽으면 경고가 있어도 exit 0. 도구의 `cld.py` 로 돈다 |
-| `init --target <저장소> --upgrade-harness` · `--upgrade-copies [--force-rules]` | 하네스 사본 · 스킬 · 에이전트 사본 · 훅 matcher(· 규칙)를 새 판으로(`.cldbak` 백업). 복사 설치면 빠진 사건의 cld 훅도 더한다(0.2.x 사본의 PreCompact). 도구의 `cld.py` 로 돈다. 대상 사본이 도구보다 새 판이면 거부한다 |
+| `init --target <저장소> --upgrade-harness` · `--upgrade-copies [--force-rules]` | 하네스 사본 · 스킬 · 에이전트 사본 · 훅 matcher(· 규칙)를 새 판으로(`.cldbak` 백업). 복사 설치면 빠진 사건의 cld 훅도 더하고(0.2.x 사본의 PreCompact) 옛 맨 꼴 명령을 중괄호 꼴로 고친다. 도구의 `cld.py` 로 돈다. 대상 사본이 도구보다 새 판이면 거부한다 |
 | `gates list` · `gates run [--out d] [--only a,b \| --changed <base>] [--tree <rev> [--eol repo\|checkout] [--overlay]]` | `[[gates]]` 를 group 순서로(같은 group 은 동시) · 로그 · `summary.txt` · `summary.json`(증거) · 하나라도 실패면 exit 1. 아래 «게이트» |
 | `patch <spec.json> [--check]` | 정확한 자리 치환 — 자리는 정확히 N번 · 줄 끝(CRLF · LF) 보존 · 전부 또는 전무 |
 | `tree <rev> --out d [--subst T:]` | 커밋을 깨끗한 트리로(`git archive` · 추적 파일만) · Windows 긴 경로면 짧은 드라이브 |
@@ -293,7 +293,7 @@ handover = "C:/notes/b_handover.md"   # 저장소 밖 문서도 된다
 |---|---|---|
 | `[project]` | `name` · `lang` | 프로젝트 이름 · 언어 |
 | `[docs]` | `master_plan` · `session_prompts` · `handover` · `tasks_dir` · `changelog` · `name`(«main») · `active`(true) · `decisions`(`""`) | 기본 문서 셋과 저장소 공통 경로. 경로는 저장소 루트 기준 상대 경로이거나 절대 경로(저장소 밖 문서)다. `decisions` 는 결정 기록 문서다. 비면 마스터 플랜 안의 «결정 기록» 절이고, 자리는 `status` 긴 꼴이 보인다 |
-| `[docsets.<이름>]` | `master_plan` · `session_prompts` · `handover`(필수) · `state_column` · `done_regex` · `active` · `decisions` | 더 두는 문서 셋. `decisions` 는 `[docs]` 의 것을 물려받지 않는다(셋의 마스터 플랜에 제 결정 절이 있다). `tasks_dir` · `changelog` 는 두지 않는다(저장소 공통). 끝난 셋은 `active = false`. 셋 이름(과 `[docs] name`)은 글자 · 숫자 · `_` 로 시작하고 `.` · `-` 를 섞는 낱말이다(한글 가능 · 빈칸 없음) |
+| `[docsets.<이름>]` | `master_plan` · `session_prompts` · `handover`(필수) · `state_column` · `done_regex` · `active` · `decisions` | 더 두는 문서 셋. `decisions` 는 `[docs]` 의 것을 물려받지 않는다(셋의 마스터 플랜에 제 결정 절이 있다). `tasks_dir` · `changelog` 는 두지 않는다(저장소 공통). 끝난 셋은 `active = false`. 셋 이름(과 `[docs] name`)은 글자 · 숫자 · `_` 로 시작하고 `.` · `-` 를 섞는 낱말이다(한글 가능 · 빈칸 없음). 한글이나 `.` 이 든 이름은 TOML 머리에서 따옴표로 감싼다(`[docsets."가"]` · `[docsets."v1.2"]`). 감싸지 않으면 TOML 오류나 엉뚱한 «모르는 키» 오류다 |
 | `[plan]` | `state_column`(«상태») · `done_regex`(`^\W*(완료\|done\|✅)`) | Phase 표에서 상태를 읽는 열 · 끝난 행 판정(대소문자 무시 · 칸 어디든 search) |
 | `[prompt]` | `header_max_lines`(10) · `ultracode_keyword` · `total_warn_lines`(200) | 머리 상한 · 🔴 에만 들어가는 낱말 · 조립본 줄 수 경고 |
 | `[handover]` | `max_section_lines`(80) · `max_section_chars`(3000) · `max_head_chars`(200) · `require_verdict`(키가 없으면 false · 틀은 true · 참 · 거짓만) · `required_lines`(정규식 목록 · `[]`) | 항목 줄 수 · 글자 수 · 머리 길이 권고 상한(넘으면 경고 · 3000 · 200 은 제안값이고 시험 전) · 판정 줄이 없으면 실패 · 있어야 하는 줄(없으면 실패) |
@@ -309,18 +309,22 @@ handover = "C:/notes/b_handover.md"   # 저장소 밖 문서도 된다
 
 - **git 가드는 실수 방지 가드레일이지 보안 경계가 아니다.** 명령 문자열을 토큰으로 볼 뿐이다. 규칙(`cld-git.md`)이 우선이다.
   - 다시 보는 것: `bash -c`(뒤의 `--` 포함) · `sh -c` · `pwsh` · `powershell`(`-Command` 와 그 약어 `-c` · `-Com` — 위치를 가리지 않는다 · 위치 인자 · `-File` 뒤 위치 인자는 보지 않는다) · `cmd /c`(붙여 쓴 `/cgit` 포함) · `Invoke-Expression` 의 인자, `$( … )` · `@( … )` · `<( … )` · 백틱 치환의 안(큰따옴표 안 · 대입 오른쪽 · 중첩 · 따옴표 없는 heredoc 본문), PowerShell 의 `&git` · `&{ … }` · `{&"…\git.exe" …}` · `$x = git …` · `$x += git …`(`-=` · `??=` 등 포함) · `[void](git …)`, 따옴표 없는 백슬래시 경로(`C:\Git\cmd\git.exe` — PowerShell 도구 · 셸을 모를 때)다. 셸 낱말의 인자는 shlex 가 자른 그대로 모은다(따옴표 인자 `"& { git push }"` 가 잘리지 않는다).
-  - 치환은 셸이 펼치지 않는 자리에서는 펼치지 않는다: 작은따옴표 안 · `#` 주석 · 따옴표 붙은 heredoc(`<<'EOF'` — 따옴표 · 주석 밖의 것만 · `<<<` 는 heredoc 이 아니다) · PowerShell 작은따옴표 here-string. Bash 도구는 bash 로(`\` 가 이스케이프 · 백틱이 치환), PowerShell 도구는 PowerShell 로(백틱이 이스케이프) 읽고, 셸을 모르면 둘 다로 읽는다. 따옴표 · 괄호 짝이 맞지 않으면 따옴표를 무시하고 한 번 더 펼친다(닫히는 쪽).
-  - PowerShell 위치 인자 후보가 8개를 넘으면 펼쳐 보지 않고 거부한다. 같은 명령 · 깊이 · 셸의 판정은 한 번만 한다(시간 초과로 열리지 않게).
+  - 치환은 셸이 펼치지 않는 자리에서는 펼치지 않는다: 작은따옴표 안 · `#` 주석 · 따옴표 붙은 heredoc(`<<'EOF'` — 따옴표 · 주석 밖의 것만 · `<<<` 는 heredoc 이 아니다) · PowerShell 작은따옴표 here-string. Bash 도구는 bash 로(`\` 가 이스케이프 · 백틱이 치환), PowerShell 도구는 PowerShell 로(백틱이 이스케이프) 읽고, 셸을 모르면 둘 다로 읽는다. 따옴표 · 괄호 짝이 맞지 않으면 따옴표를 무시하고 한 번 더 펼친다(닫히는 쪽). 다만 주석 · 따옴표 붙은 heredoc · here-string 안이라도 `$(git …` 처럼 여는 말에 git 이 붙은 꼴은 낱말로 걸려 거부된다(닫히는 쪽 · 백틱 꼴은 지나간다).
+  - PowerShell 위치 인자 후보가 8개를 넘으면 펼쳐 보지 않고 거부한다. 같은 명령 · 깊이 · 셸의 판정은 한 번만 한다. 그래도 비정상으로 긴 명령은 10초 훅 시간 초과로 가드를 연다. 감싸는 명령 뒤에 셸 낱말(`sh -c` · `iex`)을 많이 겹친 명령이 그렇다. 셸 낱말 천여 개(1만여 자)나, 셸 낱말 수백 개와 따옴표 안 빈 줄 수천 개(5천여 자)면 10초를 넘는다(V2 실측). 이모지가 든 26만 자 넘는 따옴표 인자도 판정이 10초를 넘지만, Windows 에서는 명령 줄 상한(32,767자) 때문에 셸이 먼저 뜨지 못한다.
   - 리다이렉션(`2>/dev/null` · `2>&1` · `&>f` · `> f`)은 git 의 인자로 보지 않는다. 그래서 `git tag 2>/dev/null` · `git branch 2>&1` 은 목록 보기다. `git config <이름>`(이름 하나뿐)과 `git config get` · `list` 는 값 읽기다. 빈 값(`''`) · `--` 뒤 값 · `edit` · `set` · `unset` 하위 명령은 쓰기다. 0.2.x 는 위의 읽기 셋을 거부했다.
   - 앞말 뒤의 git 도 머리로 본다: bash 대입(`GIT_EDITOR=true git …`) · 셸 낱말(`if` · `then` · `do` · `else` · `while` · `!`) · 감싸는 명령(`sudo` · `env` · `timeout` · `xargs` · `nohup` · `nice` · `stdbuf` · `command` · `exec` · `time`) · `find -exec` · `-execdir` · `-ok`. 감싸는 명령 뒤에서는 옵션 꼴을 가리지 않고 같은 명령 안의 git 을 모두 머리로 본다. 그래서 `xargs echo git push` 처럼 git 을 글자로 넘기는 명령도 거부된다(닫히는 쪽). PowerShell 대입의 `=` 도 그렇다(`echo a = git push`).
   - 셸 낱말 · 치환이 16겹 넘게 중첩되면 펼쳐 보지 않고 거부한다.
-  - 보지 않는 것: `python -c` 같은 스크립트 인자 · 스크립트 파일 · `-EncodedCommand` · 변수 · 별칭 · 함수에 담은 명령(`$c = 'git'; & $c push`) · `Start-Process git` · `env -S "git push"` · 붙여 쓴 `iex("git push")` 다. 이렇게 부르면 지나간다.
+  - 보지 않는 것: `python -c` 같은 스크립트 인자 · 스크립트 파일 · `-EncodedCommand` · 변수 · 별칭 · 함수에 담은 명령(`$c = 'git'; & $c push`) · `Start-Process git` · `env -S "git push"` · 붙여 쓴 `iex("git push")` 다. `eval` 의 인자(`eval git push`) · 배경 실행 `&` 뒤의 명령(`sleep 0&git push`) · git 앞뒤의 리다이렉션(`2>/dev/null git push` · `git 2>/dev/null push`) · 셸이 이름을 만드는 꼴(`$'git' push` · `git $(echo push)`)도 보지 않는다(0.2.2 도 같다 · V2 실측). 이렇게 부르면 지나간다.
   - 여러 줄 명령은 명령 전체와 함께 줄마다 본다. 그래서 heredoc · here-string · 따옴표 안 여러 줄 글의 줄이 git 쓰기로 시작하면 거부될 수 있다(닫히는 쪽으로 틀린다). 그런 글은 Write 도구로 쓴다.
-- `.cld/config.toml` 이 깨지면 하네스 명령은 멈추고(exit 2), git 가드는 기본 규칙(`git_write = true` · `extra_deny` 없음)으로 돈다. 세션 시작 훅이 그 오류를 알린다. UTF-8 이 아닌 파일(Windows PowerShell 5.1 의 `Set-Content` · `Out-File` 기본값)과 `git_write` 의 참 · 거짓이 아닌 값(`""` · `0`) · 목록 키의 문자열 · 꼴이 틀린 게이트 칸도 깨진 설정이다. 깨진 설정에서는 `extra_deny` 가 돌지 않는다.
-- 문서 셋이 여럿이면 세션 시작 훅은 활성 셋을 모두 보이고 4,000자에서 자른다. 멈출 때 훅은 활성 셋의 인수인계 가운데 하나라도 바뀌었으면 알리지 않는다. 저장소 밖 인수인계는 git 이 보지 못하므로 mtime 으로 본다(바뀐 코드 파일 가운데 가장 이른 mtime 보다 뒤면 고쳤다).
-- 훅은 `python` 을 부른다. PATH 에 Python 3.11+ 가 없으면 훅이 실패하고(막지 않는 오류) 가드가 열린다. Windows 에서 훅은 Git Bash 가 있으면 Git Bash 로, 없으면 PowerShell 로 돈다. PowerShell 에서 `${CLAUDE_PLUGIN_ROOT}` · `$CLAUDE_PROJECT_DIR` 이 어떻게 풀리는지는 확인하지 않았다(Git Bash 를 쓴다).
+  - 가드는 훅 사건의 `cwd`(도구를 부를 때의 현재 폴더)에서 위로 설정을 찾는다. 현재 폴더가 설정이 있는 저장소 밖이면 그 저장소를 겨눈 `git -C <저장소> push` · `cd <저장소> && git push` 가 지나간다. 플러그인 설치로 여러 저장소의 부모 폴더에서 연 세션이나, 추가 작업 폴더로 `cd` 한 뒤가 그렇다. 플러그인 설치는 설정 파일 경로가 260자를 넘고 Windows 긴 경로가 꺼져 있으면 설정을 못 찾아 가드가 꺼진다.
+- `.cld/config.toml` 이 깨지면 하네스 명령은 멈추고(exit 2), git 가드는 기본 규칙(`git_write = true` · `extra_deny` 없음)으로 돈다. 세션 시작 훅이 그 오류를 알린다. UTF-8 이 아닌 파일(Windows PowerShell 5.1 의 `Set-Content` · `Out-File` 기본값) · BOM 이 붙은 UTF-8(5.1 의 `-Encoding UTF8`)과 `git_write` 의 참 · 거짓이 아닌 값(`""` · `0`) · 목록 키의 문자열 · 꼴이 틀린 게이트 칸도 깨진 설정이다. 다만 게이트의 `expect` 는 꼴을 보지 않는다. 목록을 주면 출력과 상관없이 통과하고, 틀린 정규식은 설정 오류 대신 트레이스백(exit 1)이다. 깨진 설정에서는 `extra_deny` 가 돌지 않는다.
+- 문서 셋이 여럿이면 세션 시작 훅은 활성 셋을 모두 보이고 4,000자에서 자른다. 멈출 때 훅은 활성 셋의 인수인계 가운데 하나라도 바뀌었으면 알리지 않는다. 저장소 밖 인수인계는 git 이 보지 못하므로 mtime 으로 본다(바뀐 코드 파일 가운데 가장 이른 mtime 보다 뒤면 고쳤다). 그래서 인수인계를 코드보다 먼저 고친 세션과 코드를 지우기만 한 세션에도 알린다.
+- 훅은 `python` 을 부른다. PATH 에 Python 3.11+ 가 없으면 훅이 실패하고(막지 않는 오류) 가드가 열린다. Windows 에서 훅은 Git Bash 가 있으면 Git Bash 로, 없으면 PowerShell 로 돈다(Claude Code 2.1.229 ~ 2.1.233 에서 확인).
+- 훅 명령의 경로는 중괄호 꼴(`${CLAUDE_PLUGIN_ROOT}` · `${CLAUDE_PROJECT_DIR}`)이다. Claude Code 는 PowerShell 훅에서 이 꼴을 `${env:…}` 로 바꿔 준다. 0.2.2 까지의 복사 설치는 맨 `$CLAUDE_PROJECT_DIR` 을 썼다. PowerShell 은 맨 꼴을 빈 값으로 읽는다. 그래서 Git Bash 가 없는 Windows 에서는 SessionStart · PreToolUse · Stop 훅이 막지 않는 오류로 조용히 실패하고 가드가 열렸다(0.1.0 부터 · V2 🔴). `--upgrade-copies` 나 `scripts/install.py` 를 다시 돌면 cld 훅 명령을 중괄호 꼴로 고친다.
+- 복사 설치의 훅은 저장소 최상위에서 연 세션에만 실린다. Claude Code(2.1.233 확인)는 프로젝트 설정을 현재 폴더의 `.claude/` 에서만 읽고 위로 올라가지 않는다. 그래서 하위 폴더(예: `src`)에서 연 세션에는 cld 훅이 없다. git 가드 · 세션 시작 문맥 · 멈춤 알림이 모두 없고, 없다는 알림도 없다.
+- POSIX(macOS · Linux) 실행은 시험하지 않았다. 대소문자를 가리는 파일 시스템은 Windows 의 폴더 단위 설정으로 시험 스위트만 돌렸다(V2).
 - PreCompact 훅이 exit 2 를 내면 Claude Code 는 압축을 막는다. 0.2.x 하네스는 `hook pre-compact` 를 모르는 인자로 보고 exit 2 다(`--upgrade-copies` 만 돌린 복사 설치 · 하네스를 0.2.x 로 되돌린 경우). 그래서 PreCompact 훅 명령만 끝에 `; exit 0` 을 붙여 늘 exit 0 이다(bash · sh · PowerShell 모두 · `|| true` 는 Windows PowerShell 5.1 에서 구문 오류다). 그 경우 지시는 나오지 않는다. 하네스를 함께 올린다.
-- `gates run --out` 은 저장소 밖에 둔다. 안에 두면 로그가 작업 트리를 더럽혀 다음 실행의 `dirty` 가 참이 된다. `--tree` 의 `needs_git` 게이트는 저장소의 `.git`(인덱스 · ref)을 함께 쓴다. 그런 게이트는 git 을 읽기만 한다(`rev-parse` · `log` · `describe`). `--overlay` 는 참조 없는 git 객체를 `.git/objects` 에 남긴다(gc 가 치운다). 저장소의 인덱스와 작업 트리는 건드리지 않는다. 설정 루트가 git 최상위의 하위 폴더면 `needs_git` 의 `GIT_WORK_TREE`(그 폴더만 푼 트리)가 저장소 최상위와 맞지 않는다. 그런 저장소의 `needs_git` 게이트는 `rev-parse HEAD` 처럼 작업 트리를 보지 않는 명령만 쓴다.
+- `gates run --out` 은 저장소 밖에 둔다. 안에 두면 로그가 작업 트리를 더럽혀 다음 실행의 `dirty` 가 참이 된다. `--tree` 의 `needs_git` 게이트는 저장소의 `.git`(인덱스 · ref)을 함께 쓴다. 그런 게이트는 git 을 읽기만 한다(`rev-parse` · `log` · `describe`). 그 게이트가 읽는 `HEAD` 는 `--tree <rev>` 의 `<rev>` 가 아니라 저장소 HEAD 다. `<rev>` 가 HEAD 가 아니면 HEAD 를 읽는 게이트는 다른 커밋을 본다. `--overlay` 는 참조 없는 git 객체를 `.git/objects` 에 남긴다(gc 가 치운다). 저장소의 인덱스와 작업 트리는 건드리지 않는다. 설정 루트가 git 최상위의 하위 폴더면 `needs_git` 의 `GIT_WORK_TREE`(그 폴더만 푼 트리)가 저장소 최상위와 맞지 않는다. 그런 저장소의 `needs_git` 게이트는 `rev-parse HEAD` 처럼 작업 트리를 보지 않는 명령만 쓴다.
 - 하네스는 문서 형식의 약속에 기댄다. 형식을 바꾸면 `templates/` 와 `harness/cldlib/` 의 읽는 곳(`mdtext.py` · `handover.py` · `status.py` 의 일정 · 대기 표 · `ledger.py` · `checks.py` 의 절 찾기)을 함께 고친다.
 - 스킬 · 규칙은 한국어다.
 

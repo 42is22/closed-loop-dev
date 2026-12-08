@@ -63,6 +63,7 @@ python .cld/harness/cld.py verify record --base <base> --head <head> --gates <�
 ```
 
 - `--head` 에 `HEAD` 나 브랜치를 주면 그 커밋 해시로 풀어 장부에 적는다. 손으로 적는 장부 줄의 head 는 해시나 태그여야 한다(움직이는 이름은 `ship check` · `status` 가 거부한다). `--gates` 는 그 head 에서 돈 증거여야 한다(1 절의 게이트). FAIL 이 있는 실행 · 다른 커밋의 실행은 거부된다.
+- 🔴 고침 커밋을 냈으면 `--head` 는 고침 커밋이고, `--gates` 도 그 커밋에서 다시 돈 증거다(`gates run --tree <고침 커밋>`). 범위 head 로 적으면 `ship check` 4 가 고침 커밋을 미검증 코드 커밋으로 막는다. 순서는 고침 커밋, 그 커밋의 게이트, 장부 줄과 기록 커밋이다.
 - `--evidence` 는 지워지지 않는 자리(저장소 밖이면 절대 경로)다. 스크래치는 재부팅 · 정리로 지워진다.
 
 커밋 메시지 초안을 파일로 쓴다.

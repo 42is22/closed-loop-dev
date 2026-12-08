@@ -22,7 +22,11 @@ from .config import Config
 TOOL_ROOT = initcmd.TOOL_ROOT
 HOOK_MARK = "harness/cld.py"      # json.dumps 가 따옴표를 이스케이프하므로 따옴표 없는 조각으로 찾는다
 PLUGIN_CMD = "\"${CLAUDE_PLUGIN_ROOT}/harness/cld.py\""
-PROJECT_CMD = "\"$CLAUDE_PROJECT_DIR/.cld/harness/cld.py\""
+PROJECT_CMD = "\"${CLAUDE_PROJECT_DIR}/.cld/harness/cld.py\""
+# 0.1.0 ~ 0.2.2 복사 설치가 쓴 맨 꼴. Git Bash 가 없는 Windows 에서 Claude Code 는 훅을 PowerShell 로 돌린다.
+# PowerShell 은 맨 $CLAUDE_PROJECT_DIR 을 정의되지 않은 변수($null)로 읽어 훅이 조용히 실패한다(가드가 열린다 · V2 🔴).
+# 중괄호 꼴은 Claude Code 가 PowerShell 에서 ${env:…} 로 바꿔 준다. cld 훅 명령이 이 꼴이면 merge_hooks 가 고쳐 쓴다
+OLD_PROJECT_CMD = "\"$CLAUDE_PROJECT_DIR/.cld/harness/cld.py\""
 # 옛 판이 깐 matcher. 이 값이면 hooks.json 의 matcher 로 고친다(사용자가 바꾼 matcher 는 그대로 둔다)
 OLD_MATCHERS = {"PreToolUse": ("Bash",), "SessionStart": ("startup|resume|clear|compact",)}
 # 훅 matcher 에 있어야 하는 낱말(doctor 가 본다)
@@ -212,6 +216,7 @@ def merge_hooks(settings_path: str, dry: bool, add_missing: bool = True) -> str:
     cld 훅만 떼어 새 matcher 의 새 묶음으로 옮긴다(남의 훅의 matcher 는 그대로 · T-01).
     ``add_missing`` 이 거짓이면 cld 훅이 아예 없는 설정(플러그인 설치)에는 아무것도 더하지 않는다.
     한 사건이라도 cld 훅이 있으면 복사 설치로 보고, 빠진 사건의 훅은 더한다.
+    cld 훅 명령이 옛 맨 꼴(``OLD_PROJECT_CMD``)이면 matcher 와 상관없이 중괄호 꼴로 고친다(남의 훅 명령은 그대로).
     """
     _need_sources()
     with open(os.path.join(TOOL_ROOT, "hooks", "hooks.json"), encoding="utf-8") as f:
@@ -223,11 +228,18 @@ def merge_hooks(settings_path: str, dry: bool, add_missing: bool = True) -> str:
     copy_install = any(_is_cld(e) for v in hooks.values() if isinstance(v, list) for e in v)
     if not add_missing and not copy_install:
         return "건너뜀(cld 훅 없음 — 플러그인 설치면 정상)"
-    added = updated = split = 0
+    added = updated = split = rewritten = 0
     for event, entries in plugin.items():
         cur = hooks.get(event)
         mine = [e for e in cur if isinstance(e, dict) and _is_cld(e)] if isinstance(cur, list) else []
         if mine:
+            for e in mine:                  # 옛 맨 꼴 명령 — PowerShell 훅 셸에서 경로가 비어 훅이 조용히 실패한다
+                inner = e.get("hooks")
+                for h in inner if isinstance(inner, list) else []:
+                    c = h.get("command") if isinstance(h, dict) else None
+                    if isinstance(c, str) and OLD_PROJECT_CMD in c:
+                        h["command"] = c.replace(OLD_PROJECT_CMD, PROJECT_CMD)
+                        rewritten += 1
             new = entries[0].get("matcher")
             for e in mine:
                 if new is None or e.get("matcher") not in OLD_MATCHERS.get(event, ()) or e.get("matcher") == new:
@@ -253,7 +265,7 @@ def merge_hooks(settings_path: str, dry: bool, add_missing: bool = True) -> str:
         for e in entries:
             cur.append(json.loads(json.dumps(e).replace(json.dumps(PLUGIN_CMD)[1:-1], json.dumps(PROJECT_CMD)[1:-1])))
             added += 1
-    if (added or updated) and not dry:
+    if (added or updated or rewritten) and not dry:
         settings["hooks"] = hooks
         os.makedirs(os.path.dirname(settings_path), exist_ok=True)
         backup(settings_path)
@@ -263,7 +275,8 @@ def merge_hooks(settings_path: str, dry: bool, add_missing: bool = True) -> str:
             f.write("\n")
         os.replace(tmp, settings_path)
     done = ([f"훅 {added}개 더함"] if added else []) + ([f"matcher {updated}개 갱신"] if updated else []) + \
-        ([f"남의 훅과 한 묶음이던 cld 훅 {split}개를 새 묶음으로 뗌"] if split else [])
+        ([f"남의 훅과 한 묶음이던 cld 훅 {split}개를 새 묶음으로 뗌"] if split else []) + \
+        ([f"옛 맨 꼴 명령 {rewritten}개를 중괄호 꼴로 고침(PowerShell 훅 셸)"] if rewritten else [])
     return " · ".join(done) if done else "훅 이미 있음(그대로)"
 
 

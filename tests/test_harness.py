@@ -1252,7 +1252,8 @@ class TestInstall(unittest.TestCase):
             s = json.loads(Path(settings).read_text(encoding="utf-8"))
             self.assertEqual(s["permissions"]["deny"], ["Bash(git push:*)"])       # 있던 설정 보존
             cmds = json.dumps(s["hooks"], ensure_ascii=False)
-            self.assertIn("$CLAUDE_PROJECT_DIR/.cld/harness/cld.py", cmds)
+            self.assertIn("${CLAUDE_PROJECT_DIR}/.cld/harness/cld.py", cmds)   # V2 🔴: 맨 꼴은 PowerShell 훅 셸에서 빈 값
+            self.assertNotIn("$CLAUDE_PROJECT_DIR/", cmds)
             self.assertNotIn("CLAUDE_PLUGIN_ROOT", cmds)
             r2 = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "install.py"), "--target", tmp, "--name", "X"],
                                 capture_output=True, text=True, encoding="utf-8", timeout=120,
@@ -1284,10 +1285,52 @@ class TestInstall(unittest.TestCase):
             self.assertEqual([e["matcher"] for e in s["PreToolUse"]], ["Bash|PowerShell", "Bash"])   # 남의 훅은 그대로 · 항목이 늘지 않는다
             self.assertEqual(s["SessionStart"][0]["matcher"], "startup|resume|clear|compact|fork")
             self.assertEqual((len(s["SessionStart"]), len(s["Stop"])), (1, 1))
+            # V2 🔴: 옛 맨 꼴 cld 명령 셋을 중괄호 꼴로 고친다. 남의 훅 명령은 그대로
+            self.assertIn("옛 맨 꼴 명령 3개를 중괄호 꼴로 고침", r.stdout)
+            new = cmd.replace("$CLAUDE_PROJECT_DIR", "${CLAUDE_PROJECT_DIR}")
+            self.assertEqual([h["command"] for ev in ("SessionStart", "PreToolUse", "Stop", "PreCompact") for e in s[ev] for h in e["hooks"]],
+                             [new + "session-start", new + "pre-bash", "other-tool", new + "stop", new + "pre-compact; exit 0"])
             backup = json.loads(Path(settings + ".cldbak").read_text(encoding="utf-8"))["hooks"]
             self.assertEqual(backup["PreToolUse"][0]["matcher"], "Bash")
+            self.assertEqual(backup["Stop"][0]["hooks"][0]["command"], cmd + "stop")
             r2 = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", timeout=120, env=env)
             self.assertIn("훅 이미 있음", r2.stdout)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_copy_install_hook_runs_in_both_hook_shells(self):
+        """V2 🔴: 복사 설치 훅 명령이 두 훅 셸(Git Bash · PowerShell)에서 하네스를 부르는가.
+
+        Git Bash 가 없는 Windows 에서 Claude Code 는 훅을 PowerShell 로 돌린다. Claude Code(2.1.229 ~ 2.1.233 확인)는
+        PowerShell 훅 명령의 ``${CLAUDE_PROJECT_DIR}`` 를 ``${env:CLAUDE_PROJECT_DIR}`` 로 바꾸고 맨 꼴은 그대로 둔다. 그 바꿈을 흉내 낸다.
+        """
+        tmp = tempfile.mkdtemp(prefix="cld_install_")
+        try:
+            self.assertEqual(_install(tmp).returncode, 0)
+            pre = json.loads(Path(tmp, ".claude", "settings.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+            cmd = pre[0]["hooks"][0]["command"].replace("python", Path(sys.executable).as_posix(), 1)
+            ev = json.dumps({"cwd": tmp, "tool_name": "Bash", "tool_input": {"command": "git push"}}).encode("utf-8")
+            env = dict(os.environ, CLAUDE_PROJECT_DIR=tmp, PYTHONIOENCODING="utf-8")
+            ps = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]
+            runs = [(["bash", "-c"], cmd)]
+            if os.name == "nt":
+                runs.append((ps, cmd.replace("${CLAUDE_PROJECT_DIR}", "${env:CLAUDE_PROJECT_DIR}")))
+            ran = 0
+            for sh, line in runs:
+                if not shutil.which(sh[0]):
+                    continue
+                r = subprocess.run([*sh, line], input=ev, capture_output=True, env=env, timeout=60)
+                self.assertEqual(r.returncode, 0, (sh[0], r.stderr))
+                out = json.loads(r.stdout.decode("utf-8", "replace"))["hookSpecificOutput"]
+                self.assertEqual(out["permissionDecision"], "deny", sh[0])
+                ran += 1
+                if sh is ps:        # 음성 대조 — 옛 맨 꼴은 PowerShell 에서 경로가 비어 하네스를 못 찾는다(막지 않는 오류 · 가드 열림)
+                    old = line.replace("${env:CLAUDE_PROJECT_DIR}", "$CLAUDE_PROJECT_DIR")
+                    r = subprocess.run([*sh, old], input=ev, capture_output=True, env=env, timeout=60)
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertNotIn(b"deny", r.stdout)
+            if not ran:
+                self.skipTest("bash · powershell 이 없다")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1707,8 +1750,9 @@ class TestCopies(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("새 묶음으로 뗌", r.stdout)
         pre = self.settings()["hooks"]["PreToolUse"]
+        new = cmd.replace("$CLAUDE_PROJECT_DIR", "${CLAUDE_PROJECT_DIR}")     # V2 🔴: 옛 맨 꼴 명령은 중괄호 꼴로 고친다
         self.assertEqual([(e["matcher"], [h["command"] for h in e["hooks"]]) for e in pre],
-                         [("Bash", ["other-tool"]), ("Bash|PowerShell", [cmd + "pre-bash"])])   # 남의 훅은 넓어지지 않는다
+                         [("Bash", ["other-tool"]), ("Bash|PowerShell", [new + "pre-bash"])])   # 남의 훅은 넓어지지 않는다
         r2 = _install(self.tmp)
         self.assertIn("훅 이미 있음", r2.stdout)
         self.assertEqual(len(self.settings()["hooks"]["PreToolUse"]), 2)
@@ -1847,7 +1891,8 @@ class TestCopies(unittest.TestCase):
     def test_hook_state_semantics(self):
         from cldlib import copies
         os.makedirs(os.path.join(self.tmp, ".claude"))
-        cmd = "python \"$CLAUDE_PROJECT_DIR/.cld/harness/cld.py\" hook "
+        # V2 🔴: 다 갖춘 cld 훅은 지금 설치가 쓰는 중괄호 꼴이다(맨 꼴이면 merge_hooks 가 고쳐 «이미 있음» 이 아니다 · 단언은 그대로)
+        cmd = "python \"${CLAUDE_PROJECT_DIR}/.cld/harness/cld.py\" hook "
 
         def state(pre: object, start: object = "startup|resume|clear|compact|fork", extra: dict = None) -> tuple[bool, str]:
             ev = {"PreToolUse": [{"hooks": [{"type": "command", "command": cmd + "pre-bash"}]}],
@@ -1970,7 +2015,7 @@ class TestManifests(unittest.TestCase):
             self.assertEqual(_install(tmp).returncode, 0)
             settings = Path(tmp, ".claude", "settings.json")
             s = json.loads(settings.read_text(encoding="utf-8"))
-            self.assertIn("$CLAUDE_PROJECT_DIR/.cld/harness/cld.py\" hook pre-compact", s["hooks"]["PreCompact"][0]["hooks"][0]["command"])
+            self.assertIn("${CLAUDE_PROJECT_DIR}/.cld/harness/cld.py\" hook pre-compact", s["hooks"]["PreCompact"][0]["hooks"][0]["command"])
             del s["hooks"]["PreCompact"]                                    # 0.2.2 복사 설치가 남긴 꼴
             settings.write_text(json.dumps(s), encoding="utf-8")
             r = _run(["init", "--target", tmp, "--upgrade-copies"], tmp)
