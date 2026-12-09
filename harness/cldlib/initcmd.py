@@ -16,6 +16,8 @@ import shutil
 from dataclasses import dataclass
 from typing import Optional
 
+from . import __version__, config
+
 TOOL_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
@@ -98,13 +100,34 @@ def _copy_harness(dst_dir: str) -> None:
         fh.write("closed-loop-dev 하네스 사본 — `cld.py init --upgrade-harness` 가 갱신한다. 손으로 고치지 않는다.\n")
 
 
+def check_config(target: str) -> None:
+    """판 올리기 전에 이 판으로 대상의 설정을 읽어 본다(T-40). 못 읽으면 ConfigError.
+
+    설정은 훅처럼 대상에서 위로 찾는다(``config.find_root``). 대상과 그 위 어디에도 없으면 볼 것이 없다.
+    새 판이 더 엄하게 읽는 설정(0.3.1 의 목록 · 수 · 틀린 정규식 ``expect``)을 그대로 두고 올리면 가드가 기본 규칙으로 돌아
+    ``guard.extra_deny`` 가 꺼진다. 세션 시작 훅은 이것을 모델 문맥에만 알린다. 그래서 갱신하지 않는다(사용자 결정 2026-12-09 ·
+    ``--upgrade-copies`` 와 같다).
+    ``config.load`` 가 ConfigError 로 감싸지 않는 두 꼴(큰 정수의 ValueError · 깊은 중첩의 RecursionError)도 못 읽은 것이다.
+    """
+    if config.find_root(target) is None:
+        return
+    try:
+        config.load(target)
+    except (config.ConfigError, ValueError, RecursionError) as e:
+        raise config.ConfigError(f"이 판({__version__})이 설정을 읽지 못해 갱신하지 않았다(사본 그대로) — 이 판의 하네스는 이 설정에서 "
+                                 f"가드를 기본 규칙(guard.extra_deny 없음)으로 돌린다. 설정을 고친 뒤 다시 돈다"
+                                 f"(확인: 이 판 `cld.py --root <저장소> status`): {e}") from None
+
+
 def run(target: str, name: str, slug: str = "", date: str = "", docs_dir: str = "docs", force: bool = False,
         dry_run: bool = False, writing_rule: bool = True, upgrade_harness: bool = False, adopt: Optional[Adopt] = None,
         rules: Optional[list[str]] = None) -> list[tuple[str, str]]:
-    """틀을 깐다. 돌려주는 값은 (대상 경로, 결과) 목록."""
+    """틀을 깐다. 돌려주는 값은 (대상 경로, 결과) 목록. ``upgrade_harness`` 면 먼저 ``check_config`` 를 돈다."""
     target = os.path.abspath(target)
     if not os.path.isdir(target):
         raise FileNotFoundError(f"대상 폴더가 없다: {target}")
+    if upgrade_harness:
+        check_config(target)
     if adopt is not None:
         missing = [p for p in (adopt.master_plan, adopt.session_prompts, adopt.handover) if not os.path.isfile(os.path.join(target, p))]
         if missing:

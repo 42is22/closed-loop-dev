@@ -3311,5 +3311,154 @@ class TestS6StatusT29(InitedRepo):
         self.assertIn("[closed-loop-dev]", ctx)
 
 
+class TestS7CheckEntryT39(_S4Repo):
+    """S7 T-39: check 1 은 지금 판과 HEAD 판 구간을 같은 규칙으로 자른다 — 0.3.1(S6)의 비대칭 자르기가 남긴 공허 통과 두 꼴(V3)."""
+
+    def mark1(self) -> list[str]:
+        r = _run(["check"], self.tmp)
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        return _marks(r.stdout)[1]
+
+    def test_fenced_marker_in_entry(self):
+        """꼴 ㉮(V3 L8-F1): 항목 안에 울타리로 인용한 표식 줄이 있어도 안 고친 항목은 ✗ 다. 인용에서 자르지 않으므로 그 뒤 글을 고치면 ✓ 다."""
+        text = Path(self.ho).read_text(encoding="utf-8")
+        i = text.index("## P1.")
+        quoted = text[:i] + text[i:].replace("### 되돌리는 법\n", f"```\n{handover.MARKER}\n```\n\n### 되돌리는 법\n", 1)
+        _w(self.ho, quoted)
+        self.commit("quote marker in entry")
+        self.assertEqual(self.mark1(), ["✗"])
+        _w(self.ho, quoted.replace("독립 검증: 출하 전으로 미룸 — 시험", "독립 검증: 출하 전으로 미룸 — 시험(고침)", 1))
+        self.assertEqual(self.mark1(), ["✓"])
+
+    def test_quoted_marker_forms_are_body(self):
+        """항목 안의 표식 인용은 꼴과 상관없이 본문이다 — 안 고치면 같고(✗), 인용 뒤만 고쳐도 다르다(✓). 자르는 줄은 문서의 표식뿐이다.
+
+        S7 검토: 울타리 밖 표식에서 자르면 목록 안 들여쓴 울타리 · 4칸 코드 · 정보 문자열에 빈칸이 든 울타리 · 맨 둘째 표식이
+        울타리 밖으로 읽혀 인용 뒤 고침이 거짓 ✗ 였다(``mdtext.FENCE_RE`` 는 0칸 · 빈칸 없는 정보 문자열만 울타리로 본다).
+        """
+        from cldlib import checks
+        text = Path(self.ho).read_text(encoding="utf-8")
+        i = text.index("## P1.")
+        forms = {"목록 안 울타리": f"- 인용:\n\n   ```\n   {handover.MARKER}\n   ```\n", "4칸 코드": f"    {handover.MARKER}\n",
+                 "빈칸 든 정보 문자열": f"```text 예시\n{handover.MARKER}\n```\n", "맨 둘째 표식": f"{handover.MARKER}\n"}
+        orig = checks._at_head
+        self.addCleanup(setattr, checks, "_at_head", orig)
+        for name, quote in forms.items():
+            head = text[:i] + text[i:].replace("### 되돌리는 법\n", quote + "\n### 되돌리는 법\n", 1)
+            edited = head.replace("독립 검증: 출하 전으로 미룸 — 시험", "독립 검증: 출하 전으로 미룸 — 시험(고침)", 1)
+            checks._at_head = lambda _p, h=head: (h, "")
+            self.assertEqual(checks._entry_unchanged(self.ho, head, "P1"), (True, ""), name)
+            self.assertEqual(checks._entry_unchanged(self.ho, edited, "P1"), (False, ""), name)
+
+    def test_marker_moved_above_entry(self):
+        """꼴 ㉯(V3 L2-F1): HEAD 가 «항목 · 표식 · ---» 이고 표식 줄만 항목 위로 옮겼으면 ✗ 다(구간 끝 --- 를 두 판에서 똑같이 뗀다)."""
+        text = Path(self.ho).read_text(encoding="utf-8")
+        self.assertIn(handover.MARKER + "\n\n## P1.", text)
+        above = text.replace(handover.MARKER + "\n\n", "", 1)
+        i = above.rindex("\n---\n")                                                # 틀의 «변경 이력» 앞 구분선
+        _w(self.ho, above[:i] + "\n" + handover.MARKER + "\n" + above[i:])
+        self.commit("entry above marker before rule")
+        _w(self.ho, text)
+        self.assertEqual(self.mark1(), ["✗"])
+
+    def test_fallback_matches_second_same_id_section(self):
+        """HEAD 판을 항목으로 못 읽으면 같은 id 절 모두와 댄다 — 틀의 `## 1. 쓰는 법` 뒤 둘째 절과 같아도 ✗ 다(T-39 사실 7)."""
+        text = Path(self.ho).read_text(encoding="utf-8").replace("## P1. ", "## 1. ", 1)
+        self.assertEqual([s.title for s in mdtext.sections(text) if s.id == "1"][1:], ["제목 (**진행 중 — 2026-12-07**)"])
+        _w(self.ho, text.replace(handover.MARKER + "\n", "", 1))
+        self.commit("no marker · id 1")
+        _w(self.ho, text)
+        self.assertEqual(self.mark1(), ["✗"])
+
+
+class TestS7UpgradeConfigT40(unittest.TestCase):
+    """S7 T-40: 갱신 입구 둘(init --upgrade-harness 단독 · install.py 재실행)은 이 판이 설정을 못 읽으면 거부한다(exit 2 · 사본 그대로).
+
+    0.3.0 이 받던 목록 ``expect`` 를 0.3.1 은 설정 오류로 본다. 그대로 올리면 가드가 기본 규칙으로 돌아 ``extra_deny`` 가 꺼졌다(V3).
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="cld_s7up_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def installed(self, expect: str) -> Path:
+        """복사 설치 뒤 하네스 사본 판을 0.3.0 으로 적고, 게이트 ``expect`` 와 ``extra_deny`` 를 둔다. 재실행이 다시 까는 사본 하나를 지운다."""
+        from cldlib import __version__
+        self.assertEqual(_install(self.tmp).returncode, 0)
+        init_py = Path(self.tmp, ".cld", "harness", "cldlib", "__init__.py")
+        _w(str(init_py), init_py.read_text(encoding="utf-8").replace(f'"{__version__}"', '"0.3.0"'))
+        cfgp = Path(self.tmp, ".cld", "config.toml")
+        t = cfgp.read_text(encoding="utf-8")
+        self.assertIn("\nextra_deny = []", t)
+        t = t.replace("\nextra_deny = []", "\nextra_deny = ['\\bpip\\s+install\\b']", 1)
+        _w(str(cfgp), t + f'\n[[gates]]\nname = "unit"\ncmd = ["python", "-c", "print(1)"]\nexpect = {expect}\n')
+        agent = Path(self.tmp, ".claude", "agents", "cld-reviewer.md")
+        agent.unlink()
+        return agent
+
+    def snapshot(self) -> dict[str, bytes]:
+        return {os.path.relpath(os.path.join(b, f), self.tmp): Path(b, f).read_bytes()
+                for b, _d, fs in os.walk(self.tmp) if "__pycache__" not in b for f in fs}
+
+    def test_list_expect_refuses_both_paths(self):
+        self.installed('["OK"]')
+        before = self.snapshot()
+        r = _run(["init", "--target", self.tmp, "--upgrade-harness"], self.tmp)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        for s in ("갱신하지 않았다", "extra_deny", "expect 는 정규식 문자열"):          # 거부 까닭과 설정 오류 원문
+            self.assertIn(s, r.stderr)
+        self.assertEqual(self.snapshot(), before)
+        r = _install(self.tmp)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("갱신하지 않았다", r.stderr)
+        self.assertEqual(self.snapshot(), before)          # 하네스 · 지운 에이전트 사본 · settings.json 모두 그대로
+
+    def test_rerun_that_lays_no_harness_is_unchanged(self):
+        """install.py 재실행이 하네스를 올리지 않으면(같은 판 · 새 판 사본) 설정을 보지 않는다 — S7 전처럼 rc 0 이다(S7 검토)."""
+        from cldlib import __version__
+        self.installed('["OK"]')
+        init_py = Path(self.tmp, ".cld", "harness", "cldlib", "__init__.py")
+        for have, said in ((__version__, f"건너뜀(같은 판 {__version__})"), ("9.9.9", "⚠ 건너뜀(사본 9.9.9")):
+            _w(str(init_py), re.sub(r'__version__ = "[^"]+"', f'__version__ = "{have}"', init_py.read_text(encoding="utf-8")))
+            r = _install(self.tmp)
+            self.assertEqual((r.returncode, r.stderr), (0, ""), have)
+            self.assertIn(said, r.stdout)
+
+    def test_unreadable_beyond_config_error_is_refused_cleanly(self):
+        """config.load 가 ConfigError 로 감싸지 않는 꼴(4300 자리 넘는 정수 · ValueError)도 거부다 — 트레이스백이 아니다(S7 검토)."""
+        self.installed('"OK"')
+        cfgp = Path(self.tmp, ".cld", "config.toml")
+        _w(str(cfgp), "big = " + "1" * 5000 + "\n" + cfgp.read_text(encoding="utf-8"))
+        before = self.snapshot()
+        for r in (_run(["init", "--target", self.tmp, "--upgrade-harness"], self.tmp), _install(self.tmp)):
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("갱신하지 않았다", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_string_expect_control_upgrades(self):
+        from cldlib import __version__, copies
+        agent = self.installed('"OK"')
+        harness = os.path.join(self.tmp, ".cld", "harness")
+        r = _run(["init", "--target", self.tmp, "--upgrade-harness"], self.tmp)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn("하네스 사본을 갱신했다", r.stdout)
+        self.assertEqual(copies.harness_version(harness), __version__)
+        init_py = Path(harness, "cldlib", "__init__.py")
+        _w(str(init_py), init_py.read_text(encoding="utf-8").replace(f'"{__version__}"', '"0.3.0"'))
+        r = _install(self.tmp)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn(f"갱신(0.3.0 → {__version__})", r.stdout)
+        self.assertTrue(agent.is_file())
+
+    def test_no_config_upgrade_harness_still_lays_copy(self):
+        """설정이 없으면 읽어 볼 것이 없다 — `init --upgrade-harness` 는 0.3.1 처럼 사본을 깐다."""
+        r = _run(["init", "--target", self.tmp, "--upgrade-harness"], self.tmp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, ".cld", "harness", "cld.py")))
+
+
 if __name__ == "__main__":
     unittest.main()

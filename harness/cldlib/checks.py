@@ -39,6 +39,7 @@ CRITERIA_TITLE = "완료 기준"      # 마스터 플랜의 완료 기준 절(``
 CRITERIA_EXACT_RE = re.compile(r"(?:[\d.]+\s*)?완료\s*기준")   # 번호를 뗀 제목이 «완료 기준» 인 머리(«0.2 완료 기준»)
 CRITERIA_MSG = "판정 기준을 건드렸다. 판정 줄을 «지금 필요»로 할지 검토한다"
 HYPHEN_STEP_RE = re.compile(r"(?P<token>.+)-C\d+[0-9A-Za-z]*")   # 하이픈 커밋 단계 id(``P1-C1`` · ``P5-C1b``) — T-29
+RULE_RE = re.compile(r"(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}")   # 구분선(틀의 ``---`` · ``***`` · ``___``) — 항목 구간 끝에서 뗀다(T-39)
 
 
 @dataclass(frozen=True)
@@ -276,9 +277,9 @@ def check(cfg: Config, phase: Optional[str], gates_dir: Optional[str]) -> tuple[
 def _entry_unchanged(path: str, now: str, sid: str) -> tuple[Optional[bool], str]:
     """(지금 항목 ``sid`` 가 HEAD 판의 같은 id 항목과 같은가, 대 보지 못한 까닭) — T-23.
 
-    빈 줄 · 줄 끝 공백만 다르면 같다(``_solid``). HEAD 판에 그 id 절이 없으면(새 항목) 같지 않다. HEAD 판에서 항목으로 읽지 못하면
-    (표식이 없다 · 그 절이 표식 위에 있다) 표식과 상관없이 같은 id 절 모두와 대 보고, 절이 표식 줄을 품으면 그 앞에서 자른다.
-    HEAD 판과 대 보지 못하면(git 밖 문서 · HEAD 에 없는 문서) None 이다.
+    두 판의 구간에 같은 규칙(``_entry_body``)을 건다(T-39). 빈 줄 · 줄 끝 공백 · 구간 끝 구분선만 다르면 같다. HEAD 판에 그 id
+    절이 없으면(새 항목) 같지 않다. HEAD 판에서 항목으로 읽지 못하면(표식이 없다 · 그 절이 표식 위에 있다) 표식과 상관없이 같은
+    id 절 모두와 대 본다. HEAD 판과 대 보지 못하면(git 밖 문서 · HEAD 에 없는 문서) None 이다.
     """
     head, why = _at_head(path)
     if head is None:
@@ -287,15 +288,23 @@ def _entry_unchanged(path: str, now: str, sid: str) -> tuple[Optional[bool], str
         olds = [handover.entry(head, sid)]
     except handover.HandoverError:
         olds = [s for s in mdtext.sections(head) if s.id == sid]     # 틀의 앞 절(`## 1.`)과 겹쳐도 같은 것이 하나라도 있으면 같다
-    cur = handover.entry(now, sid)
-    mine = _solid(mdtext.split_lines(now)[cur.start:cur.end])
+    mine = _entry_body(mdtext.split_lines(now), handover.entry(now, sid))
     lines = mdtext.split_lines(head)
-    for s in olds:
-        seg = lines[s.start:s.end]
-        seg = seg[:next((k for k, l in enumerate(seg) if l.strip() == handover.MARKER), len(seg))]
-        if _solid(seg) == mine:
-            return True, ""
-    return False, ""
+    return any(_entry_body(lines, s) == mine for s in olds), ""
+
+
+def _entry_body(lines: list[str], sec: mdtext.Section) -> list[str]:
+    """``check`` 1 이 대 보는 항목 구간 — 문서의 표식 줄이 구간 안에 있으면 그 앞에서 자르고(``_solid``) 끝의 구분선을 뗀다.
+
+    문서의 표식 줄은 ``handover`` 가 항목을 찾는 줄(첫 표식 줄)이다. 지금 판과 HEAD 판에 같은 규칙을 건다(T-39). 표식 뒤의 항목에는
+    그 줄이 들 수 없으므로 정상 경로는 자르지 않는다. 항목 안의 다른 표식 줄(인용)은 본문이다. 한쪽만 자르면 인용한 표식이 든
+    항목(꼴 ㉮)과 HEAD 의 «항목 · 표식 · ---» 에서 표식 줄만 항목 위로 옮긴 문서(꼴 ㉯)에서 안 고친 항목이 «다르다» 로 공허 통과한다.
+    """
+    mark = next((i for i, l in enumerate(lines) if l.strip() == handover.MARKER), -1)
+    body = _solid(lines[sec.start:mark if sec.start < mark < sec.end else sec.end])
+    while body and RULE_RE.fullmatch(body[-1].strip()):
+        body.pop()
+    return body
 
 
 def _plan_row(cfg: Config, sid: Optional[str]) -> Item:

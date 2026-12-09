@@ -5,7 +5,8 @@
     skills/*           → <대상>/.claude/skills/<이름>/
     agents/*.md        → <대상>/.claude/agents/
     hooks/hooks.json   → <대상>/.claude/settings.json 의 hooks 에 합친다(있는 설정은 보존 · 옛 판 matcher 는 고침 · 백업 .cldbak)
-    harness/           → <대상>/.cld/harness/ (다시 돌리면 사본 판이 이 도구보다 낮을 때만 올린다)
+    harness/           → <대상>/.cld/harness/ (다시 돌리면 사본이 없거나 판이 이 도구보다 낮을 때만 깐다 · 그때 이 판이 설정을
+                         못 읽으면 아무것도 바꾸지 않고 exit 2)
     + cld.py init      → 문서 셋 · tasks · 규칙 · 설정(있는 파일은 건너뜀 · 설정이 이미 있으면 이 단계를 통째로 건너뜀)
     --cursor           → <대상>/.cursor/rules/cld-*.mdc (규칙은 항상 적용 · 스킬은 요청 시)
 있는 스킬 · 에이전트 사본은 덮지 않는다. 원본과 다른 사본은 수만 알리고, 갱신은 `cld.py init --upgrade-copies` 가 한다.
@@ -61,6 +62,13 @@ def _copy_tree(src: str, dst: str, force: bool, dry: bool, out: list) -> None:
                 os.makedirs(os.path.dirname(d), exist_ok=True)
                 shutil.copy2(s, d)
             out.append((os.path.relpath(d), "만듦"))
+
+
+def harness_to_lay(target: str) -> bool:
+    """재실행이 하네스 사본을 깔거나 올리는가 — 사본이 없거나, 판이 이 도구보다 낮다(``upgrade_harness_if_older`` 와 같은 비교)."""
+    have = copies.harness_version(os.path.join(target, ".cld", "harness"))
+    k_have, k_tool = copies.version_key(have), copies.version_key(__version__)
+    return not os.path.isdir(os.path.join(target, ".cld", "harness")) or (k_have is not None and k_tool is not None and k_have < k_tool)
 
 
 def upgrade_harness_if_older(target: str, out: list, dry: bool) -> None:
@@ -153,13 +161,15 @@ def main(argv: list[str]) -> int:
     os.chdir(target)
     out: list[tuple[str, str]] = []
     try:
+        rerun = os.path.isfile(os.path.join(target, ".cld", "config.toml")) and not a.force
+        if rerun and harness_to_lay(target):
+            initcmd.check_config(target)      # 하네스를 올리기 전에 — 이 판이 설정을 못 읽으면 아무 사본도 바꾸지 않는다(T-40)
         for d in sorted(os.listdir(os.path.join(TOOL_ROOT, "skills"))):
             _copy_tree(os.path.join(TOOL_ROOT, "skills", d), os.path.join(target, ".claude", "skills", d), a.force, a.dry_run, out)
         _copy_tree(os.path.join(TOOL_ROOT, "agents"), os.path.join(target, ".claude", "agents"), a.force, a.dry_run, out)
         stale = sum(d.state == "다름" for d in copies.compare_copies(target))     # 덮지 않은 사본 가운데 원본과 다른 것
         if stale and not a.force:
             out.append((".claude/skills · .claude/agents", f"⚠ 원본과 다른 사본 {stale}개 — `cld.py init --target <저장소> --upgrade-copies`"))
-        rerun = os.path.isfile(os.path.join(target, ".cld", "config.toml")) and not a.force
         if rerun:
             # 이미 깐 저장소다 — 다시 돌리는 것은 판 올리기다. 문서 틀 · tasks · 규칙 · 설정을 다시 깔지 않는다
             # (도입 저장소에 병렬 문서와 고르지 않은 규칙이 생기지 않게. 날짜가 바뀌면 문서 이름도 바뀐다)
