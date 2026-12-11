@@ -1,7 +1,7 @@
 # closed-loop-dev
 
 **Phase 단위 폐루프 개발 프로세스를 Claude Code 스킬 · 에이전트 · 훅 · 하네스로 재현하는 도구다.**
-마스터 세션 하나가 마스터 플랜의 일정을 지키며 Phase 마다 프롬프트를 낸다. 디벨롭 세션이 그 프롬프트로 구현하고, 독립 검증은 필요할 때와 출하 직전에만 다른 세션이 한다. 결과는 다시 마스터 세션으로 돌아간다.
+마스터 세션 하나가 마스터 플랜의 일정을 지키며 Phase 마다 프롬프트를 낸다. 디벨롭 세션이 그 프롬프트로 구현하고, 독립 검증은 필요할 때와 출하 직전에만 다른 세션이 한다. 확인하지 않은 사실이 다음 Phase 를 막으면 분석 세션이 그 사실을 잰다. 결과는 다시 마스터 세션으로 돌아간다.
 세션 사이의 기억은 문서 셋(마스터 플랜 · 세션 프롬프트 · 인수인계)에만 있다.
 
 실제 제품 개발(2026-09)에서 굳은 절차를 프로젝트와 무관한 형태로 떼어 냈다.
@@ -17,6 +17,8 @@ flowchart LR
   D -->|지금 필요 · 출하 직전| E[독립 검증 세션<br/>깨끗한 트리 · 관점 에이전트]
   E --> F[인수인계 보강<br/>🔴 고침 · 🟡 ⚪ 과제]
   F --> M
+  M -.->|여는 조건에 걸릴 때만| A[분석 세션<br/>질문 하나 · 리포트 · 재현 스크립트]
+  A -.->|인수인계 · 리포트| M
 ```
 
 | 단계 | 스킬 | 하네스 | 누가 |
@@ -26,14 +28,35 @@ flowchart LR
 | 계획 · Phase 나누기 | `cld-plan` | `cld.py status` | 마스터 세션 |
 | 세션 프롬프트 | `cld-prompt` | `cld.py prompt build <id>` | 마스터 세션 |
 | 구현 | `cld-implement` | `cld.py gates plan` · `gates run --changed HEAD` · `handover new` · `handover check` · `check` | 디벨롭 세션 |
-| 인수인계 | `cld-handover` | `cld.py handover new` · `handover check` | 디벨롭 · 검증 세션 |
+| 인수인계 | `cld-handover` | `cld.py handover new` · `handover check` | 디벨롭 · 검증 · 분석 세션 |
 | 독립 검증 | `cld-verify` | `cld.py verify scope` · `tree` · `gates run` · `patch` · `verify record` | 검증 세션(필요할 때 · 출하 직전 필수) |
+| 분석 | `cld-analyze` | `cld.py tree`(실행자 사본) · `verify scope`(실행자 규칙 문장) · `handover new` · `handover check` | 분석 세션(마스터 세션이 열 때만) |
 | 루프 닫기 | `cld-close` | `cld.py prompt build`(조립 확인) | 마스터 세션 |
 
-마스터 세션의 주 역할은 마스터 플랜의 일정(§2.2 일정 표 · §2.3 바깥 대기 표)을 지키는 것이다. 모든 디벨롭 · 검증 세션은 마스터 세션이 준 프롬프트로 열고, 마스터 세션은 개발을 하지 않는다. 할 일 목록은 규칙 `cld-process` 의 «마스터 세션이 하는 일» 이다.
+마스터 세션의 주 역할은 마스터 플랜의 일정(§2.2 일정 표 · §2.3 바깥 대기 표)을 지키는 것이다. 모든 디벨롭 · 검증 · 분석 세션은 마스터 세션이 준 프롬프트로 열고, 마스터 세션은 개발과 측정을 하지 않는다. 할 일 목록은 규칙 `cld-process` 의 «마스터 세션이 하는 일» 이다.
 
 에이전트 둘: `cld-reviewer`(관점 하나 · 읽기 전용 검토) · `cld-refuter`(반증 담당).
 훅 넷: 세션 시작 때 상태 주입 · 에이전트의 git 쓰기 거부(Bash · PowerShell 도구 · 가드레일) · 코드가 바뀌었는데 인수인계가 그대로면 멈출 때 알림 · 압축 직전 요약 지시(PreCompact).
+
+## 분석 세션 — 확인하지 않은 사실이 다음 Phase 를 막을 때
+
+분석 세션은 질문 하나를 재서 분석 리포트와 재현 스크립트로 돌려주는 세션이다. 마스터 세션이 여는 조건에 걸릴 때만 연다. 제품 코드 · 시험 · 게이트 정의는 고치지 않는다.
+
+| 여는 조건(하나에 걸리면 연다) | 열지 않는 경우(하나에 걸리면 열지 않는다) |
+|---|---|
+| ⓐ 다음 Phase 의 설계나 완료 기준이 확인하지 않은 사실에 달려 있다. 그 사실은 측정 · 재현 · 실험으로만 얻는다 | 마스터 세션이 읽기만으로 답할 수 있다 |
+| ⓑ 고친 증상이 다시 나온다 | 디벨롭 세션이 자기 Phase 안에서 잴 수 있다 |
+| ⓒ 사용자가 요청한다 | 결론이 어느 쪽이든 다음 일이 같다 |
+
+- 디벨롭 · 검증 세션은 인수인계에 «분석: 필요» 줄을 적을 수 있다. 여는 판단은 마스터 세션이 한다.
+- id 는 `A<번호>` 다. 마스터 세션이 Phase 표의 다음 대기 행 바로 앞에 행을 더하고, 세션 프롬프트 문서에 `## A<번호>.` 절을 쓴다. 꼴은 세션 프롬프트 틀의 «A1» 예시다.
+- 절차는 스킬 `cld-analyze` 의 여덟 단계다. 질문 고정 · 관찰 고정(재현 검산) · 경쟁 가설 · 측정 전 판정 기준 등록 · 실행 · 판정 · 고르는 결론 · 끝내기다. 판정 값은 확정 · 잠정 · 기각 · 가르지 못함이다. 확정은 등록한 기각 결과에 걸리지 않고 반증 담당(`cld-refuter`)이 CONFIRMED 로 본 결론뿐이다. 반증 담당은 모드와 상관없이 띄운다.
+- 🔴 · 🟡 분석 세션은 경쟁 가설 하나를 실행자 에이전트 하나에 맡긴다. 실행자는 `cld.py tree` 로 푼 사본에서 잰다. `EnterWorktree` 도구와 Agent 도구 · 워크플로의 worktree 격리(isolation)는 쓰지 않고, 에이전트는 격리 없이 띄운다. 셸 밖에서 worktree 를 만드는 이 길들은 git 가드 훅(매처 Bash · PowerShell)을 거치지 않는다.
+- 리포트와 재현 스크립트의 자리는 분석 프롬프트가 준다. 둘 다 저장소 안이다. 하네스는 리포트를 읽지 않으므로 설정 키가 없다.
+- 분석 세션은 게이트와 `check` 를 돌지 않고 CHANGELOG 를 고치지 않는다. 끝내기 점검은 `handover check` 와 계획 행이다. 인수인계 판정 줄은 늘 «독립 검증: 출하 전으로 미룸» 이다. 분석 스크립트는 저장소에 남고 다음 출하 직전 검증의 범위에 든다.
+- 재발 분석(ⓑ)의 리포트는 효과 확인 전까지 «갱신중» 이다. 효과 확인을 맡은 디벨롭 세션이 결과를 적고 «종결» 로 닫는다. 마스터 세션이 그 세션 프롬프트에 싣는다.
+- 🔴 을 찾으면 고치지 않고 멈춰 사용자에게 알린다. 고침은 마스터 세션이 바로 내는 디벨롭 세션이 한다.
+- 곁 파일 넷(`report-template.md` · `measurement.md` · `recurrence.md` · `executor-brief.md`)은 스킬 폴더에 있다. Cursor 복사 설치(`--cursor`)는 `SKILL.md` 만 `.mdc` 로 옮긴다. 곁 파일은 `.claude/skills/cld-analyze/` 에서 읽는다.
 
 ## 왜 이렇게 하나 — 원칙 여섯
 
@@ -60,6 +83,7 @@ flowchart LR
 | 게이트 증거 `summary.json` | «다 통과» 라는 말은 증거가 아니다 | Claude Code best practices · ETALS 방법론 §6(증거가 임시 폴더에만 남았다) | 게이트를 CI 가 커밋에 묶어 돌리고 그 기록을 남긴다 |
 | git 가드 | 에이전트는 규칙을 알아도 git 쓰기를 실행할 수 있다 | V1 🔴 B(실제 하위 세션의 여러 줄 명령에서 가드가 열렸다) | 플랫폼 권한 규칙이 하위 셸 · 치환까지 펼쳐 본다 |
 | 마스터 세션 | 일정 · 결정 · 범위를 한 곳이 쥐어야 단계가 늘지 않는다 | 근거가 약하다. ETALS 0.2.0 에서 일정은 병목이 아니었고 마스터성 문서 커밋이 47 % 였다 | 마스터 일이 표 칸 채우기에 머문다. 그러면 칸 자동 채우기를 검토한다 |
+| 분석 세션 · 측정 전 등록 | 결과를 본 뒤 기준을 고르면 원하는 답이 나온다. 구현 세션 안의 즉석 측정은 재현되지 않는다 | ETALS 에서 재현되지 않는 수치가 두 달 동안 인용됐다. 상관으로 세운 가설이 개입 실험에서 반증됐다 | 분석 세션이 여러 번 열렸는데 등록 정정 · 등록 뒤 주가 판정을 바꾼 일이 없다. 그러면 등록 절차를 줄인다 |
 | PreCompact 지시 | 압축 요약은 역할 · 미결 결정 · 기록 전 사실을 잃을 수 있다 | 규칙 `cld-process` «마스터 세션도 압축되면 기억을 잃는다». 측정은 없다(추정) | 압축 요약이 이것들을 늘 남기는 것을 확인한다 |
 
 ## 설치
@@ -140,7 +164,7 @@ python "<새 closed-loop-dev>/harness/cld.py" init --target <저장소> --upgrad
 
 ### 0.3.x 에서 0.4.0 으로 옮기기
 
-0.4.0 은 디벨롭 세션과 출하 직전 검증이 같은 검사를 두 번 도는 것을 걷는다. 새 명령 · 인자는 모두 선택이다. HEAD 에서 전부 돈 실행 하나로 출하 점검을 하던 흐름은 그대로 된다.
+0.4.0 은 디벨롭 세션과 출하 직전 검증이 같은 검사를 두 번 도는 것을 걷는다. 그리고 분석 세션을 더한다. 새 명령 · 인자는 모두 선택이다. HEAD 에서 전부 돈 실행 하나로 출하 점검을 하던 흐름은 그대로 된다.
 
 | 더한 것 | 무엇 | 쓰는 세션 |
 |---|---|---|
@@ -148,14 +172,15 @@ python "<새 closed-loop-dev>/harness/cld.py" init --target <저장소> --upgrad
 | `--changed` 의 watches 0 개 ⚠ | 단 게이트가 없어 전부 고른다고 알린다 | 디벨롭 |
 | `summary.json` 의 `changed_base` · `--only` 실행의 `skipped[]` | 증거 칸 | 검증 · 마스터 |
 | `ship check <판> --base-gates <폴더>` | 장부 head 에서 전부 돈 실행과 HEAD 의 `--changed` 실행을 짝으로 받는다 | 검증 · 마스터 |
+| 스킬 `cld-analyze` · 세션 프롬프트 틀의 «A1» 예시 | 분석 세션(«분석 세션» 절) | 분석 · 마스터 |
 
 옮기는 순서다.
 
-1. 하네스 · 사본을 올린다(0.3.0 옮기기 1 과 같다).
+1. 하네스 · 사본을 올린다(0.3.0 옮기기 1 과 같다). 복사 설치는 `--upgrade-copies` 가 빠진 사본 파일로 `cld-analyze` 폴더를 더한다. 갱신은 `.cursor/rules` 를 건드리지 않는다. Cursor 복사 설치는 `scripts/install.py --cursor` 를 다시 돌려 빠진 `cld-analyze.mdc` 를 더하고, 바뀐 규칙 · 스킬의 `.mdc` 는 손으로 옮긴다.
 2. 게이트에 `watches` 를 단다. 단 뒤 `gates plan --changed HEAD` 로 고르는 모양을 본다. 하나도 달지 않으면 `--changed` 가 늘 전부 고르고 ⚠ 를 낸다.
-3. 틀이 새로 쓰는 것을 손으로 옮긴다. 세션 프롬프트는 «쓰는 법» 5, 공통 블록의 «게이트» · «빌드» 줄, «끝낼 때» 의 게이트 줄, Phase 블록의 전용 시험 자리표시다. 마스터 플랜은 §2 원칙의 빌드 · 산출물 자리 문장, §2.1 공통 게이트 문단과 ⚠ 줄, 일정 · 대기 표 안내다. 인수인계는 «쓰는 법» 의 독립 검증 두 줄(이월 목록 · 검증 장부)이다.
+3. 틀이 새로 쓰는 것을 손으로 옮긴다. 세션 프롬프트는 «쓰는 법» 5, 공통 블록의 «게이트» · «빌드» 줄, «끝낼 때» 의 게이트 줄, Phase 블록의 전용 시험 자리표시다. 마스터 플랜은 §2 원칙의 빌드 · 산출물 자리 문장, §2.1 공통 게이트 문단과 ⚠ 줄, 일정 · 대기 표 안내다. 인수인계는 «쓰는 법» 의 독립 검증 두 줄(이월 목록 · 검증 장부)이다. 분석 세션을 쓰려면 세션 프롬프트 «쓰는 법» 3 의 분석 줄과 6, «A1» 예시 절, 인수인계 «쓰는 법» 의 분석 세션 문단도 옮긴다.
 4. 판을 끊는 Phase 의 풀빌드 · 산출물 시험 · 산출물 화면 확인을 출하 직전 검증 행으로 옮긴다.
-5. 규칙(cld-process · cld-verification)은 0.3.0 옮기기 2 처럼 손으로 합치거나 `--force-rules` 로 바꾼다.
+5. 규칙(cld-process · cld-verification)은 0.3.0 옮기기 2 처럼 손으로 합치거나 `--force-rules` 로 바꾼다. `cld-process` 에는 분석 세션의 행 · 여는 조건 · 루프 자리 · 🔴 예외가 더해졌다.
 
 ### C. 기존 문서가 있는 저장소(도입)
 
@@ -378,6 +403,20 @@ pytest 는 `count = '(\d+) passed'` · `count_min = 1` 이면 된다. 모두 건
 ## 라이선스
 
 MIT — `LICENSE`.
+
+### 출처 표기
+
+스킬 `cld-analyze` 의 절차 · 측정 규칙 · 재발 분석 · 실행자 브리프는 아래 원천의 골격을 한국어로 다시 쓴 것이다. 문장을 옮기지 않았고 도메인 낱말을 뺐다. 주력 원천은 이 도구를 처음 쓴 제품 저장소(ETALS)의 측정 방법론 문서와 분석 리포트다.
+
+| 원천 | 라이선스 | 저작권 | 가져온 것 |
+|---|---|---|---|
+| [K-Dense scientific-agent-skills](https://github.com/K-Dense-AI/scientific-agent-skills/tree/13385c7c4db02fdcc84a020752c07cce91ef780e/skills) | MIT | Copyright (c) 2025 K-Dense Inc. | 가설 · 실험 설계 · 통계 · 불확도 보고의 골격. 그 안의 arbor 스킬(Jin et al. 2026 의 HTR 방법)에서 실행자 계약과 선택 · 확인 데이터 분리 |
+| [obra/superpowers](https://github.com/obra/superpowers/tree/22f0b463e7a5e579904dd6211a520321035526f7/skills) | MIT | Copyright (c) 2025 Jesse Vincent | 체계적 디버깅 · 원인 거슬러 오르기 · 병렬 위임이 맞지 않는 조건 |
+| [LichAmnesia/lich-skills debug-hypothesis](https://github.com/LichAmnesia/lich-skills/blob/77d374ef417cb37ac0dcf54902904b41db35d92e/skills/debug-hypothesis/SKILL.md) | MIT | Copyright (c) 2026 Shen Huang (LichAmnesia) | 가설마다 찬반 근거 · 판별 시험 · 기록 |
+| [anthropics/claude-cookbooks research_lead_agent](https://github.com/anthropics/claude-cookbooks/blob/66ab04adc6725c887aa1bafe5cd1fc75e98a47e4/patterns/agents/prompts/research_lead_agent.md) | MIT | Copyright (c) 2023 Anthropic | 하위 에이전트 브리프의 요소 |
+| anthropics/claude-plugins-official 의 claude-for-manufacturing | Apache-2.0 | 저작권 줄 없음(작성자 Anthropic) | 재발 판정 넷 · 못 버틴 고침의 두 갈래(원인이 틀림 · 고침이 들어가지 않음) · 시각 맞추기 · 사건 창 밖 데이터를 근거로 쓰지 않기 · 원인 사슬 고리마다의 근거 · 점검 세 상태 · 후보마다 확인 시험과 기각 시험 · 가장 싼 판별 시험 · 고침마다 끊는 고리 · 계산 출력 인용. 생각만 다시 썼다 |
+
+MIT 원천의 저작권 고지와 허락 고지 전문은 각 원천 저장소의 라이선스 파일에 있다. CC BY-NC-SA 4.0 인 원천(scientific-agent-skills 의 what-if-oracle)은 쓰지 않았다.
 
 ## 개발
 

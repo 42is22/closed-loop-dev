@@ -1,6 +1,6 @@
 {
   "name": "closed-loop-dev",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "폐루프 개발 프로세스 — 마스터 세션(일정 · 프롬프트) → 디벨롭 세션 → 인수인계 → 독립 검증(필요할 때 · 출하 직전) → 마스터 세션. 스킬 · 에이전트 · 훅 · 하네스.",
   "author": {
     "name": "Nam Seonho"

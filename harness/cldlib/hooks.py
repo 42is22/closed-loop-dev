@@ -66,7 +66,7 @@ TAG_READ = {"-l", "--list", "--contains", "--no-contains", "--points-at", "--mer
 CONTINUATION_RE = re.compile(r"[\\`]\r?\n")   # 줄 이음 꼴: bash 의 \ · PowerShell 의 ` 바로 뒤 줄바꿈
 CONTEXT_MAX = 4000                            # 세션 시작 문맥 상한(자). Claude Code 의 additionalContext 상한은 10,000자다
 # PreCompact 훅이 내는 압축 요약 지시(계획 §S5). Claude Code 의 상한은 훅마다 10,000자다
-COMPACT_INSTRUCTIONS = ("압축 요약에 반드시 남긴다: 이 세션의 역할(마스터 · 디벨롭 · 검증) · 문서 셋 이름 · 지금 Phase 또는 커밋 단계 · "
+COMPACT_INSTRUCTIONS = ("압축 요약에 반드시 남긴다: 이 세션의 역할(마스터 · 디벨롭 · 검증 · 분석) · 문서 셋 이름 · 지금 Phase 또는 커밋 단계 · "
                         "사용자에게 아직 묻지 않은 결정과 이미 받은 답(날짜) · 고친 파일 · 게이트 증거 경로 · 인수인계에 아직 적지 않은 것.")
 
 
@@ -520,7 +520,8 @@ def session_start() -> int:
         text = f"[closed-loop-dev] 상태를 읽지 못했다: {type(e).__name__}: {e}"
     ledger_line = f"\n  {repo}" if repo else ""
     tail = ("\n  폐루프: 마스터 세션(일정 · 프롬프트 · 결정) → 디벨롭 세션(프롬프트로 연다 · 한 Phase) → 독립 검증 세션(필요할 때만 · 출하 직전 필수)"
-            " → 마스터 세션. 프롬프트(cld-head) 없이 연 세션은 마스터 세션이다(스킬 cld-master). 규칙: .claude/rules/cld-*.md")
+            " → 마스터 세션. 분석 세션(마스터가 열 때만 · 질문 하나)은 확인하지 않은 사실을 재서 리포트로 마스터 세션에 돌려준다."
+            " 프롬프트(cld-head) 없이 연 세션은 마스터 세션이다(스킬 cld-master). 규칙: .claude/rules/cld-*.md")
     if len(text) + len(ledger_line) + len(tail) > CONTEXT_MAX:
         cut = "\n  … 잘렸다 — 전체는 `python .cld/harness/cld.py status`"
         if len(ledger_line) > CONTEXT_MAX // 4:          # 장부 줄이 상한을 다 먹지 않게(실제 줄은 백여 자)

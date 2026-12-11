@@ -511,7 +511,7 @@ class TestHooks(InitedRepo):
         ev = json.dumps({"cwd": self.tmp, "hook_event_name": "PreCompact", "trigger": "auto", "custom_instructions": None})
         r = _run(["hook", "pre-compact"], self.tmp, ev)
         self.assertEqual((r.returncode, r.stdout), (0, hooks.COMPACT_INSTRUCTIONS + "\n"), r.stderr)
-        for want in ("역할(마스터 · 디벨롭 · 검증)", "문서 셋 이름", "게이트 증거 경로", "인수인계에 아직 적지 않은 것"):
+        for want in ("역할(마스터 · 디벨롭 · 검증 · 분석)", "문서 셋 이름", "게이트 증거 경로", "인수인계에 아직 적지 않은 것"):
             self.assertIn(want, r.stdout)
         self.assertLess(len(r.stdout), 10000)                                   # Claude Code 의 훅마다 상한
         Path(self.tmp, ".cld", "config.toml").write_bytes(b"[[[\n")             # 깨진 설정 — 지시는 설정 값을 쓰지 않는다
@@ -1633,7 +1633,9 @@ class TestCommitStepId(InitedRepo):
         self.assertIn("하네스가 읽는 id 꼴", out)                                 # 첫 토큰도 못 읽으면 읽지 못할 머리를 권하지 않는다
         self.assertNotIn("`## P5.1. …`", out)
         Path(plan).write_text(good_plan, encoding="utf-8")
-        good_sp = Path(sp).read_text(encoding="utf-8")
+        # S9(0.4.0): 틀의 A1 예시 절을 뗀다 — 이 시험은 P1 이 마지막 울타리 절이어야 닫히지 않은 울타리를 만든다(사용자 승인 2026-12-11)
+        good_sp = re.sub(r"\n## A1\. .*?(?=\n## 변경 이력)", "\n", Path(sp).read_text(encoding="utf-8"), count=1, flags=re.S)
+        self.assertNotIn("```cld-body", good_sp.split("\n## P1.", 1)[1].split("```cld-body", 1)[1])   # P1 뒤에 다른 울타리 절이 없다
         Path(sp).write_text(good_sp.replace("\n## 변경 이력", "\n```text\n닫지 않은 울타리\n\n## 변경 이력", 1), encoding="utf-8")
         st = status.collect(self.cfg())
         self.assertIsNone(st.prompt_section)                                      # 절이 없다고 오진하지 않는다
@@ -3834,6 +3836,88 @@ class TestS8PairUnitT43(unittest.TestCase):
         self.assertIsNone(evidence.pair_head_problem(S(), "L", "H", True))       # checks 는 두 쪽을 따로 부른다
         self.assertIsNone(evidence.pair_base_problem(base, "L"))
         self.assertIn("전부 돈 실행이 아니다(only:a)", evidence.pair_base_problem(S(head="L", selected_by="only:a"), "L") or "")
+
+
+# ───────────────────────────── S9 — 분석 세션(스킬 cld-analyze) ─────────────────────────────
+
+ANALYZE_FILES = ("SKILL.md", "report-template.md", "recurrence.md", "measurement.md", "executor-brief.md")
+
+
+class TestS9AnalyzeSession(InitedRepo):
+    """S9(0.4.0): 분석 세션 — 스킬 다섯 파일이 설치 경로에 실리고 · 틀의 A1 절이 조립되고 · 훅 문구가 분석 세션을 안다."""
+
+    def _same(self, target: str) -> None:
+        for f in ANALYZE_FILES:
+            dst = Path(target, ".claude", "skills", "cld-analyze", f)
+            self.assertTrue(dst.is_file(), dst)
+            self.assertEqual(dst.read_bytes().replace(b"\r\n", b"\n"),
+                             Path(ROOT, "skills", "cld-analyze", f).read_bytes().replace(b"\r\n", b"\n"), f)
+
+    def test_copy_install_and_upgrade_copies_carry_five_files(self):
+        tmp = tempfile.mkdtemp(prefix="cld_s9_copy_")
+        try:
+            r = _install(tmp, "--cursor")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self._same(tmp)                                                      # Cursor 설치도 곁 파일은 .claude/skills 에 깐다
+            self.assertTrue(os.path.isfile(os.path.join(tmp, ".cursor", "rules", "cld-analyze.mdc")))
+            shutil.rmtree(os.path.join(tmp, ".claude", "skills", "cld-analyze"))   # 0.3.x 복사 설치 꼴: 새 스킬 폴더가 없다
+            r = _run(["init", "--target", tmp, "--upgrade-copies"], tmp)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self._same(tmp)
+            self.assertEqual(r.stdout.count("cld-analyze/"), len(ANALYZE_FILES), r.stdout)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_template_a1_section_builds(self):
+        doc = Path(self.cfg().path(self.cfg().session_prompts)).read_text(encoding="utf-8")
+        y = prompt.build(doc, "A1", "Demo")
+        self.assertEqual((y.mode, y.parts), ("🟡", ("head", "common", "A1", "multi")))
+        self.assertLessEqual(y.head_lines, 10)
+        self.assertTrue(y.text.startswith("🟡 이번 세션 = Demo 프로젝트 · A1"), y.text[:60])
+        for want in ("스킬 cld-analyze", "공통 블록과 다른 점: 게이트와 check 를 돌지 않는다", "cld-analyze 의 «끝내기»",   # 본문의 덮개 줄(머리와 겹치지 않는 문구)
+                     "다중 에이전트 블록과 다른 점", "독립 검증: 출하 전으로 미룸"):
+            self.assertIn(want, y.text)
+        self.assertNotIn("ultra" + "code", y.text.lower())
+        g = prompt.build(doc, "A1", "Demo", mode="🟢")
+        self.assertNotIn("multi", g.parts)
+        for want in ("🔴 · 🟡 면 다중 에이전트 블록이 붙는다", "다중 에이전트 블록과 다른 점(🔴 · 🟡 일 때)",   # 🟢 조립본이 붙지 않은
+                     "🟢 면 실행자 없이", "반증 담당(모드와 상관없이)",                               # 블록 · 실행자를 무조건 지시하지 않는다
+                     "worktree 격리(isolation)를 쓰지 않는다"):                                     # 머리의 격리 금지는 모드와 상관없다
+            self.assertIn(want, g.text)
+        self.assertNotIn("A1 블록 → 다중 에이전트 블록", g.text)
+        r = prompt.build(doc, "A1", "Demo", mode="🔴")
+        self.assertTrue(r.text.split("\n")[0].lower().startswith("ultra" + "code · 🔴"))
+        self.assertEqual(prompt.build(doc, "P1", "Demo").parts, ("head", "common", "P1"))   # 예시 절이 P1 을 가리지 않는다
+        out = os.path.join(self.tmp, "a1.txt")
+        self.assertEqual(_run(["prompt", "build", "A1", "--out", out], self.tmp).returncode, 0)
+        plan = self.cfg().path(self.cfg().master_plan)                           # 마스터가 A 행을 다음 대기 행 앞에 끼우면 «다음» 이다
+        Path(plan).write_text(Path(plan).read_text(encoding="utf-8").replace("| P1 |", "| A1 |", 1), encoding="utf-8")
+        st = status.collect(self.cfg())
+        self.assertEqual(st.next_phase.phase, "A1")
+        self.assertTrue(st.prompt_section)
+
+    def test_skill_files_scanned_and_plain(self):
+        word = "ultra" + "code"
+        walked = {os.path.relpath(os.path.join(b, f), ROOT).replace("\\", "/")
+                  for b, _d, fs in os.walk(os.path.join(ROOT, "skills")) for f in fs}
+        for f in ANALYZE_FILES:
+            rel = f"skills/cld-analyze/{f}"
+            self.assertIn(rel, walked)                                           # 낱말 검사(TestRepoInvariants)가 훑는 자리다
+            text = Path(ROOT, rel).read_text(encoding="utf-8")
+            self.assertGreater(len(text.splitlines()), 20, rel)                  # 빈 파일로 통과하지 않는다
+            self.assertNotIn(word, text.lower(), rel)
+            for w in ("크레인", "비콘", "임상"):                                  # 원천의 도메인 낱말은 벗긴다(계획 §S9)
+                self.assertNotIn(w, text, rel)
+        skill = Path(ROOT, "skills", "cld-analyze", "SKILL.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(skill.splitlines()), 90)                        # 계획 §S9: frontmatter 포함 90줄 안
+        for f in ANALYZE_FILES[1:]:
+            self.assertIn(f"`{f}`", skill)                                       # 곁 파일은 SKILL.md 가 언제 읽을지 가리킬 때만 읽힌다
+
+    def test_hook_texts_name_analysis_session(self):
+        self.assertIn("역할(마스터 · 디벨롭 · 검증 · 분석)", hooks.COMPACT_INSTRUCTIONS)
+        ctx = json.loads(_run(["hook", "session-start"], self.tmp, json.dumps({"cwd": self.tmp})).stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("폐루프: 마스터 세션", ctx)
+        self.assertIn("분석 세션(마스터가 열 때만", ctx)
 
 
 if __name__ == "__main__":
