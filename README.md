@@ -25,7 +25,7 @@ flowchart LR
 | 일정 · 진행 관리 | `cld-master` | `cld.py status` · `ship check` | 마스터 세션(프롬프트 없이 연 세션 · 오래 간다) |
 | 계획 · Phase 나누기 | `cld-plan` | `cld.py status` | 마스터 세션 |
 | 세션 프롬프트 | `cld-prompt` | `cld.py prompt build <id>` | 마스터 세션 |
-| 구현 | `cld-implement` | `cld.py gates run` · `handover new` · `handover check` · `check` | 디벨롭 세션 |
+| 구현 | `cld-implement` | `cld.py gates plan` · `gates run --changed HEAD` · `handover new` · `handover check` · `check` | 디벨롭 세션 |
 | 인수인계 | `cld-handover` | `cld.py handover new` · `handover check` | 디벨롭 · 검증 세션 |
 | 독립 검증 | `cld-verify` | `cld.py verify scope` · `tree` · `gates run` · `patch` · `verify record` | 검증 세션(필요할 때 · 출하 직전 필수) |
 | 루프 닫기 | `cld-close` | `cld.py prompt build`(조립 확인) | 마스터 세션 |
@@ -39,7 +39,7 @@ flowchart LR
 
 1. **세션은 기억을 물려받지 못한다.** 그래서 인수인계가 모든 세션 프롬프트의 «먼저 읽을 것» 1번이다.
 2. **안 읽히는 문서는 없는 것보다 나쁘다.** 인수인계는 네 칸 고정(깨지기 쉬운 것 · 되돌리는 법 · 믿지 말 것 · 다음 사람에게)이고 항목 하나가 한 쪽을 넘지 않는다.
-3. **검증은 구현과 다른 세션이 하되, 필요할 때와 출하 직전에만 한다.** 커밋마다 검증하면 일정의 절반이 검증이 된다. 출하 직전에는 반드시 한 번 하고, 그 전에는 밖으로 나가는 출력 · 안전 경로가 바뀐 위에 다음 단계가 쌓일 때만 연다. 지금 고치는 결함은 🔴(운용 · 안전 · 데이터 손실)뿐이고 🟡 · ⚪ 는 과제로 넘긴다. 평문 게이트가 원리상 못 보는 경로(난독화 · 패키징 · 설치 · 외부 장비)는 산출물로 다시 시험한다.
+3. **검증은 구현과 다른 세션이 하되, 필요할 때와 출하 직전에만 한다.** 커밋마다 검증하면 일정의 절반이 검증이 된다. 출하 직전에는 반드시 한 번 하고, 그 전에는 밖으로 나가는 출력 · 안전 경로가 바뀐 위에 다음 단계가 쌓일 때만 연다. 지금 고치는 결함은 🔴(운용 · 안전 · 데이터 손실)뿐이고 🟡 · ⚪ 는 과제로 넘긴다. 평문 게이트가 원리상 못 보는 경로(난독화 · 패키징 · 설치 · 외부 장비)는 산출물로 다시 시험한다. 같은 검사는 그 결과가 권위를 갖는 세션에서 한 번 돈다. 디벨롭 세션은 변경이 닿는 게이트만 커밋 전에 돈다. 판을 끊는 Phase 의 풀빌드와 산출물 시험은 출하 직전 검증이 한다.
 4. **값 불변 주장은 흔든 입력으로 증명한다.** 기본값이 우연히 같아 가려지는 결함이 있다.
 5. **프롬프트는 짧게, 모드는 근거와 먼저.** 🔴 울트라코드 · 🟡 검토 워크플로 한 번 · 🟢 MAX. 권고는 기준 ⓐ ~ ⓓ(변경면 · 게이트가 못 보는 위험 · 되돌리기 어려움 · 독립 질문)로 고른다. 어느 기준에도 걸리지 않으면 🟢 다. 머리는 열 줄 안쪽.
 6. **결정은 사용자, 기록은 날짜와 함께. 일정은 마스터 세션이 지킨다.** 세션은 결정을 다시 묻지 않는다. Phase 와 커밋 단계를 늘리지 않는다 — 합치기부터 검토한다. 늘어날 기미는 마스터 세션이 먼저 알린다.
@@ -110,6 +110,7 @@ python "<새 closed-loop-dev>/harness/cld.py" init --target <저장소> --upgrad
 - `--upgrade-copies` 는 원본과 다른 스킬 · 에이전트 사본만 바꾸고 `<파일>.cldbak` 을 남긴다(다른 내용의 백업이 이미 있으면 `.cldbak.2` …). 사본이 깔린 저장소면 빠진 사본 파일과 빠진 사건의 cld 훅도 더한다. 옛 판이 깐 훅 matcher 와 옛 맨 꼴 명령(`$CLAUDE_PROJECT_DIR`)은 고치고, 사용자가 바꾼 matcher 는 두므로 손으로 고친다. 규칙은 손으로 고친 흔적이 흔하므로 `--force-rules` 를 줄 때만 바꾼다.
 - 둘 다 도구(플러그인 · 클론)의 `harness/cld.py` 로 돈다. 대상 저장소의 `.cld/harness` 사본에는 원본(skills · agents · rules)이 없다. 대상 사본이 도구보다 새 판이면 `init --upgrade-*` 는 거부한다(낡은 도구로 내리지 않는다).
 - 갱신 전에 새 도구로 `doctor` 나 `status` 를 돌아 설정을 읽는지 본다. 새 판은 옛 판이 받던 설정 꼴을 설정 오류로 볼 수 있다(0.3.1 의 문자열이 아닌 `expect`(목록 · 수 등)와 틀린 정규식 `expect`). 그런 설정으로 올리면 가드가 기본 규칙으로 돌아 `extra_deny` 가 꺼진다. 세션 시작 훅은 이것을 모델 문맥에만 알리고 사용자 화면에는 띄우지 않는다. 그래서 새 판이 설정을 못 읽으면 `init --upgrade-harness` · `--upgrade-copies` · 하네스를 올리는 `install.py` 재실행은 갱신을 거부한다(exit 2 · 사본 그대로). 플러그인 갱신은 하네스가 막지 못한다. 플러그인 사용자는 플러그인을 올리기 전에 새 판 클론의 `harness/cld.py` 로 이 확인을 한다.
+- 갱신 도구는 훅과 같은 python 으로 돈다. 판이 다른 Python 은 같은 `expect` 정규식을 다르게 읽을 수 있다.
 - 설정은 자동으로 고치지 않는다. 문서 셋을 더하려면 `[docsets.<이름>]` 을 손으로 적는다(아래 «설정»).
 
 ### 0.2.x 에서 0.3.0 으로 옮기기
@@ -136,6 +137,25 @@ python "<새 closed-loop-dev>/harness/cld.py" init --target <저장소> --upgrad
 5. 게이트에 `watches` 를 단다(`src/*` 꼴 — `code_paths` 처럼 폴더 이름만 적으면 맞지 않는다). 손으로 고르던 선택표가 있으면 옮긴다. 공허 통과를 긴 `expect` 로 막던 게이트는 `count` · `reject` 로 나눈다. 항목이 있는지는 `expect` 에 남기고, 0 · UNK 같은 금지 값만 `reject` 로 옮긴다. 게이트마다 `count` 는 하나다. 나누기 전에 그 `expect` 를 다른 코드(설치본 점검 스크립트 등)가 읽는지 본다. 읽으면 그 점검이 조용히 약해진다.
 6. 틀이 새로 쓰는 것은 손으로 옮긴다. `[handover] require_verdict = true`(판정 줄 필수) · 세션 프롬프트 공통 블록의 «되읽기» 와 «끝낼 때» 의 게이트 · `check` 줄 · «쓰는 법» 의 모드 기준 문구 · 마스터 플랜 결정 표의 두 칸이다. unittest 게이트가 있으면 0.3.1 틀의 모두 건너뜀 `reject` 와 줄 머리 `count` · `count_min` · `env` 의 `PYTHON_COLORS = "0"`(«게이트» 절)도 옮긴다. 틀은 새로 까는 저장소에만 들어간다.
 7. `gates run --tree` 를 쓰면 git 을 읽는 게이트에 `needs_git = true` 를 단다. `--tree` 는 게이트 환경에서 저장소 지정 변수를 지우고 트리 위로 `.git` 을 찾아 올라가지 못하게 한다. 그래서 git 을 읽는 게이트는 저장소를 찾지 못해 실패한다. `gates run --tree HEAD` 를 한 번 돌아 그렇게 실패하는 게이트만 고른다. 모든 게이트에 달지 않는다. `needs_git` 게이트는 저장소의 `.git` 을 함께 쓰므로 그만큼 깨끗한 트리 격리가 풀린다(«한계 · 주의»).
+
+### 0.3.x 에서 0.4.0 으로 옮기기
+
+0.4.0 은 디벨롭 세션과 출하 직전 검증이 같은 검사를 두 번 도는 것을 걷는다. 새 명령 · 인자는 모두 선택이다. HEAD 에서 전부 돈 실행 하나로 출하 점검을 하던 흐름은 그대로 된다.
+
+| 더한 것 | 무엇 | 쓰는 세션 |
+|---|---|---|
+| `gates plan [--only a,b \| --changed <base>]` | 돌지 않고 고른 것 · 뺀 것 · 이유를 표로 | 디벨롭 |
+| `--changed` 의 watches 0 개 ⚠ | 단 게이트가 없어 전부 고른다고 알린다 | 디벨롭 |
+| `summary.json` 의 `changed_base` · `--only` 실행의 `skipped[]` | 증거 칸 | 검증 · 마스터 |
+| `ship check <판> --base-gates <폴더>` | 장부 head 에서 전부 돈 실행과 HEAD 의 `--changed` 실행을 짝으로 받는다 | 검증 · 마스터 |
+
+옮기는 순서다.
+
+1. 하네스 · 사본을 올린다(0.3.0 옮기기 1 과 같다).
+2. 게이트에 `watches` 를 단다. 단 뒤 `gates plan --changed HEAD` 로 고르는 모양을 본다. 하나도 달지 않으면 `--changed` 가 늘 전부 고르고 ⚠ 를 낸다.
+3. 틀이 새로 쓰는 것을 손으로 옮긴다. 세션 프롬프트는 «쓰는 법» 5, 공통 블록의 «게이트» · «빌드» 줄, «끝낼 때» 의 게이트 줄, Phase 블록의 전용 시험 자리표시다. 마스터 플랜은 §2 원칙의 빌드 · 산출물 자리 문장, §2.1 공통 게이트 문단과 ⚠ 줄, 일정 · 대기 표 안내다. 인수인계는 «쓰는 법» 의 독립 검증 두 줄(이월 목록 · 검증 장부)이다.
+4. 판을 끊는 Phase 의 풀빌드 · 산출물 시험 · 산출물 화면 확인을 출하 직전 검증 행으로 옮긴다.
+5. 규칙(cld-process · cld-verification)은 0.3.0 옮기기 2 처럼 손으로 합치거나 `--force-rules` 로 바꾼다.
 
 ### C. 기존 문서가 있는 저장소(도입)
 
@@ -178,10 +198,10 @@ Python 3.11+ 표준 라이브러리만 쓴다. 대상 저장소에서 `python .c
 | `prompt build <id> [--mode 🔴\|🟡\|🟢] [--out f]` | 머리 + 공통 블록 + Phase 블록(+ 🔴 · 🟡 면 다중 에이전트 블록). 머리 열 줄 초과 · 🟢/🟡 의 울트라코드 낱말 · 블록 누락을 막는다. 머리 첫 줄의 모드 이모지가 고른 모드와 다르면 첫 줄을 고른 모드로 맞추고 알린다. 기본 셋이 아니면 기본 머리에 셋 안내 줄을 넣는다. 조립본이 `total_warn_lines` 를 넘거나 그 셋의 세 문서에 커밋 안 된 변경이 있으면(문서가 든 git 저장소 기준) stderr 로 경고한다 |
 | `handover new --phase <id> --title <t>` · `handover check [--phase id]` | 맨 위에 네 칸 틀 · 네 칸 유무 · 순서 · 빈 칸 · 자리표시 · 판정 줄(`require_verdict`) · 필수 줄(`required_lines`) · 줄 수 · 글자 수 · 머리 길이 · 못 읽는 머리. 커밋 단계는 `--phase "P4 C2"` |
 | `check [--phase id] [--gates d]` | 끝내기 점검(읽기만) — 아래 «끝내기 · 출하 점검». ✗ 가 있으면 exit 1 |
-| `ship check <판> [--gates d]` | 출하 점검(읽기만) — 아래 «끝내기 · 출하 점검». 태그는 달지 않고 명령만 보인다 |
+| `ship check <판> [--gates d [--base-gates d]]` | 출하 점검(읽기만) — 아래 «끝내기 · 출하 점검». 태그는 달지 않고 명령만 보인다 |
 | `doctor` | 설치 진단(읽기만) — 하네스 판 · 복사본 · 규칙 · 훅 matcher · 문서 셋 · Python. 설정을 읽으면 경고가 있어도 exit 0. 도구의 `cld.py` 로 돈다 |
 | `init --target <저장소> --upgrade-harness` · `--upgrade-copies [--force-rules]` | 하네스 사본 · 스킬 · 에이전트 사본 · 훅 matcher(· 규칙)를 새 판으로(`.cldbak` 백업). 복사 설치면 빠진 사건의 cld 훅도 더하고(0.2.x 사본의 PreCompact) 옛 맨 꼴 명령을 중괄호 꼴로 고친다. 도구의 `cld.py` 로 돈다. 대상 사본이 도구보다 새 판이거나 도구가 설정을 읽지 못하면 거부한다 |
-| `gates list` · `gates run [--out d] [--only a,b \| --changed <base>] [--tree <rev> [--eol repo\|checkout] [--overlay]]` | `[[gates]]` 를 group 순서로(같은 group 은 동시) · 로그 · `summary.txt` · `summary.json`(증거) · 하나라도 실패면 exit 1. 아래 «게이트» |
+| `gates list` · `gates plan [--only a,b \| --changed <base>]` · `gates run [--out d] [--only a,b \| --changed <base>] [--tree <rev> [--eol repo\|checkout] [--overlay]]` | `plan` 은 돌지 않고 고른 것 · 뺀 것 · 이유를 표로 낸다(`run` 과 같은 선택). `run` 은 `[[gates]]` 를 group 순서로(같은 group 은 동시) · 로그 · `summary.txt` · `summary.json`(증거) · 하나라도 실패면 exit 1. 아래 «게이트» |
 | `patch <spec.json> [--check]` | 정확한 자리 치환 — 자리는 정확히 N번 · 줄 끝(CRLF · LF) 보존 · 전부 또는 전무 |
 | `tree <rev> --out d [--subst T:]` | 커밋을 깨끗한 트리로(`git archive` · 추적 파일만) · Windows 긴 경로면 짧은 드라이브 |
 | `verify scope [<base> [<head>]] [--out f]` | 커밋 · 바뀐 파일 · 제안 관점 · 에이전트 공통 규칙 문장. `base` 가 없으면 검증 장부 마지막 줄의 head(장부가 없거나 비었으면 exit 2), `head` 기본은 `HEAD`. `[verify] evidence_dir` 가 있으면 기본 `--out` 은 `<evidence_dir>/V-NN_<head>/scope.md` |
@@ -223,7 +243,7 @@ handover = "C:/notes/b_handover.md"   # 저장소 밖 문서도 된다
 | `reject` | 정규식이 출력에 있으면 실패 «금지 문구: <첫 일치>». 공허 통과 문구(`Ran 0 tests`)를 막는다 |
 | `expect` | 정규식이 출력에 없으면 실패 «기대 문구 없음» |
 | `count` · `count_min` · `count_eq` | `count` 정규식의 마지막 일치에서 첫 그룹을 정수로 뽑는다. 못 뽑으면 «수 없음», 어기면 «수 <n>, 기대 ≥<m>» · «= <m>». `count_min` · `count_eq` 는 `count` 와 함께 쓴다 |
-| `watches` | glob 목록(fnmatch · `[verify.lenses]` 와 같다 — `*` 는 `/` 도 넘는다). `--changed <base>` 때 바뀐 파일이 하나라도 맞으면 돈다. 없는 게이트는 늘 돈다. `[hooks] code_paths` 와 달리 폴더 이름(`src` · `src/`)만으로는 아무 파일에도 맞지 않는다. `src/*` 로 쓴다 |
+| `watches` | glob 목록(fnmatch · `[verify.lenses]` 와 같다 — `*` 는 `/` 도 넘는다). `--changed <base>` 때 바뀐 파일이 하나라도 맞으면 돈다. 없는 게이트는 늘 돈다. 단 게이트가 하나도 없으면 `--changed` 는 전부 고르고, `gates plan` · `gates run` 이 ⚠ «watches 를 단 게이트가 없어 전부 고른다 …» 를 낸다. `[hooks] code_paths` 와 달리 폴더 이름(`src` · `src/`)만으로는 아무 파일에도 맞지 않는다. `src/*` 로 쓴다 |
 | `needs_git` | `--tree` 때 이 게이트에 `GIT_DIR`(저장소의 git 폴더) · `GIT_WORK_TREE`(풀린 트리)를 넣는다 |
 
 `expect` · `reject` · `count` 는 정규식 문자열이다. 목록 · 수 · 틀린 정규식은 읽을 때 설정 오류다.
@@ -247,9 +267,11 @@ env = { PYTHONIOENCODING = "utf-8", PYTHON_COLORS = "0" }
 
 pytest 는 `count = '(\d+) passed'` · `count_min = 1` 이면 된다. 모두 건너뜀은 «passed» 가 없어 «수 없음» 으로 실패한다.
 
+`gates plan` 은 `--changed <base>` · `--only` 를 `gates run` 과 같은 뜻으로 받는다. 게이트를 돌지 않고 고른 것 · 뺀 것 · 이유를 설정 순서의 표로 낸다(exit 0). 선택은 `gates run` 과 같은 함수(`gates.select`)다. `summary.json` 을 쓰지 않고 앞 실행의 증거도 지우지 않는다. `--tree` · `--eol` · `--overlay` · `--out` 은 받지 않는다(exit 2). `gates run --tree` 는 커밋된 설정과 `base..<rev>` 로 고르므로 선택이 다를 수 있다. 그 실행의 선택은 `skipped[]` 와 `[SKIP]` 줄로 본다. 디벨롭 세션은 `gates plan --changed HEAD` 로 선택을 보인 뒤 `gates run --changed HEAD` 로 돈다.
+
 실행 인자는 넷이다.
 
-- `--changed <base>` 의 바뀐 파일은 `base` 대비 작업 트리(추적 파일)와 추적 안 된 파일이다. `--tree` 와 함께면 `base..<rev>` 이고, `--overlay` 면 작업 트리 변경을 더한다. 이름 바꿈은 옛 경로와 새 경로를 둘 다 넣는다. 고른 게이트가 0 이면 ⚠ 와 함께 exit 0 이다. `--only` 와는 함께 쓰지 않는다.
+- `--changed <base>` 의 바뀐 파일은 `base` 대비 작업 트리(추적 파일)와 추적 안 된 파일이다. `--tree` 와 함께면 `base..<rev>` 이고, `--overlay` 면 작업 트리 변경을 더한다. 이름 바꿈은 옛 경로와 새 경로를 둘 다 넣는다. 고른 게이트가 0 이면 ⚠ 와 함께 exit 0 이다. `watches` 를 단 게이트가 하나도 없으면 ⚠ 를 낸다(위 `watches`). 기점은 커밋으로 풀어 `summary.json` 의 `changed_base` 에 남긴다. 커밋으로 풀지 못하면(트리 객체 등) stderr ⚠ 와 함께 null 이다. `--only` 와는 함께 쓰지 않는다.
 - `--tree <rev>` 는 `<out>/tree` 에 깨끗한 트리를 풀고 그 트리를 루트로 돈다. 설정도 트리 안의 `.cld/config.toml` 을 쓴다. 그 설정은 커밋된 것이고, `--overlay` 면 작업 트리의 것이다. 트리에 설정이 없으면 설정 오류다. 모든 게이트의 환경에서 호출자의 저장소 지정 변수(`GIT_DIR` · `GIT_WORK_TREE` · `GIT_INDEX_FILE` 등)를 지우고, 트리 위 폴더로 `.git` 을 찾아 올라가지 않게 `GIT_CEILING_DIRECTORIES` 를 둔다. 풀린 트리는 `git archive` 결과다. 그래서 `.gitattributes` 의 `export-ignore` 파일은 빠지고 `export-subst` 는 치환된다(`--overlay` 면 치환하지 않는다).
 - `--eol repo`(기본)는 `core.autocrlf` 만 끄고 푼다. `.gitattributes` 의 `text` · `eol` 규칙은 git 이 그대로 적용한다. 그래서 `eol=crlf` 파일은 CRLF 이고, `text=auto` 파일은 `core.eol`(Git for Windows 기본 CRLF)을 따른다. 저장된 바이트와 다를 수 있다. `--eol checkout` 은 체크아웃과 같은 줄 끝이다(`git archive` 는 `core.autocrlf` 와 `.gitattributes` 를 따른다 · 2026-12-07 Windows 실측).
 - `--overlay` 는 `--tree HEAD` 와만 쓴다. HEAD 위에 작업 트리의 바뀐 파일(HEAD 대비 · 추적 안 된 파일 포함 · `.gitignore` 제외)을 올린다. HEAD 대비 지운 경로는 뺀다. 작업 트리에서 지운 파일과 `git rm --cached` 로 추적을 끊은 파일이 여기 든다. 커밋 전 깨끗한 트리 시험에 쓴다. 임시 인덱스에서 git 이 커밋할 때처럼 정규화하므로 줄 끝이 섞이지 않는다.
@@ -265,9 +287,10 @@ pytest 는 `count = '(\d+) passed'` · `count_min = 1` 이면 된다. 모두 건
 | `head` · `dirty` · `dirty_digest` | 저장소 HEAD · 작업 트리가 HEAD 와 다른가 · `git diff HEAD --binary` 와 추적 안 된 파일의 목록 · 크기 · 수정 시각(링크는 대상 글)의 sha256(저장소 전체). git 이 아니면 셋 다 null. `--tree` 여도 저장소의 상태다 |
 | `state_error` | HEAD 는 읽었는데 지문을 읽지 못한 사유(객체 손상 등). 이때 `dirty` · `dirty_digest` 는 null 이고 게이트는 돈다 |
 | `started` · `finished` | ISO 시각. 중간에 멈추면 `finished` 가 null 이다 |
-| `selected_by` | `all` · `only:<이름들>` · `changed:<base>` |
+| `selected_by` | `all` · `only:<이름들>` · `changed:<base>`(`<base>` 는 친 글자 그대로) |
+| `changed_base` | `--changed` 의 기점을 푼 커밋(전체 해시). `--changed` 가 아니거나 커밋으로 풀지 못하면 null. `ship check` 5 의 짝이 장부 head 와 대 본다 |
 | `gates[]` | `name` · `ok` · `exit` · `seconds` · `note` · `count` · `selected_reason` |
-| `skipped[]` | `name` · `reason`(`--changed` 로 건너뛴 게이트) |
+| `skipped[]` | `name` · `reason`(`--changed` · `--only` 로 건너뛴 게이트) |
 
 ### 끝내기 · 출하 점검
 
@@ -279,7 +302,7 @@ pytest 는 `count = '(\d+) passed'` · `count_min = 1` 이면 된다. 모두 건
 | 2 판정 줄 | 항목의 «다음 사람에게» 칸에 `독립 검증: 지금 필요` 또는 `독립 검증: 출하 전으로 미룸` 이 있다 |
 | 3 계획 행 | 마스터 플랜 Phase 표에서 그 Phase 행(전체 id 먼저, 없으면 첫 토큰, 그래도 없으면 하이픈 커밋 단계 `P1-C1` 의 `P1`)의 상태 칸이 HEAD 판과 다르다. HEAD 판에서 하이픈 폴백은 지금 판이 그 폴백으로 행을 찾았을 때만 쓴다(새로 더한 정확한 행 `P1-C1` 은 «새 행» 이다) |
 | 4 CHANGELOG | `## [Unreleased]` 절에 HEAD 판에 없던 글이 있다(빈 줄만 바꾸거나 지우기만 한 것은 ✗). 판을 끊어 판 절(`## [<숫자로 시작하는 판 — 앞 v 허용>]`)이 늘었으면 `[Unreleased]` 와 이름 수가 바뀐 판 절의 글만 줄 다중 집합으로 HEAD 판과 대 본다. 옮긴 글 · 옮기며 바꾼 순서 · 판 절 이름 바꿈은 더한 글이 아니고, 그대로인 옛 판 절(검증 한 줄 · 끝의 링크 정의)의 고침도 세지 않는다(T-17 · 옮기기만 한 판 커밋은 ✗) |
-| 5 게이트 증거 | `--gates` 의 `summary.json` 이 지금의 작업 트리 것이다. 끝난 실행이고, 고른 게이트가 1 이상이며 전부 PASS 다. `--only` 실행은 ✗ 다(`--changed` 는 된다). `head` 가 HEAD 이고 `dirty_digest` 가 지금과 같다. `--tree` 실행이면 그 rev 가 HEAD 이고, 작업 트리가 HEAD 와 다르면 `--overlay` 여야 한다. `source_root`(게이트를 부른 설정 루트)가 지금 설정 루트다(같은 폴더인지는 실체로 본다). `--gates` 가 없으면 ✗ |
+| 5 게이트 증거 | `--gates` 의 `summary.json` 이 지금의 작업 트리 것이다. 끝난 실행이고, 고른 게이트가 1 이상이며 전부 PASS 다. `--only` 실행은 ✗ 다(`--changed` 는 된다). 디벨롭 세션의 기본은 `--changed HEAD` 다. 문서만 바꿔 고른 게이트가 0 이면 ✗ 이므로 그때는 `--changed` 없이 돈다. `head` 가 HEAD 이고 `dirty_digest` 가 지금과 같다. `--tree` 실행이면 그 rev 가 HEAD 이고, 작업 트리가 HEAD 와 다르면 `--overlay` 여야 한다. `source_root`(게이트를 부른 설정 루트)가 지금 설정 루트다(같은 폴더인지는 실체로 본다). `--gates` 가 없으면 ✗ |
 | 6 판정 기준 변경 | HEAD 대비 바뀐 파일이 `criteria_paths` 에 맞거나, `.cld/config.toml` 의 `[[gates]]` 가 HEAD 판과 다르거나(이름 · 칸), 마스터 플랜의 «완료 기준» 절이 바뀌었으면 ⚠ «판정 기준을 건드렸다. 판정 줄을 «지금 필요»로 할지 검토한다». 바뀐 것이 없어도 대 보지 못한 것(추적하지 않는 설정 · «완료 기준» 절 없음)이 있으면 ✓ 가 아니라 ℹ 다 |
 | 7 크기 | 인수인계 항목의 줄 수 · 글자 수 · 머리 길이, 이번 변경이 CHANGELOG 에 더한 글(4 와 같은 수)의 글자 수가 상한을 넘으면 ⚠. CHANGELOG 상한은 `max_section_chars` 다 |
 
@@ -291,12 +314,12 @@ pytest 는 `count = '(\d+) passed'` · `count_min = 1` 이면 된다. 모두 건
 | 2 CHANGELOG | `## [<판>]` 절이 있다. `[Unreleased]` 가 비지 않았으면 ℹ 를 더한다 |
 | 3 작업 트리 | 깨끗하다(저장소 전체) |
 | 4 검증 | 검증 장부 마지막 줄의 head 와 HEAD 의 코드(`code_paths` · 비었으면 장부 파일 밖 전부) 내용이 같다. 그 사이 커밋이 문서만 바꿨거나 squash · rebase 로 같은 코드를 다시 쓴 경우다. 다르면 ✗ — HEAD 가 자손이면 «미검증 코드 커밋 N개» 와 목록, 아니면 «앞 커밋이다» · «자손이 아니다». head 는 커밋 해시나 태그여야 한다(HEAD · 브랜치는 ✗). 이 저장소에 그 커밋이 없으면(squash 로 지운 가지를 받지 않은 클론) ✗ 다 — head 를 태그로 묶거나 squash 커밋을 head 로 하는 줄을 더한다. `code_paths` 가 추적 파일에 하나도 맞지 않으면 ✗ 다. 저장소 안 장부 파일은 코드에서 늘 뺀다. 장부 파일이 없으면 ℹ(옛 저장소) |
-| 5 게이트 증거 | HEAD 커밋의 증거다. 시험한 커밋(`--tree` 면 그 rev, 아니면 `head`)이 HEAD 이고, `--overlay` 가 아니며, `--tree` 가 아니면 `dirty` 가 false 다. `source_root` 가 지금 설정 루트다. `--only` · `--changed` 없이 전부 돈 실행이고 전부 PASS 다 |
+| 5 게이트 증거 | HEAD 의 증거다. 둘 가운데 하나를 받는다. (가) `--gates` 하나: HEAD 커밋에서 전부 돈 실행이다. 시험한 커밋(`--tree` 면 그 rev, 아니면 `head`)이 HEAD 이고, `--overlay` 가 아니며, `--tree` 가 아니면 `dirty` 가 false 다. `source_root` 가 지금 설정 루트다. `--only` · `--changed` 없이 돌았고 전부 PASS 다. (나) 짝: `--base-gates` 는 검증 장부 마지막 줄의 head 에서 (가)의 조건으로 전부 돈 실행이다. `--gates` 는 HEAD 에서 `--changed <그 head>` 로 돈 실행이다. 커밋 조건 · 전부 PASS · `source_root` 는 (가)와 같고, 고른 게이트 0 개도 받는다. 장부 head 의 실행이 일부 실행이면 ✗ 다. `changed_base` 가 없거나 장부 head 가 아니면 ✗ 다. 장부 head 와 HEAD 의 코드(`code_paths`) 내용이 다르면 ✗ 다(4 와 같은 기준). `--gates` 가 전부 돈 실행이면 (가)로 보고 `--base-gates` 는 보지 않는다(ℹ) |
 | 6 태그 | `v<판>` 이 HEAD 를 가리키면 ✓, 다른 커밋이면 ⚠, 없으면 ℹ 와 `git tag -a v<판> -m "…"`(태그는 사용자가 단다) |
 
-출하 흐름: 검증 세션이 기록(CHANGELOG 의 검증 한 줄 등)을 쓰고 사용자가 커밋하면 HEAD 가 검증한 head 뒤로 간다. 4 는 그 사이가 문서 커밋뿐이면 ✓ 지만, 5 는 HEAD 의 증거를 요구한다. 그래서 검증 세션이 커밋 뒤 깨끗한 HEAD 에서 `gates run` 을 한 번 더 돌고 그 폴더로 `ship check` 를 돈다. 마스터 세션은 게이트를 돌지 않고, 그 폴더로 `ship check` 를 다시 볼 수만 있다.
+출하 흐름: 검증 세션이 기록(CHANGELOG 의 검증 한 줄 등)을 쓰고 사용자가 커밋하면 HEAD 가 검증한 head 뒤로 간다. 4 는 그 사이가 문서 커밋뿐이면 ✓ 지만, 5 는 HEAD 의 증거를 요구한다. 그래서 검증 세션은 커밋 뒤 깨끗한 HEAD 에서 `gates run --changed <장부 head>` 를 돈다. 그 폴더를 `--gates` 로, 장부 줄의 증거(장부 head 에서 전부 돈 실행)를 `--base-gates` 로 함께 `ship check` 에 준다. HEAD 에서 전부 돈 실행 하나를 `--gates` 로 주는 흐름도 그대로 된다. 마스터 세션은 게이트를 돌지 않고, 그 두 폴더로 `ship check` 를 다시 볼 수만 있다. 그래서 두 폴더는 지워지지 않는 자리에 둔다.
 
-`verify record` 의 `--gates` 도 5 와 같은 «커밋의 증거» 여야 한다(시험한 커밋이 `--head`). 다만 일부만 돈 실행도 받고, 게이트 칸에 고른 방법을 붙인다(`3/3 · changed:abc1234`). FAIL 이 있는 실행은 받지 않는다. 범위가 거꾸로(`--head` 가 `--base` 의 조상)면 거부한다. 장부에 줄이 있으면 `--base` 는 마지막 head 이거나 그 앞이어야 한다(코드 내용이 같으면 된다 — squash 뒤). 빈 구간을 만들지 않기 위해서다. `--date` 는 `YYYY-MM-DD` 다.
+`verify record` 의 `--gates` 도 5 와 같은 «커밋의 증거» 여야 한다(시험한 커밋이 `--head`). 다만 일부만 돈 실행도 받고, 게이트 칸에 고른 방법을 붙인다(`3/3 · changed:abc1234`). 일부만 돈 실행을 장부 증거로 두면 `ship check` 5 의 짝(나)에 쓰지 못한다. 그때는 HEAD 에서 전부 돈 실행 하나를 준다. FAIL 이 있는 실행은 받지 않는다. 범위가 거꾸로(`--head` 가 `--base` 의 조상)면 거부한다. 장부에 줄이 있으면 `--base` 는 마지막 head 이거나 그 앞이어야 한다(코드 내용이 같으면 된다 — squash 뒤). 빈 구간을 만들지 않기 위해서다. `--date` 는 `YYYY-MM-DD` 다.
 
 ## 문서 형식의 약속
 
@@ -347,6 +370,7 @@ pytest 는 `count = '(\d+) passed'` · `count_min = 1` 이면 된다. 모두 건
 - 복사 설치의 훅은 저장소 최상위에서 연 세션에만 실린다. Claude Code(2.1.233 확인)는 프로젝트 설정을 현재 폴더의 `.claude/` 에서만 읽고 위로 올라가지 않는다. 그래서 하위 폴더(예: `src`)에서 연 세션에는 cld 훅이 없다. git 가드 · 세션 시작 문맥 · 멈춤 알림이 모두 없고, 없다는 알림도 없다.
 - POSIX(macOS · Linux) 실행은 시험하지 않았다. 대소문자를 가리는 파일 시스템은 Windows 의 폴더 단위 설정으로 시험 스위트만 돌렸다(V2).
 - PreCompact 훅이 exit 2 를 내면 Claude Code 는 압축을 막는다. 0.2.x 하네스는 `hook pre-compact` 를 모르는 인자로 보고 exit 2 다(`--upgrade-copies` 만 돌린 복사 설치 · 하네스를 0.2.x 로 되돌린 경우). 그래서 PreCompact 훅 명령만 끝에 `; exit 0` 을 붙여 늘 exit 0 이다(bash · sh · PowerShell 모두 · `|| true` 는 Windows PowerShell 5.1 에서 구문 오류다). 그 경우 지시는 나오지 않는다. 하네스를 함께 올린다.
+- `--changed` 의 선택은 `watches` 가 맞게 달렸다는 가정에 기댄다. `watches` 가 빠뜨린 의존(공용 모듈 · 설정 · 게이트가 읽는 문서)이 바뀌면 그 게이트는 돌지 않는다. 디벨롭 게이트가 놓친 것은 출하 직전 검증의 전부 돈 실행이 잡는다. `ship check` 5 의 짝은 장부 head 와 HEAD 의 코드 내용이 같을 때만 받는다. 그래서 짝이 놓칠 수 있는 것은 장부 head 뒤의 코드 밖 변경이다. 게이트 정의(`.cld/config.toml`) 변경도 여기 든다. 장부 head 뒤에 바꾸거나 새로 더한 게이트가 `watches` 를 달았으면 그 게이트는 짝의 어느 쪽에서도 돌지 않는다. 설정을 추적하는 저장소는 그런 게이트의 `watches` 에 `.cld/config.toml` 을 넣어 막는다. 설정을 추적하지 않는 저장소에서는 설정 변경이 바뀐 파일에 나오지 않아 막지 못한다(T-25). 그때는 HEAD 에서 전부 돈 실행 하나를 준다.
 - `gates run --out` 은 저장소 밖에 둔다. 안에 두면 로그가 작업 트리를 더럽혀 다음 실행의 `dirty` 가 참이 된다. `--tree` 의 `needs_git` 게이트는 저장소의 `.git`(인덱스 · ref)을 함께 쓴다. 그런 게이트는 git 을 읽기만 한다(`rev-parse` · `log` · `describe`). 그 게이트가 읽는 `HEAD` 는 `--tree <rev>` 의 `<rev>` 가 아니라 저장소 HEAD 다. `<rev>` 가 HEAD 가 아니면 HEAD 를 읽는 게이트는 다른 커밋을 본다. `--overlay` 는 참조 없는 git 객체를 `.git/objects` 에 남긴다(gc 가 치운다). 저장소의 인덱스와 작업 트리는 건드리지 않는다. 설정 루트가 git 최상위의 하위 폴더면 `needs_git` 의 `GIT_WORK_TREE`(그 폴더만 푼 트리)가 저장소 최상위와 맞지 않는다. 그런 저장소의 `needs_git` 게이트는 `rev-parse HEAD` 처럼 작업 트리를 보지 않는 명령만 쓴다.
 - 하네스는 문서 형식의 약속에 기댄다. 형식을 바꾸면 `templates/` 와 `harness/cldlib/` 의 읽는 곳(`mdtext.py` · `handover.py` · `status.py` 의 일정 · 대기 표 · `ledger.py` · `checks.py` 의 절 찾기)을 함께 고친다.
 - 스킬 · 규칙은 한국어다.
@@ -365,4 +389,4 @@ claude plugin validate .claude-plugin/plugin.json
 
 구조: `.claude-plugin/`(매니페스트) · `skills/` · `agents/` · `hooks/` · `rules/`(init 이 복사) · `templates/`(init 이 복사) · `harness/`(`cld.py` + `cldlib/`) · `scripts/install.py` · `tests/`.
 
-판은 다섯 곳에 적는다: `VERSION` · `CHANGELOG.md` 의 첫 판 절 · `.claude-plugin/plugin.json` · `.claude-plugin/marketplace.json` 의 `version` · `harness/cldlib/__init__.py` 의 `__version__`. 판을 끊을 때 다섯 곳을 함께 올린다(시험 `test_version_five_places_agree` 가 대 본다). `[Unreleased]` 의 글은 `## [<판>] - <날짜>` 절로 옮기고 빈 `## [Unreleased]` 를 위에 남긴다. 태그는 출하 직전 독립 검증을 통과한 뒤 사용자가 단다.
+판은 다섯 곳에 적는다: `VERSION` · `CHANGELOG.md` 의 첫 판 절 · `.claude-plugin/plugin.json` · `.claude-plugin/marketplace.json` 의 `version` · `harness/cldlib/__init__.py` 의 `__version__`. 판을 끊을 때 다섯 곳을 함께 올린다(시험 `test_version_five_places_agree` 가 대 본다). `[Unreleased]` 의 글은 `## [<판>] - <날짜>` 절로 옮기고 빈 `## [Unreleased]` 를 위에 남긴다. 출하 직전 검증은 마켓플레이스 설치본을 본다(스킬 `cld-verify` «배포 경로 설치본»). 판마다 `git archive <head>` 로 푼 트리와 `--plugin-dir` 로 준 트리를 `diff -r --strip-trailing-cr -x __pycache__` 로 대 본다. `git diff --stat v<직전 판>..<head> -- hooks/hooks.json` 이 비지 않은 판에서만 실제로 설치한다. 임시 프로젝트에서 `claude plugin marketplace add <깨끗한 트리>` 와 `claude plugin install closed-loop-dev@<마켓플레이스 이름> --scope local` 을 돈다(사용자 허락). 태그는 출하 직전 독립 검증을 통과한 뒤 사용자가 단다.

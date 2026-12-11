@@ -8,9 +8,12 @@
   ``--only`` 로 고른 일부 실행은 끝내기 증거가 아니다(``--changed`` 는 watches 로 고른 정당한 선택 — S3 결정).
 - 커밋의 증거(``commit_problem`` · ``verify record`` · ``ship check`` 5): 게이트가 커밋 하나에서 돌았나. 시험한 커밋
   (``--tree`` 면 그 rev, 아니면 head)이 맞고, 덧씌움이 아니며, ``--tree`` 가 아니면 작업 트리가 깨끗해야 한다
-  (사용자 결정 2026-12-07). 출하 증거는 전부 돈 실행(``selected_by = all``)이어야 한다.
+  (사용자 결정 2026-12-07). 출하 증거는 HEAD 에서 전부 돈 실행(``selected_by = all``) 하나이거나, 장부 마지막 head 에서
+  전부 돈 실행과 HEAD 에서 ``--changed <그 head>`` 로 돈 실행의 짝이다(``ship_pair_problem`` · 사용자 결정 2026-12-09 · T-43).
+  짝이면 ``--changed`` 기점(``changed_base``)이 장부 head 이고 두 커밋의 코드 내용이 같아야 한다. 짝의 HEAD 쪽은 고른
+  게이트 0 개도 받는다(사용자 결정 2026-12-11 · S8 — 바뀐 파일이 어느 watches 에도 맞지 않은 기록 커밋).
 
-어느 쪽이든 끝나지 않은 실행 · 고른 게이트 0 · FAIL 이 하나라도 있는 실행은 증거가 아니다. 게이트를 부른 설정 루트
+어느 쪽이든 끝나지 않은 실행 · 고른 게이트 0(짝의 HEAD 쪽 밖) · FAIL 이 하나라도 있는 실행은 증거가 아니다. 게이트를 부른 설정 루트
 (``source_root`` · 없으면 ``--tree`` 가 아닌 실행의 ``root``)가 지금 설정 루트여야 한다(한 git 저장소에 설정 루트가 둘이면
 다른 프로젝트의 증거를 받지 않는다). 같은 폴더인지는 철자가 아니라 실체로 본다.
 """
@@ -51,6 +54,7 @@ class Summary:
     selected_by: str
     gates: tuple[GateEv, ...]
     skipped: int
+    changed_base: Optional[str] = None   # --changed 기점을 실행 때 푼 커밋 해시(S8 — 0.4.0 앞 증거에는 없다)
 
     @property
     def passed(self) -> int:
@@ -93,7 +97,8 @@ def load(gates_dir: str) -> Summary:
                    dirty_digest=_opt(js, "dirty_digest", str, path), state_error=_opt(js, "state_error", str, path),
                    tree=_opt(js, "tree", str, path), overlay=bool(_opt(js, "overlay", bool, path)),
                    finished=_opt(js, "finished", str, path), selected_by=str(js.get("selected_by") or ""),
-                   gates=tuple(gates), skipped=len(skipped) if isinstance(skipped, list) else 0)
+                   gates=tuple(gates), skipped=len(skipped) if isinstance(skipped, list) else 0,
+                   changed_base=_opt(js, "changed_base", str, path))
 
 
 def _same_dir(a: str, b: str) -> bool:
@@ -104,11 +109,14 @@ def _same_dir(a: str, b: str) -> bool:
         return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
-def _run_problem(s: Summary, root: Optional[str]) -> Optional[str]:
-    """실행 자체가 증거가 못 되는 까닭(끝나지 않음 · 0개 · FAIL · 다른 설정 루트). 없으면 None."""
+def _run_problem(s: Summary, root: Optional[str], allow_empty: bool = False) -> Optional[str]:
+    """실행 자체가 증거가 못 되는 까닭(끝나지 않음 · 0개 · FAIL · 다른 설정 루트). 없으면 None.
+
+    ``allow_empty`` 는 ``ship check`` 5 짝의 HEAD 쪽(``--changed <장부 head>``)만 참이다 — 고른 게이트 0 개도 받는다(S8).
+    """
     if not s.finished:
         return "끝나지 않은 실행이다(finished 가 null) — 게이트를 끝까지 다시 돈다"
-    if not s.gates:
+    if not s.gates and not allow_empty:
         return f"고른 게이트가 0 이다({s.selected_by}) — 돈 게이트가 없는 실행은 증거가 아니다"
     failed = [g.name for g in s.gates if not g.ok]
     if failed:
@@ -149,9 +157,11 @@ def worktree_problem(s: Summary, now: RepoState, root: Optional[str] = None) -> 
     return None
 
 
-def commit_problem(s: Summary, commit: str, need_all: bool = False, root: Optional[str] = None) -> Optional[str]:
-    """게이트가 커밋 ``commit``(전체 해시) 하나에서 돌았나. 아니면 그 까닭(사용자 결정 2026-12-07 — 커밋의 증거만)."""
-    why = _run_problem(s, root)
+def commit_problem(s: Summary, commit: str, need_all: bool = False, root: Optional[str] = None,
+                   allow_empty: bool = False) -> Optional[str]:
+    """게이트가 커밋 ``commit``(전체 해시) 하나에서 돌았나. 아니면 그 까닭(사용자 결정 2026-12-07 — 커밋의 증거만).
+    ``allow_empty`` 는 ``_run_problem`` 에 넘긴다(짝의 HEAD 쪽만)."""
+    why = _run_problem(s, root, allow_empty)
     if why:
         return why
     tested = s.tree or s.head
@@ -164,5 +174,54 @@ def commit_problem(s: Summary, commit: str, need_all: bool = False, root: Option
         state = "모름" if s.dirty is None else "더러움"
         return f"작업 트리가 깨끗하지 않은 채 돈 증거다(dirty={state}) — 깨끗한 트리에서 돌거나 `gates run --tree <rev>` 로 돈다"
     if need_all and s.selected_by != "all":
-        return f"전부 돈 실행이 아니다({s.selected_by}) — 출하 증거는 --only · --changed 없이 돈다"
+        return (f"전부 돈 실행이 아니다({s.selected_by}) — 출하 증거는 HEAD 에서 --only · --changed 없이 돈 실행이거나, "
+                "장부 마지막 head 에서 전부 돈 폴더(--base-gates)와 함께 준 `--changed <장부 head>` 실행이다")
     return None
+
+
+def pair_head_problem(head_run: Summary, ledger_head: str, head: str, same_code: bool,
+                      root: Optional[str] = None) -> Optional[str]:
+    """``ship check`` 5 짝의 HEAD 쪽과 그 사이 코드. 없으면 None(사용자 결정 2026-12-09 · T-43 ⓪ 둘째).
+
+    장부 head 의 전부 실행(``pair_base_problem``)보다 먼저 본다. 여기서 걸리면 장부 head 에서 긴 전부 실행을 다시 돌아도
+    짝이 서지 않기 때문이다(S8 검토). 코드 내용 다름을 맨 앞에 본다. 증거를 다시 돌아도 풀리지 않는 사유다(S8 다시 검토).
+
+    Args:
+        head_run: HEAD 에서 ``--changed <장부 head>`` 로 돈 실행(``--gates``). 고른 게이트 0 개도 받는다(2026-12-11).
+        ledger_head: 장부 마지막 줄 head 의 커밋 해시(전체).
+        head: 지금 HEAD 커밋 해시(전체).
+        same_code: 장부 head 와 HEAD 의 코드(``code_paths``) 내용이 같은가(``ledger.since`` · ``ship check`` 4 와 같은 기준).
+    """
+    if not same_code:
+        return (f"장부 head({ledger_head[:12]})와 HEAD 의 코드 내용이 다르다 — 그 사이 코드 커밋은 독립 검증이 보지 않았다"
+                "(4 도 ✗). 그 커밋까지 검증을 다시 하고 장부 줄을 더한다")
+    if not head_run.selected_by.startswith("changed:"):
+        return (f"HEAD 의 증거(--gates)가 --changed 실행이 아니다({head_run.selected_by or '고른 방법 없음'}) — "
+                f"짝의 HEAD 쪽은 `gates run --changed {ledger_head[:12]}` 로 돈다")
+    why = commit_problem(head_run, head, root=root, allow_empty=True)
+    if why:
+        return f"HEAD 의 증거(--gates): {why}"
+    if head_run.changed_base is None:
+        return ("HEAD 의 증거(--gates)가 --changed 기점 커밋을 남기지 않았다(summary.json changed_base 없음 — 0.4.0 앞 하네스이거나 "
+                f"기점을 커밋으로 풀지 못했다) — 이 하네스로 `gates run --changed {ledger_head[:12]}` 를 다시 돈다")
+    if head_run.changed_base != ledger_head:
+        return (f"HEAD 의 증거(--gates)의 --changed 기점({head_run.changed_base[:12]})이 장부 head({ledger_head[:12]})가 아니다 — "
+                f"`gates run --changed {ledger_head[:12]}` 로 다시 돈다")
+    return None
+
+
+def pair_base_problem(base: Summary, ledger_head: str, root: Optional[str] = None) -> Optional[str]:
+    """``ship check`` 5 짝의 장부 head 쪽(``--base-gates``). 장부 head 커밋에서 ``--only`` · ``--changed`` 없이 돈 실행이어야 한다."""
+    why = commit_problem(base, ledger_head, root=root)
+    if why:
+        return f"장부 head 의 증거(--base-gates): {why}"
+    if base.selected_by != "all":
+        return (f"장부 head 의 증거(--base-gates)가 전부 돈 실행이 아니다({base.selected_by}) — "
+                f"장부 head({ledger_head[:12]})에서 --only · --changed 없이 돈 폴더를 준다")
+    return None
+
+
+def ship_pair_problem(base: Summary, head_run: Summary, ledger_head: str, head: str, same_code: bool,
+                      root: Optional[str] = None) -> Optional[str]:
+    """``ship check`` 5 의 짝 증거가 출하 증거가 못 되는 까닭. 없으면 None. 코드 · HEAD 쪽을 먼저, 장부 head 쪽을 뒤에 본다."""
+    return pair_head_problem(head_run, ledger_head, head, same_code, root) or pair_base_problem(base, ledger_head, root)

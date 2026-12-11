@@ -193,18 +193,51 @@ def cmd_patch(a) -> int:
     return 0
 
 
+def _cell(v: str) -> str:
+    """표 칸 글 — ``|`` 는 이스케이프하고 줄바꿈은 빈칸으로."""
+    return v.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+
+def _gates_plan(cfg: cfgmod.Config, sel: gatesmod.Selection, changed: list[str] | None) -> None:
+    """``gates plan`` 의 표 — 고른 것 · 뺀 것 · 이유(설정 순서). 게이트를 돌지 않고 ``summary.json`` 도 쓰지 않는다."""
+    why = {id(g): ("돈다", r) for g, r in sel.run}
+    why.update({id(g): ("뺀다", r) for g, r in sel.skipped})
+    where = f" · 바뀐 파일 {len(changed)}" if changed is not None else ""
+    print(f"gates plan — 고른 방법 {sel.by}{where}")
+    print("| 게이트 | group | 고름 | 이유 |")
+    print("|---|---|---|---|")
+    for g in cfg.gates:
+        mark, r = why[id(g)]
+        print(f"| {_cell(g.name)} | {g.group} | {mark} | {_cell(r)} |")
+    print(f"결과: 돈다 {len(sel.run)} · 뺀다 {len(sel.skipped)} — 돌지 않았다(같은 인자로 `gates run` 이 이대로 고른다)")
+
+
 def cmd_gates(a) -> int:
     cfg = _load(a.root)
     if a.action == "list":
         for g in cfg.gates:
             print(f"  group={g.group} {g.name}: {' '.join(g.cmd)}" + (f"  expect={g.expect!r}" if g.expect else ""))
         return 0
+    if a.action == "plan" and (a.tree or a.eol or a.overlay or a.out):
+        print("gates plan 은 --changed · --only 만 받는다(--tree · --eol · --overlay · --out 은 gates run 몫이다). "
+              "--tree 실행의 선택은 그 실행의 summary.json skipped[] 와 [SKIP] 줄로 본다", file=sys.stderr)
+        return 2
     if (a.eol or a.overlay) and not a.tree:
         print("--eol · --overlay 는 --tree <rev> 와 함께 쓴다", file=sys.stderr)
         return 2
     if a.only and a.changed:
         print("--only 와 --changed 는 함께 쓰지 않는다(게이트를 고르는 방법은 하나)", file=sys.stderr)
         return 2
+    if a.action == "plan":                       # 돌지 않는다 — 앞 실행의 summary.json 을 지우는 자리보다 먼저 끝낸다
+        changed = tree.changed_paths(cfg.root, a.changed) if a.changed else None
+        sel = gatesmod.select(cfg, a.only.split(",") if a.only else None, changed, a.changed)
+        gatesmod.require_gates(cfg, sel)
+        for w in sel.warnings:
+            print(f"⚠ {w}")
+        _gates_plan(cfg, sel, changed)
+        if a.changed and not sel.run:
+            print(f"⚠ 고른 게이트 0 — 바뀐 파일이 어느 watches 에도 맞지 않는다(--changed {a.changed}). 전부 돌리려면 --changed 를 뺀다")
+        return 0
     out = a.out or tempfile.mkdtemp(prefix="cld_gates_")
     stale = os.path.join(out, "summary.json")
     if os.path.exists(stale):                    # 시작 전에 실패해도 앞 실행의 증거가 이번 것처럼 남지 않게 한다
@@ -228,9 +261,18 @@ def cmd_gates(a) -> int:
         run_cfg = _load(tdir)
         git_env = (("GIT_DIR", tree.git_dir(cfg.root)), ("GIT_WORK_TREE", run_cfg.root))
     changed = tree.changed_paths(cfg.root, a.changed, full, a.overlay) if a.changed else None
+    base_commit = None
+    if a.changed:                                # 기점을 커밋 해시로 남긴다 — ship check 5 짝이 장부 head 와 대 본다(S8)
+        try:
+            base_commit = tree.resolve(cfg.root, a.changed)
+        except tree.TreeError as e:              # 커밋이 아닌 트리 객체 등 — 선택은 그대로 하고 증거에 기점이 없다고 알린다
+            print(f"⚠ --changed 기점을 커밋으로 풀지 못했다 — summary.json changed_base 는 null 이다"
+                  f"(ship check 5 의 짝 증거가 되지 못한다): {e}", file=sys.stderr)
     sel = gatesmod.select(run_cfg, a.only.split(",") if a.only else None, changed, a.changed)
+    for w in sel.warnings:                       # 돌기 전에 — 긴 게이트를 다 돈 뒤에 알면 늦다
+        print(f"⚠ {w}")
     res = gatesmod.run(run_cfg, out, sel=sel, git_env=git_env, tree_rev=full, eol=a.eol, overlay=a.overlay, state=state,
-                       source_root=cfg.root)
+                       source_root=cfg.root, changed_base=base_commit)
     for r in res:
         print(f"  [{'PASS' if r.ok else 'FAIL'}] {r.name} exit={r.exit} {r.seconds:.0f}s :: {r.note}")
     for g, why in sel.skipped:
@@ -341,7 +383,7 @@ def cmd_check(a) -> int:
 
 def cmd_ship(a) -> int:
     cfg = _load(a.root)
-    items = checks.ship_check(cfg, a.version, a.gates)
+    items = checks.ship_check(cfg, a.version, a.gates, a.base_gates)
     print(checks.render(f"ship check {a.version} — {cfg.project}", items))
     return checks.exit_code(items)
 
@@ -410,8 +452,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--root-dir", default="")
     s.set_defaults(fn=cmd_patch)
 
-    s = sub.add_parser("gates", help="설정의 게이트")
-    s.add_argument("action", choices=["run", "list"])
+    s = sub.add_parser("gates", help="설정의 게이트 — run(돈다) · plan(돌지 않고 고른 것 · 뺀 것 · 이유) · list")
+    s.add_argument("action", choices=["run", "plan", "list"])
     s.add_argument("--out", default="")
     s.add_argument("--only", default="", help="쉼표로 이름")
     s.add_argument("--changed", default="", metavar="BASE",
@@ -462,7 +504,10 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("ship", help="출하 점검(do-confirm · 읽기만)")
     s.add_argument("action", choices=["check"])
     s.add_argument("version")
-    s.add_argument("--gates", default=None, metavar="DIR", help="HEAD 에서 전부 돈 gates run --out 폴더(summary.json)")
+    s.add_argument("--gates", default=None, metavar="DIR",
+                   help="HEAD 에서 돈 gates run --out 폴더(summary.json) — 전부 돈 실행, 또는 --base-gates 와 함께 --changed <장부 head> 실행")
+    s.add_argument("--base-gates", default=None, metavar="DIR",
+                   help="검증 장부 마지막 head 에서 전부 돈 gates run --out 폴더 — --gates 가 --changed <그 head> 실행일 때 짝으로 준다")
     s.set_defaults(fn=cmd_ship)
 
     s = sub.add_parser("doctor", help="설치 진단(읽기만) — 하네스 판 · 복사본 · 규칙 · 훅 · 문서 셋 · Python")

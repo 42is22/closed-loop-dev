@@ -4,6 +4,22 @@
 
 ## [Unreleased]
 
+### S8 — T-43 · T-32 ⑥ · T-40 ④
+
+디벨롭 세션과 출하 직전 검증이 같은 검사를 두 번 돌던 것을 걷었다(T-43 · 사용자 결정 2026-12-09). 판은 끊지 않았다. S9 가 0.4.0 을 끊는다.
+
+- **T-43 ② `gates plan`**: 새 명령이다. `--changed <base>` · `--only` 를 `gates run` 과 같은 뜻으로 받는다. 게이트를 돌지 않고 고른 것 · 뺀 것 · 이유를 설정 순서의 표로 낸다. 선택은 `gates run` 과 같은 `gates.select` 다. `summary.json` 을 쓰지 않고 앞 실행의 증거도 지우지 않는다. `--tree` · `--eol` · `--overlay` · `--out` 은 exit 2 다(사용자 결정 2026-12-11). `--changed` 인데 `watches` 를 단 게이트가 하나도 없으면 `gates plan` · `gates run` 이 ⚠ «watches 를 단 게이트가 없어 전부 고른다» 를 낸다. `gates run --only` 도 뺀 게이트를 `[SKIP]` 줄과 `skipped[]` 에 남긴다(이유 «--only 에 없음» · 사용자 결정 2026-12-11).
+- **T-43 ① · ③ · ④ · ⑤ 문서**: 디벨롭 세션은 `gates plan --changed HEAD` 로 선택을 보인 뒤 `gates run --changed HEAD` 로 돈다. 판을 끊는 Phase 의 풀빌드 · 산출물 시험 · 산출물 화면 확인은 출하 직전 검증이 한다. 디벨롭 세션은 빌드 입력을 바꿀 때만 시험 빌드를 하고, 그 빌드는 출하본이 아니다. 마스터 플랜이 위험한 경로를 앞 Phase 로 당겼으면 그 풀빌드는 그 디벨롭 세션이 한다. 검증 세션은 산출물 시험 틀의 결함을 🔴 고침과 같은 절차로 고친다. 고친 시험의 음성 대조는 메인 루프가 돌고 반증 담당이 판정한다. 규칙 둘 · 스킬 여섯 · 틀 넷 · README 를 같은 변경에서 고쳤다.
+- **T-43 ⑥ `ship check` 5 짝**: 새 인자 `--base-gates` 를 두었다(사용자 결정 2026-12-11). `--gates` 는 HEAD 에서 `--changed <장부 head>` 로 돈 실행이고, `--base-gates` 는 검증 장부 마지막 head 에서 전부 돈 실행이다. 장부 head 의 실행이 일부 실행이면 ✗ 다. `--changed` 기점이 장부 head 가 아니면 ✗ 다. 장부 head 와 HEAD 의 코드 내용이 다르면 ✗ 다(4 와 같은 기준). 기점은 `gates run` 이 푼 커밋을 `summary.json` 의 새 필드 `changed_base` 로 남긴다. 그 필드가 없는 옛 증거는 짝에서 ✗ 다. 고른 게이트 0 개는 짝의 HEAD 쪽에서만 받는다. 짝은 코드 내용을 맨 앞에, 장부 head 의 전부 실행을 맨 뒤에 본다. 짝이 끝내 설 수 없는데 긴 실행을 다시 돌게 하지 않으려는 순서다. HEAD 에서 전부 돈 실행 하나를 주는 지금 흐름은 그대로 ✓ 다.
+- **T-32 ⑥**: 스킬 `cld-verify` 에 «배포 경로 설치본» 단계를 조건부로 넣었다. 저장소가 플러그인 마켓플레이스로 나갈 때 출하 직전 검증마다 트리를 대 보고, `hooks/hooks.json` 이 바뀐 판에서만 실제로 설치한다. 이 저장소의 명령은 README «개발» 에 두었다.
+- **T-40 ④**: README «판 올리기» 에 «갱신 도구는 훅과 같은 python 으로 돈다» 를 더했다.
+- **판정 기준 변경**: `ship check` 5 가 짝 증거를 받는다. 전부 돈 실행 하나의 판정은 그대로다. `gates run --only` 의 `skipped[]` 가 이제 비지 않는다. `check` 5 · `verify record` 의 판정은 바꾸지 않았다. 예외는 하나다. `summary.json` 의 `changed_base` 가 문자열도 null 도 아니면 모든 증거 입구(`check` 5 · `verify record` · `ship check` 5)에서 꼴 오류다. 하네스가 쓴 증거에서는 생기지 않는다.
+- **문구 변경**: `ship check` 5 의 ✗ 문구에 짝 안내를 더했다. 증거가 없으면 짝 명령도 보인다. 다른 조건을 다 갖춘(끝까지 돌고 전부 PASS · HEAD 커밋 · 깨끗함) `--changed` 실행 하나만 주면 «전부 돈 실행이 아니다» 로 시작하고 짝 안내가 뒤따른다. FAIL · 멈춤 · 다른 커밋이면 그 사유만 낸다. 고른 게이트가 0 인 실행이면 0 개 사유 뒤에 짝 안내를 붙인다. `--base-gates` 와 함께 준 `--gates` 의 전부 실행이 HEAD 밖 커밋을 시험했으면 두 폴더를 바꿔 줬는지 보라고 붙인다. 짝에서 증거의 사유는 어느 쪽 증거(`--gates` · `--base-gates`)의 문제인지로 시작한다. 코드 내용 다름과 장부 없음은 그 사유로 바로 시작한다. `check` 5 의 «게이트 증거 없음» 문구는 디벨롭 기본 명령 `gates run --changed HEAD` 를 보인다. 끝까지 돈 `--changed` 실행이 게이트를 하나도 고르지 않았으면 «--changed 없이 다시 돈다» 를 더한다.
+- **시험**: 177 → 193. 기존 시험의 기대값은 바꾸지 않았다. 새 시험은 `TestS8GatesPlanT43`(여섯) · `TestS8ShipPairT43`(아홉) · `TestS8PairUnitT43`(하나)다. 음성 대조 셋(장부 head 증거가 일부 실행 · `--changed` 기점이 장부 head 가 아님 · 그 사이 코드 커밋)이 모두 ✗ 다. 짝의 어느 쪽이든 다른 설정 루트의 증거면 ✗ 다. `changed_base` 키가 없는 0.3.x 꼴 증거도 단일 흐름에서는 ✓ 다.
+- **게이트**: unit 193 · validate · validate-manifest · repro 넷이 PASS 다. `check` 는 ✗ 0 이다(인수인계 S8 게이트 표).
+- **운용 영향**: `watches` 를 단 게이트가 없는 저장소에서 `gates run --changed` 는 stdout 에 ⚠ 한 줄을 더 낸다. `gates run --only` 의 출력과 `summary.txt` 에 `[SKIP]` 줄이 는다. `--changed` 기점이 커밋으로 풀리지 않으면(트리 객체 등) stderr ⚠ 를 내고 `changed_base` 는 null 이다. `ship check` 를 `--gates` 하나로 돌던 흐름의 판정은 같다. `--changed HEAD` 로 고른 게이트가 0 이면 `check` 5 가 ✗ 다. 그때는 `--changed` 없이 돈다.
+- **롤백**: 이 커밋을 되돌린다. 데이터 이동 · 설정 변경은 없다. 옛 하네스는 `summary.json` 의 `changed_base` 를 읽지 않고 넘긴다.
+
 ## [0.3.1] - 2026-12-09
 
 판정 장치 두 곳의 공허 통과를 막았다. `check` 1(0.3.0 부터)과 게이트 `expect`(0.1.0 부터) · 설정 틀의 unittest 예다. 기존 도입 저장소의 문서 꼴에서 `check` 3 · `status` 가 오판하던 것도 고쳤다. 이 셋(S6)은 V2 독립 검증이 넘긴 과제다. V3 독립 검증이 넘긴 둘(`check` 1 의 비대칭 자르기 · 갱신 입구의 설정 검사)은 S7 에서 고쳤다. 그래서 새 판이 설정을 못 읽으면 `init --upgrade-harness` 와 하네스를 깔거나 올리는 `install.py` 재실행이 갱신을 거부한다(exit 2).

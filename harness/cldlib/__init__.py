@@ -8,7 +8,7 @@
     prompt   — Phase 세션 프롬프트 조립 · 검사
     handover — 인수인계 항목 신설 · 네 칸 검사
     status   — 마스터 플랜 표 · 인수인계 최신 항목 요약
-    gates    — 설정의 게이트 실행 · 요약
+    gates    — 설정의 게이트 고르기(plan) · 실행 · 요약
     tree     — 커밋을 깨끗한 트리로 풀기
     verify   — 검증 범위(커밋 · 바뀐 파일 · 관점 제안)
     hooks    — Claude Code 훅 진입점(세션 시작 · git 가드 · 멈출 때 알림 · 압축 지시)

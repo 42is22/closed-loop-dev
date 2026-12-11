@@ -4,8 +4,10 @@
 판정(``judge``): 시간 초과 · exit 코드 · ``reject``(출력에 있으면 실패) · ``expect``(출력에 있어야 통과) ·
 ``count``(수를 뽑아 ``count_min`` · ``count_eq`` 와 대 본다) 순서다. 앞에서 실패하면 그 사유를 쓴다.
 선택(``select``): 전부 · ``--only`` · ``--changed <base>``(바뀐 파일에 ``watches`` 가 맞는 게이트와 ``watches`` 없는 게이트).
+``gates plan`` 은 돌지 않고 같은 ``select`` 로 고른 것 · 뺀 것 · 이유를 표로 낸다(S8 · T-43). ``--changed`` 에서 ``watches`` 를 단
+게이트가 0 개면 선택에 ⚠ 를 싣는다(``Selection.warnings`` — plan · run 이 같은 글을 낸다).
 출력: ``<out>/<name>.log`` (stdout+stderr) · ``<out>/summary.txt`` (한 줄씩 — 이름 · 판정 · exit · 초 · 마지막 판정 줄) ·
-``<out>/summary.json`` (증거 — 하네스 판 · HEAD · 작업 트리 지문 · 고른 방법 · 게이트별 결과와 소요).
+``<out>/summary.json`` (증거 — 하네스 판 · HEAD · 작업 트리 지문 · 고른 방법 · ``--changed`` 기점 커밋 · 게이트별 결과와 소요).
 게이트 명령은 인자 목록으로 부른다(셸을 거치지 않는다).
 """
 from __future__ import annotations
@@ -29,6 +31,8 @@ from .config import Config, Gate
 
 VERDICT_HINT = re.compile(r"(통과|PASS|OK|FAIL|실패|불일치|일치|error|passed|failed)", re.IGNORECASE)
 REPLACE_TRIES = 5    # summary.json 바꿔 달기 시도(0.2초 간격)
+NO_WATCHES_WARN = "watches 를 단 게이트가 없어 전부 고른다 — 게이트에 watches 를 달아야 --changed 가 바뀐 파일로 좁힌다"   # S8 T-43 ②
+ONLY_SKIP_REASON = "--only 에 없음"
 
 
 @dataclass(frozen=True)
@@ -44,28 +48,31 @@ class GateResult:
 
 @dataclass(frozen=True)
 class Selection:
-    """돌릴 게이트와 고른 이유. ``by`` 는 ``all`` · ``only:<이름들>`` · ``changed:<base>`` 다."""
+    """돌릴 게이트와 고른 이유. ``by`` 는 ``all`` · ``only:<이름들>`` · ``changed:<base>`` 다.
+    ``warnings`` 는 선택에 붙는 ⚠ 글(``--changed`` 인데 ``watches`` 를 단 게이트가 0 개 — ``gates plan`` · ``gates run`` 이 낸다)."""
 
     by: str
     run: tuple[tuple[Gate, str], ...]               # (게이트, 고른 이유) — 설정 순서
-    skipped: tuple[tuple[Gate, str], ...] = ()      # (게이트, 건너뛴 이유)
+    skipped: tuple[tuple[Gate, str], ...] = ()      # (게이트, 건너뛴 이유) — --changed 의 watches 밖 · --only 밖
+    warnings: tuple[str, ...] = ()
 
 
 def select(cfg: Config, only: Optional[list[str]] = None, changed: Optional[list[str]] = None, base: str = "") -> Selection:
-    """돌릴 게이트를 고른다.
+    """돌릴 게이트를 고른다(``gates run`` · ``gates plan`` 이 함께 쓴다).
 
     Args:
         cfg: 설정.
-        only: 이름 목록(``--only``). 설정에 없는 이름이면 ValueError.
+        only: 이름 목록(``--only``). 설정에 없는 이름이면 ValueError. 목록에 없는 게이트는 ``skipped`` 다(S8).
         changed: 바뀐 파일(``--changed`` · 저장소 루트 기준). None 이면 고르지 않는다. ``watches`` 는 fnmatch 로 대 본다
-            (``[verify.lenses]`` 와 같다 — ``*`` 는 ``/`` 도 넘는다).
+            (``[verify.lenses]`` 와 같다 — ``*`` 는 ``/`` 도 넘는다). ``watches`` 를 단 게이트가 0 개면 전부 고르고 ⚠ 를 싣는다.
         base: ``--changed`` 의 기점(``by`` 에 적는다).
     """
     if only:
         missing = sorted(set(only) - {g.name for g in cfg.gates})
         if missing:
             raise ValueError(f"설정에 없는 게이트: {missing}")
-        return Selection("only:" + ",".join(only), tuple((g, "only") for g in cfg.gates if g.name in only))
+        return Selection("only:" + ",".join(only), tuple((g, "only") for g in cfg.gates if g.name in only),
+                         tuple((g, ONLY_SKIP_REASON) for g in cfg.gates if g.name not in only))
     if changed is None:
         return Selection("all", tuple((g, "all") for g in cfg.gates))
     run: list[tuple[Gate, str]] = []
@@ -79,7 +86,14 @@ def select(cfg: Config, only: Optional[list[str]] = None, changed: Optional[list
             run.append((g, f"watches 적중: {hit[0]} ~ {hit[1]}"))
         else:
             skipped.append((g, f"watches 에 맞는 바뀐 파일 없음(바뀐 파일 {len(changed)})"))
-    return Selection(f"changed:{base}", tuple(run), tuple(skipped))
+    warn = () if not cfg.gates or any(g.watches for g in cfg.gates) else (NO_WATCHES_WARN,)   # 게이트 0 개는 require_gates 가 거부한다
+    return Selection(f"changed:{base}", tuple(run), tuple(skipped), warn)
+
+
+def require_gates(cfg: Config, sel: Selection) -> None:
+    """돌릴 게이트가 없는 설정이면 ValueError(``gates run`` · ``gates plan`` 이 같은 글로 exit 2). ``--changed`` 로 고른 0 개는 정당하다."""
+    if not cfg.gates or (not sel.run and not sel.by.startswith("changed:")):   # --changed 로 고른 0개는 정당하다(cli 가 ⚠)
+        raise ValueError("돌릴 게이트가 없다 — .cld/config.toml 의 [[gates]] 를 채운다")
 
 
 def _count(pat: str, text: str) -> tuple[Optional[int], str]:
@@ -189,7 +203,8 @@ def _write_json(path: str, obj: dict) -> None:
 
 def run(cfg: Config, out_dir: str, only: Optional[list[str]] = None, *, sel: Optional[Selection] = None,
         git_env: tuple[tuple[str, str], ...] = (), tree_rev: Optional[str] = None, eol: Optional[str] = None,
-        overlay: bool = False, state: Optional[treemod.RepoState] = None, source_root: Optional[str] = None) -> list[GateResult]:
+        overlay: bool = False, state: Optional[treemod.RepoState] = None, source_root: Optional[str] = None,
+        changed_base: Optional[str] = None) -> list[GateResult]:
     """게이트를 돌려 결과 목록을 돌려준다.
 
     Args:
@@ -202,10 +217,11 @@ def run(cfg: Config, out_dir: str, only: Optional[list[str]] = None, *, sel: Opt
         tree_rev · eol · overlay: ``--tree`` 로 푼 커밋 · 줄 끝 · 덧씌움(summary.json ``tree`` · ``eol`` · ``overlay``).
         state: 저장소 상태(summary.json ``head`` · ``dirty`` · ``dirty_digest`` · ``state_error``). 없으면 ``cfg.root`` 에서 읽는다.
         source_root: 게이트를 부른 설정 루트(summary.json ``source_root`` — ``--tree`` 면 ``root`` 는 풀린 트리다). 없으면 ``cfg.root``.
+        changed_base: ``--changed`` 의 기점을 실행 때 푼 커밋 해시(summary.json ``changed_base`` · ``ship check`` 5 가 장부 head 와
+            대 본다 · S8). ``--changed`` 가 아니거나 커밋으로 풀지 못했으면 None.
     """
     sel = sel or select(cfg, only)
-    if not cfg.gates or (not sel.run and not sel.by.startswith("changed:")):   # --changed 로 고른 0개는 정당하다(cli 가 ⚠)
-        raise ValueError("돌릴 게이트가 없다 — .cld/config.toml 의 [[gates]] 를 채운다")
+    require_gates(cfg, sel)
     state = state or treemod.repo_state(cfg.root)
     gates = [g for g, _ in sel.run]
     reasons = [why for _, why in sel.run]
@@ -225,6 +241,7 @@ def run(cfg: Config, out_dir: str, only: Optional[list[str]] = None, *, sel: Opt
         "started": _now(),
         "finished": None,          # 끝나기 전에 멈추면 null 로 남는다(앞 실행의 summary.json 을 먼저 덮는다)
         "selected_by": sel.by,
+        "changed_base": changed_base,
         "gates": [],
         "skipped": [{"name": g.name, "reason": why} for g, why in sel.skipped],
     }

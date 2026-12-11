@@ -3460,5 +3460,381 @@ class TestS7UpgradeConfigT40(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.tmp, ".cld", "harness", "cld.py")))
 
 
+_PLAN_ROW = re.compile(r"^\| (\S+) \| \S+ \| (돈다|뺀다) \| (.*) \|$", re.M)
+
+
+@unittest.skipUnless(shutil.which("git"), "git 이 없다")
+class TestS8GatesPlanT43(InitedRepo):
+    """S8 T-43 ②: `gates plan` 은 `gates run` 과 같은 입력에서 같은 고름 · 뺌 · 이유를 낸다 · watches 0 개면 둘 다 ⚠ ·
+    plan 은 돌지 않고 앞 증거를 지우지 않는다 · run --changed 는 기점 커밋(changed_base)을 남긴다."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.out = tempfile.mkdtemp(prefix="cld_s8out_")              # 저장소 밖 — 안에 두면 로그가 작업 트리를 더럽힌다
+        self.git = _git_repo(self.tmp)
+        self.cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        self.bare = Path(self.cfgp).read_text(encoding="utf-8")       # 게이트 없는 설정
+        os.makedirs(os.path.join(self.tmp, "src"))
+        Path(self.tmp, "src", "a.py").write_bytes(b"x = 1\n")
+        with open(self.cfgp, "a", encoding="utf-8") as f:
+            f.write(_gate_toml("src", "print('PASS src')", 'watches = ["src/**"]\n')
+                    + _gate_toml("docs", "print('PASS docs')", 'watches = ["docs/*", "tasks/*"]\n')
+                    + _gate_toml("always", "print('PASS')"))
+        subprocess.run(self.git + ["add", "-A"], check=True, timeout=60)
+        subprocess.run(self.git + ["commit", "-q", "-m", "base"], check=True, timeout=60)
+        self.head = subprocess.run(self.git + ["rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+
+    def tearDown(self) -> None:
+        super().tearDown()
+        shutil.rmtree(self.out, ignore_errors=True)
+
+    def env(self) -> dict[str, str]:
+        return {"GIT_CEILING_DIRECTORIES": self.out}
+
+    def plan(self, *args: str) -> subprocess.CompletedProcess:
+        return _run(["gates", "plan", *args], self.tmp, extra_env=self.env())
+
+    def gates(self, *args: str, sub: str = "o") -> tuple[subprocess.CompletedProcess, dict]:
+        out = os.path.join(self.out, sub)
+        r = _run(["gates", "run", "--out", out, *args], self.tmp, extra_env=self.env())
+        js = Path(out, "summary.json")
+        return r, (json.loads(js.read_text(encoding="utf-8")) if js.exists() else {})
+
+    def test_plan_matches_run(self):
+        from cldlib import gates
+        Path(self.tmp, "src", "a.py").write_bytes(b"x = 2\n")
+        for n, args in enumerate(([], ["--changed", "HEAD"], ["--only", "docs,always"])):
+            p = self.plan(*args)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            rows = {name: (mark, why) for name, mark, why in _PLAN_ROW.findall(p.stdout)}
+            r, js = self.gates(*args, sub=f"o{n}")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            ran = {g["name"]: ("돈다", g["selected_reason"]) for g in js["gates"]}
+            ran.update({s["name"]: ("뺀다", s["reason"]) for s in js["skipped"]})
+            self.assertEqual(rows, ran, args)                                     # 같은 고름 · 뺌 · 이유
+            self.assertFalse({g["name"] for g in js["gates"]} & {s["name"] for s in js["skipped"]}, args)   # 돌고 빠진 게이트는 없다
+            self.assertEqual(len(_PLAN_ROW.findall(p.stdout)), len(js["gates"]) + len(js["skipped"]), args)
+            self.assertEqual([x[0] for x in _PLAN_ROW.findall(p.stdout)], ["src", "docs", "always"])   # 설정 순서
+            self.assertIn(f"고른 방법 {js['selected_by']}", p.stdout)
+            self.assertNotIn(gates.NO_WATCHES_WARN, p.stdout + r.stdout)        # watches 를 단 게이트가 있다
+            for s in js["skipped"]:
+                self.assertIn(f"[SKIP] {s['name']} :: {s['reason']}", r.stdout)
+        self.assertEqual(rows["src"], ("뺀다", gates.ONLY_SKIP_REASON))         # --only 밖도 skipped 다(S8)
+        self.assertFalse(Path(self.tmp, "summary.json").exists())
+
+    def test_plan_matches_run_untracked_deleted_moved(self):
+        os.makedirs(os.path.join(self.tmp, "docs"), exist_ok=True)
+        os.makedirs(os.path.join(self.tmp, "tasks"), exist_ok=True)
+
+        def untracked() -> None:
+            Path(self.tmp, "docs", "n.md").write_bytes(b"n\n")
+
+        def deleted() -> None:
+            os.remove(os.path.join(self.tmp, "src", "a.py"))
+
+        def moved() -> None:
+            os.remove(os.path.join(self.tmp, "docs", "n.md"))
+            Path(self.tmp, "src", "a.py").write_bytes(b"x = 1\n")              # HEAD 내용으로 되살린다
+            subprocess.run(self.git + ["mv", "src/a.py", "tasks/a.py"], check=True, timeout=60)
+
+        for n, (act, want) in enumerate(((untracked, {"docs", "always"}),
+                                         (deleted, {"src", "docs", "always"}),
+                                         (moved, {"src", "docs", "always"}))):   # git mv — 옛 경로(src) · 새 경로(tasks) 둘 다
+            act()
+            p = self.plan("--changed", "HEAD")
+            r, js = self.gates("--changed", "HEAD", sub=f"m{n}")
+            self.assertEqual((p.returncode, r.returncode), (0, 0), p.stderr + r.stderr)
+            rows = {name: (mark, why) for name, mark, why in _PLAN_ROW.findall(p.stdout)}
+            ran = {g["name"]: ("돈다", g["selected_reason"]) for g in js["gates"]}
+            ran.update({s["name"]: ("뺀다", s["reason"]) for s in js["skipped"]})
+            self.assertEqual(rows, ran, act.__name__)
+            self.assertEqual({g["name"] for g in js["gates"]}, want, act.__name__)
+
+    def test_no_watches_warns_in_plan_and_run(self):
+        from cldlib import gates
+        text = Path(self.cfgp).read_text(encoding="utf-8")
+        for w in ('watches = ["src/**"]\n', 'watches = ["docs/*", "tasks/*"]\n'):
+            self.assertIn(w, text)
+            text = text.replace(w, "")
+        Path(self.cfgp).write_text(text, encoding="utf-8")
+        warn = f"⚠ {gates.NO_WATCHES_WARN}"
+        p = self.plan("--changed", "HEAD")
+        r, js = self.gates("--changed", "HEAD")
+        self.assertEqual((p.returncode, r.returncode), (0, 0), p.stderr + r.stderr)
+        self.assertIn(warn, p.stdout)
+        self.assertIn(warn, r.stdout)
+        self.assertEqual(len(js["gates"]), 3)                                    # 늘 돈다 — 그래서 좁히지 못한다
+        self.assertLess(r.stdout.index(warn), r.stdout.index("[PASS]"))          # 돌기 전에 낸다
+        self.assertNotIn(warn, self.plan().stdout)                               # --changed 가 아니면 경고하지 않는다
+        self.assertNotIn(warn, self.gates(sub="o2")[0].stdout)
+        self.assertNotIn(warn, self.plan("--only", "src").stdout)
+        self.assertNotIn(warn, self.gates("--only", "src", sub="o3")[0].stdout)
+
+    def test_plan_refuses_run_args_and_keeps_evidence(self):
+        from cldlib import gates
+        r, js = self.gates()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prev = Path(self.out, "o", "summary.json").read_bytes()
+        for args in (["--out", os.path.join(self.out, "o")], ["--tree", "HEAD"], ["--eol", "checkout"], ["--overlay"],
+                     ["--only", "always", "--changed", "HEAD"], ["--changed", "no-such-rev"], ["--only", "nope"]):
+            p = self.plan(*args)
+            self.assertEqual(p.returncode, 2, (args, p.stdout))
+            self.assertNotIn("| 게이트 |", p.stdout, args)
+        self.assertEqual(Path(self.out, "o", "summary.json").read_bytes(), prev)   # plan 은 앞 증거를 지우지 않는다
+        Path(self.cfgp).write_text(self.bare, encoding="utf-8")                   # 게이트 없는 설정
+        for args in ([], ["--changed", "HEAD"]):
+            p = self.plan(*args)
+            r, _ = self.gates(*args, sub="o2")
+            self.assertEqual((p.returncode, r.returncode), (2, 2), args)
+            self.assertIn("돌릴 게이트가 없다", p.stderr)
+            self.assertIn("돌릴 게이트가 없다", r.stderr)
+            self.assertNotIn(gates.NO_WATCHES_WARN, p.stdout + p.stderr + r.stdout + r.stderr, args)   # 0 개는 ⚠ 가 아니라 거부다
+
+    def test_zero_selected_plan_warns(self):
+        text = Path(self.cfgp).read_text(encoding="utf-8").replace('name = "always"', 'name = "always"\nwatches = ["nothing/*"]', 1)
+        Path(self.cfgp).write_text(text, encoding="utf-8")
+        p = self.plan("--changed", "HEAD")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("⚠ 고른 게이트 0", p.stdout)
+        self.assertIn("결과: 돈다 0 · 뺀다 3", p.stdout)
+
+    def test_run_records_changed_base(self):
+        _, js = self.gates("--changed", "HEAD")
+        self.assertEqual(js["changed_base"], self.head)                           # 친 글자가 아니라 커밋 해시(전체)
+        self.assertEqual(js["selected_by"], "changed:HEAD")
+        _, js = self.gates(sub="o2")
+        self.assertIsNone(js["changed_base"])
+        r, js = self.gates("--changed", "HEAD^{tree}", sub="o3")                 # 커밋이 아닌 기점 — 고름은 그대로 · 기점 없음
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("changed_base 는 null", r.stderr)
+        self.assertEqual((js["changed_base"], js["selected_by"]), (None, "changed:HEAD^{tree}"))
+
+
+class TestS8ShipPairT43(_ShipRepo):
+    """S8 T-43 ⑥: ship check 5 의 짝 증거(장부 head 에서 전부 돈 실행 + HEAD 의 `--changed <장부 head>`)와 음성 대조 셋.
+
+    전부 돈 실행 하나만 준 지금 흐름(V2 ~ V4 꼴)은 그대로 ✓ 다(멈춤 조건).
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.append(self.cfgp, _gate_toml("src", "print('PASS src')", 'watches = ["src/**"]\n'))
+        self.append(self.cl, "\n## [0.1.0] - 2026-12-07\n\n- 첫 판\n")
+        self.h = self.commit("0.1.0")
+        self.full = self.gates()                                                  # 장부 head 에서 전부 돈 실행
+        r = self.record(self.full, self.h, self.c1)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.commit("ledger V-01")                                                # 문서만 바꾼 커밋
+
+    def ship(self, g: str | None, base: str | None = None) -> tuple[int, dict[int, list[str]], str]:
+        r = _run(["ship", "check", "0.1.0", *(["--gates", g] if g else []), *(["--base-gates", base] if base else [])], self.tmp)
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        return r.returncode, _marks(r.stdout), r.stdout
+
+    @staticmethod
+    def line5(out: str) -> str:
+        return "\n".join(l for l in out.splitlines() if l.startswith("  5 "))
+
+    def test_pair_passes_and_single_full_unchanged(self):
+        g = self.gates("--changed", self.h)
+        js = json.loads(Path(g, "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual((js["changed_base"], [s["name"] for s in js["skipped"]]), (self.h, ["src"]))
+        rc, m, out = self.ship(g, self.full)
+        self.assertEqual((rc, m[4], m[5]), (0, ["✓"], ["✓"]), out)
+        self.assertIn(f"짝 — V-01 head {self.h[:12]} 2/2 PASS + HEAD ", self.line5(out))
+        self.assertIn("건너뜀 1 · 코드 내용 같음", self.line5(out))
+        g_all = self.gates()                                                      # 지금 흐름 — HEAD 에서 전부 돈 실행 하나
+        rc, m, out = self.ship(g_all)
+        self.assertEqual((rc, m[5]), (0, ["✓"]), out)
+        rc, m, out = self.ship(g_all, self.full)                                  # 전부 돈 실행이면 --base-gates 는 보지 않는다
+        self.assertEqual((rc, m[5]), (0, ["✓", "ℹ"]), out)
+        self.assertIn("--base-gates 는 보지 않았다", out)
+
+    def test_negative_base_not_full(self):
+        g = self.gates("--changed", self.h)
+        part = self.gates("--tree", self.h, "--only", "ok")                       # 장부 head 의 증거가 일부 실행
+        rc, m, out = self.ship(g, part)
+        self.assertEqual((rc, m[5]), (1, ["✗"]), out)
+        self.assertIn("장부 head 의 증거(--base-gates)가 전부 돈 실행이 아니다(only:ok)", out)
+        rc, m, out = self.ship(g, g)                                              # HEAD 의 실행을 기점 자리에
+        self.assertEqual(m[5], ["✗"], out)
+        self.assertIn("장부 head 의 증거(--base-gates)", out)
+        rc, m, out = self.ship(self.full, g)                                      # 두 폴더를 바꿔 줬다
+        self.assertEqual((rc, m[5]), (1, ["✗"]), out)
+        self.assertIn("다른 커밋을 시험한 증거다", self.line5(out))
+        self.assertIn("--base-gates 와 바꿔 주지 않았는지", self.line5(out))
+        g_all = self.gates()                                                      # HEAD 의 전부 실행이 다른 까닭으로 ✗ — 바꿔 준 것이 아니다
+        js_path = Path(g_all, "summary.json")
+        js = json.loads(js_path.read_text(encoding="utf-8"))
+        js["dirty"] = True
+        js_path.write_text(json.dumps(js, ensure_ascii=False), encoding="utf-8")
+        rc, m, out = self.ship(g_all, self.full)
+        self.assertEqual((rc, m[5]), (1, ["✗"]), out)
+        self.assertIn("깨끗하지 않은", self.line5(out))
+        self.assertNotIn("바꿔 주지 않았는지", self.line5(out))
+
+    def test_pair_other_source_root(self):
+        g = self.gates("--changed", self.h)
+        for side, folder, want in (("head", g, "HEAD 의 증거(--gates): 다른 설정 루트"),
+                                   ("base", self.full, "장부 head 의 증거(--base-gates): 다른 설정 루트")):
+            js_path = Path(folder, "summary.json")
+            keep = js_path.read_bytes()
+            js = json.loads(keep)
+            js["source_root"] = os.path.join(self.tmp, "other")
+            js_path.write_text(json.dumps(js, ensure_ascii=False), encoding="utf-8")
+            rc, m, out = self.ship(g, self.full)
+            self.assertEqual((rc, m[5]), (1, ["✗"]), (side, out))
+            self.assertIn(want, self.line5(out), side)
+            js_path.write_bytes(keep)
+        self.assertEqual(self.ship(g, self.full)[1][5], ["✓"])
+
+    def test_pair_head_side_tree_run(self):
+        g = self.gates("--tree", "HEAD", "--changed", self.h)                    # 깨끗한 사본 트리에서 돈 HEAD 쪽
+        js = json.loads(Path(g, "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(js["changed_base"], self.h)
+        rc, m, out = self.ship(g, self.full)
+        self.assertEqual((rc, m[5]), (0, ["✓"]), out)
+        self.assertIn("짝 — V-01", self.line5(out))
+
+    def test_old_evidence_without_changed_base_single(self):
+        g = self.gates()                                                          # 0.4.0 앞 하네스의 전부 실행 꼴
+        js_path = Path(g, "summary.json")
+        js = json.loads(js_path.read_text(encoding="utf-8"))
+        del js["changed_base"]
+        js_path.write_text(json.dumps(js, ensure_ascii=False), encoding="utf-8")
+        rc, m, out = self.ship(g)
+        self.assertEqual((rc, m[5]), (0, ["✓"]), out)                            # 단일 길은 changed_base 를 보지 않는다
+        self.assertEqual(_marks(_run(["check", "--gates", g], self.tmp).stdout)[5], ["✓"])
+        r = self.record(g, "HEAD", self.h)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_negative_changed_base_not_ledger_head(self):
+        for rev in (self.c1, "HEAD"):
+            g = self.gates("--changed", rev)
+            rc, m, out = self.ship(g, self.full)
+            self.assertEqual((rc, m[5]), (1, ["✗"]), (rev, out))
+            self.assertIn(f"이 장부 head({self.h[:12]})가 아니다", out)
+        g = self.gates("--changed", self.h)
+        js_path = Path(g, "summary.json")
+        js = json.loads(js_path.read_text(encoding="utf-8"))
+        del js["changed_base"]                                                    # 0.4.0 앞 하네스의 증거
+        js_path.write_text(json.dumps(js, ensure_ascii=False), encoding="utf-8")
+        rc, m, out = self.ship(g, self.full)
+        self.assertEqual((rc, m[5]), (1, ["✗"]), out)
+        self.assertIn("changed_base 없음", out)
+
+    def test_negative_code_commit_between(self):
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 9\n")
+        self.commit("code")                                                       # 장부 head 뒤 미검증 코드 커밋
+        g = self.gates("--changed", self.h)
+        rc, m, out = self.ship(g, self.full)
+        self.assertEqual((rc, m[4], m[5]), (1, ["✗"], ["✗"]), out)
+        self.assertIn("코드 내용이 다르다", self.line5(out))
+        rc, m, out = self.ship(g, os.path.join(self.out, "none"))                # 장부 head 증거를 읽기 전에 코드를 본다
+        self.assertEqual(m[5], ["✗"], out)
+        self.assertIn("코드 내용이 다르다", self.line5(out))
+        rc, m, out = self.ship(self.gates("--only", "ok"), self.full)            # HEAD 쪽을 다시 돌라 하기 전에 코드를 본다
+        self.assertEqual(m[5], ["✗"], out)
+        self.assertIn("코드 내용이 다르다", self.line5(out))
+
+    def test_negative_head_side_not_changed(self):
+        rc, m, out = self.ship(self.gates("--only", "ok"), self.full)
+        self.assertEqual((rc, m[5]), (1, ["✗"]), out)
+        self.assertIn("--changed 실행이 아니다(only:ok)", out)
+        rc, m, out = self.ship(self.gates("--changed", self.h))                   # --base-gates 없이 --changed 하나
+        self.assertEqual((rc, m[5]), (1, ["✗"]), out)
+        self.assertIn("전부 돈", self.line5(out))
+        self.assertIn("--base-gates", self.line5(out))
+        for rev, cmd, hint in ((self.h, "ship", "--base-gates"), ("HEAD", "check", "--changed 없이 다시 돈다")):
+            g = self.gates("--changed", rev)                                     # 끝까지 돈 --changed 실행이 FAIL — 힌트는 사유가 아니다
+            js_path = Path(g, "summary.json")
+            js = json.loads(js_path.read_text(encoding="utf-8"))
+            self.assertTrue(js["gates"], rev)
+            js["gates"][0]["ok"] = False
+            js_path.write_text(json.dumps(js, ensure_ascii=False), encoding="utf-8")
+            out = self.ship(g)[2] if cmd == "ship" else _run(["check", "--gates", g], self.tmp).stdout
+            self.assertIn("FAIL 1/", self.line5(out), cmd)
+            self.assertNotIn(hint, self.line5(out), cmd)
+        self.edit(self.cfgp, "heavy_processes = []", 'heavy_processes = []\nledger = "docs/none.md"')
+        rc, m, out = self.ship(self.gates("--changed", self.h), self.full)        # 장부가 없으면 짝의 기점이 없다
+        self.assertEqual(m[5], ["✗"], out)
+        self.assertIn("검증 장부가 없다", out)
+
+    def test_zero_selected_pair(self):
+        self.edit(self.cfgp, 'name = "ok"\n', 'name = "ok"\nwatches = ["src/**"]\n')   # 모든 게이트가 watches 를 단다
+        h2 = self.commit("watches")
+        full2 = self.gates()
+        self.assertEqual(self.record(full2, h2, self.h).returncode, 0)
+        self.commit("ledger V-02")
+        g = self.gates("--changed", h2)
+        self.assertEqual(json.loads(Path(g, "summary.json").read_text(encoding="utf-8"))["gates"], [])
+        rc, m, out = self.ship(g, full2)
+        self.assertEqual((rc, m[5]), (0, ["✓"]), out)                            # 짝 길에서만 0 개를 받는다(2026-12-11)
+        self.assertIn("0/0 · changed:", self.line5(out))
+        rc, m, out = self.ship(g)
+        self.assertEqual(m[5], ["✗"], out)                                        # 단일 길의 0 개 거부는 그대로다
+        self.assertIn("고른 게이트가 0", out)
+        self.assertIn("--base-gates 로 함께 줄 때만", self.line5(out))
+        out = _run(["check", "--gates", g], self.tmp).stdout                     # 디벨롭 check 5 도 0 개면 --changed 없이를 안내한다
+        self.assertIn("고른 게이트가 0", self.line5(out))
+        self.assertIn("--changed 없이 다시 돈다", self.line5(out))
+        self.assertIn("gates run --changed HEAD --out", self.line5(_run(["check"], self.tmp).stdout))   # 증거 없음은 디벨롭 기본 명령
+        js_path = Path(g, "summary.json")
+        keep = js_path.read_bytes()
+        js = json.loads(keep)
+        js["finished"] = None                                                     # 멈춘 실행도 gates 가 비었다 — 0 개가 아니다
+        js_path.write_text(json.dumps(js, ensure_ascii=False), encoding="utf-8")
+        out = _run(["check", "--gates", g], self.tmp).stdout
+        self.assertIn("끝나지 않은 실행", self.line5(out))
+        self.assertNotIn("--changed 없이 다시 돈다", self.line5(out))
+        rc, m, out = self.ship(g)
+        self.assertIn("끝나지 않은 실행", self.line5(out))
+        self.assertNotIn("--base-gates 로 함께 줄 때만", self.line5(out))
+        js_path.write_bytes(keep)
+        r = self.record(g, "HEAD", h2)
+        self.assertEqual(r.returncode, 1, r.stdout)                               # verify record 의 0 개 거부도 그대로다
+        self.assertIn("고른 게이트가 0", r.stderr)
+
+
+class TestS8PairUnitT43(unittest.TestCase):
+    """S8 T-43 ⑥: `evidence.ship_pair_problem` 의 갈래 — 판정 순서는 코드 · HEAD 쪽 고른 방법 · HEAD 쪽 실행 · 기점 ·
+    장부 head 증거다(S8 검토 — 다시 돌아도 풀리지 않는 코드를 맨 앞에, 장부 head 의 긴 전부 실행을 맨 뒤에 본다)."""
+
+    def test_branches(self):
+        from cldlib import evidence
+        S = lambda **kw: evidence.Summary(**{**dict(path="x", root=None, source_root=None, head="H", dirty=False, dirty_digest="d",
+                                                    state_error=None, tree=None, overlay=False, finished="t",
+                                                    selected_by="changed:L", changed_base="L",
+                                                    gates=(evidence.GateEv("a", True),), skipped=0), **kw})
+        base = S(head="L", selected_by="all", changed_base=None)
+        p = evidence.ship_pair_problem
+        self.assertIsNone(p(base, S(), "L", "H", True))
+        self.assertIsNone(p(base, S(gates=()), "L", "H", True))                 # HEAD 쪽 0 개는 받는다
+        self.assertIsNone(p(S(head="X", tree="L", selected_by="all"), S(tree="H", head="Y"), "L", "H", True))   # --tree 증거
+        for b, h, code, want in (
+                (S(head="L", selected_by="only:a"), S(), True, "장부 head 의 증거(--base-gates)가 전부 돈 실행이 아니다(only:a)"),
+                (S(head="X", selected_by="all"), S(), True, "장부 head 의 증거(--base-gates): 다른 커밋"),
+                (S(head="L", selected_by="all", dirty=True), S(), True, "깨끗하지 않은"),
+                (S(head="L", selected_by="all", gates=()), S(), True, "고른 게이트가 0"),
+                (base, S(selected_by="all"), True, "--changed 실행이 아니다(all)"),
+                (base, S(selected_by="only:a"), True, "--changed 실행이 아니다(only:a)"),
+                (base, S(head="X"), True, "HEAD 의 증거(--gates): 다른 커밋"),
+                (base, S(head="X", changed_base="Z"), True, "HEAD 의 증거(--gates): 다른 커밋"),   # 실행을 기점보다 먼저
+                (base, S(gates=(evidence.GateEv("a", False),)), True, "HEAD 의 증거(--gates): FAIL 1/1"),
+                (base, S(dirty=True), True, "HEAD 의 증거(--gates): 작업 트리가 깨끗하지 않은"),
+                (base, S(changed_base=None), True, "changed_base 없음"),
+                (base, S(changed_base="Z"), True, "--changed 기점(Z)이 장부 head(L)가 아니다"),
+                (base, S(), False, "코드 내용이 다르다"),
+                (S(head="X", selected_by="all"), S(selected_by="only:a"), True, "--changed 실행이 아니다(only:a)"),   # HEAD 쪽이 먼저
+                (base, S(selected_by="only:a"), False, "코드 내용이 다르다"),                     # 코드가 HEAD 쪽보다 먼저
+                (base, S(changed_base="Z"), False, "코드 내용이 다르다"),
+                (S(head="X", selected_by="all"), S(changed_base="Z"), True, "--changed 기점(Z)"),   # 기점이 장부 head 증거보다 먼저
+                (S(head="L", selected_by="only:a"), S(), False, "코드 내용이 다르다")):            # 코드가 장부 head 증거보다 먼저
+            self.assertIn(want, p(b, h, "L", "H", code) or "", (b, h, code))
+        self.assertIsNone(evidence.pair_head_problem(S(), "L", "H", True))       # checks 는 두 쪽을 따로 부른다
+        self.assertIsNone(evidence.pair_base_problem(base, "L"))
+        self.assertIn("전부 돈 실행이 아니다(only:a)", evidence.pair_base_problem(S(head="L", selected_by="only:a"), "L") or "")
+
+
 if __name__ == "__main__":
     unittest.main()

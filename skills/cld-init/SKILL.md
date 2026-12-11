@@ -42,7 +42,7 @@ disable-model-invocation: true
 
 ## 3. 깐 뒤
 
-1. `.cld/config.toml` 의 `[[gates]]` 를 이 저장소의 게이트로 채운다(컴파일 · 시험 · 린트 · 회귀). 사용자에게 무엇을 게이트로 삼을지 묻고, 명령은 인자 목록으로 적는다. `python .cld/harness/cld.py gates list` 로 확인한다.
+1. `.cld/config.toml` 의 `[[gates]]` 를 이 저장소의 게이트로 채운다(컴파일 · 시험 · 린트 · 회귀). 사용자에게 무엇을 게이트로 삼을지 묻고, 명령은 인자 목록으로 적는다. `python .cld/harness/cld.py gates list` 로 확인한다. 게이트마다 `watches`(`src/*` 꼴)를 단다. 디벨롭 세션은 `--changed HEAD` 로 돈다. `python .cld/harness/cld.py gates plan --changed HEAD` 로 고르는 모양을 확인한다.
 2. `[hooks].code_paths` 를 이 저장소의 코드 폴더로, `[verify].heavy_processes` 를 에이전트가 띄우면 안 되는 것으로 채운다.
 3. `.gitignore` 에 넣을 것은 없다(설정 · 하네스는 추적한다). 검증 스크래치는 저장소 밖에 둔다.
 4. `python .cld/harness/cld.py status` 로 상태를 보여 준다.

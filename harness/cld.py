@@ -5,7 +5,8 @@
     python .cld/harness/cld.py status
     python .cld/harness/cld.py prompt build P2 --out prompt.txt
     python .cld/harness/cld.py handover check
-    python .cld/harness/cld.py gates run --out <스크래치>
+    python .cld/harness/cld.py gates plan --changed HEAD
+    python .cld/harness/cld.py gates run --changed HEAD --out <스크래치>
     python .cld/harness/cld.py patch spec.json --check
     python .cld/harness/cld.py tree <rev> --out <스크래치>/tree
     python .cld/harness/cld.py verify scope <base> <head>
