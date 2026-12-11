@@ -18,7 +18,18 @@ from typing import Optional
 
 from . import __version__, config
 
-TOOL_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+def plain_path(path: str) -> str:
+    """Windows 의 ``\\\\?\\`` · ``\\\\?\\UNC\\`` 접두(대소문자 무시)를 뗀 경로.
+
+    cld.py 는 긴 경로에서 이 접두로 import 한다(T-19 사실 10). 경로 비교(사본으로 제 사본 갱신 막기) · 표시는 접두 없는
+    경로로 한다 — 한쪽에만 접두가 있으면 같은 폴더를 다르게 본다(S10 반증).
+    """
+    if path[:8].upper() == "\\\\?\\UNC\\":
+        return "\\\\" + path[8:]
+    return path[4:] if path.startswith("\\\\?\\") else path
+
+
+TOOL_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(plain_path(os.path.abspath(__file__)))))
 
 
 @dataclass(frozen=True)
@@ -105,7 +116,7 @@ def check_config(target: str) -> None:
 
     설정은 훅처럼 대상에서 위로 찾는다(``config.find_root``). 대상과 그 위 어디에도 없으면 볼 것이 없다.
     새 판이 더 엄하게 읽는 설정(0.3.1 의 목록 · 수 · 틀린 정규식 ``expect``)을 그대로 두고 올리면 가드가 기본 규칙으로 돌아
-    ``guard.extra_deny`` 가 꺼진다. 세션 시작 훅은 이것을 모델 문맥에만 알린다. 그래서 갱신하지 않는다(사용자 결정 2026-12-09 ·
+    ``guard.extra_deny`` 가 꺼진다. 세션 시작 훅의 알림(0.4.1 부터 사용자 화면에도)은 올린 뒤에야 온다. 그래서 갱신하지 않는다(사용자 결정 2026-12-09 ·
     ``--upgrade-copies`` 와 같다).
     ``config.load`` 가 ConfigError 로 감싸지 않는 두 꼴(큰 정수의 ValueError · 깊은 중첩의 RecursionError)도 못 읽은 것이다.
     """

@@ -12,7 +12,7 @@ disable-model-invocation: true
 ## 1. 먼저 확인할 것
 
 - 저장소 루트인가(`git rev-parse --show-toplevel`). 아니면 사용자에게 루트를 묻는다.
-- 이미 깔렸는가(`.cld/config.toml` 이 있는가). 있으면 새로 깔지 않는다 — 하네스만 갱신하려면 `--upgrade-harness`, 스킬 · 에이전트 복사본과 훅 matcher 는 `--upgrade-copies`. 무엇이 낡았는지는 `doctor` 가 보인다. 셋 다 도구(플러그인 · 클론)의 `harness/cld.py` 로 돈다(대상의 `.cld/harness` 사본에는 원본이 없다).
+- 이미 깔렸는가(`.cld/config.toml` 이 있는가). 있으면 새로 깔지 않는다 — 하네스만 갱신하려면 `--upgrade-harness`, 스킬 · 에이전트 복사본과 훅 matcher · 명령 꼴은 `--upgrade-copies`. 무엇이 낡았는지는 `doctor` 가 보인다. 셋 다 도구(플러그인 · 클론)의 `harness/cld.py` 로 돈다(대상의 `.cld/harness` 사본에는 원본이 없다).
 - 프로젝트 이름(문서 머리에 들어간다)과 파일 이름용 ASCII 이름(`--slug`). 인자로 받지 못했으면 한 번 묻는다.
 - 문체 규칙(`cld-writing.md`)을 깔지. 사용자 전역 규칙에 이미 문체 규칙이 있으면 `--no-writing-rule`.
 

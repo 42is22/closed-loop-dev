@@ -27,10 +27,28 @@ PROJECT_CMD = "\"${CLAUDE_PROJECT_DIR}/.cld/harness/cld.py\""
 # PowerShell 은 맨 $CLAUDE_PROJECT_DIR 을 정의되지 않은 변수($null)로 읽어 훅이 조용히 실패한다(가드가 열린다 · V2 🔴).
 # 중괄호 꼴은 Claude Code 가 PowerShell 에서 ${env:…} 로 바꿔 준다. cld 훅 명령이 이 꼴이면 merge_hooks 가 고쳐 쓴다
 OLD_PROJECT_CMD = "\"$CLAUDE_PROJECT_DIR/.cld/harness/cld.py\""
-# 옛 판이 깐 matcher. 이 값이면 hooks.json 의 matcher 로 고친다(사용자가 바꾼 matcher 는 그대로 둔다)
-OLD_MATCHERS = {"PreToolUse": ("Bash",), "SessionStart": ("startup|resume|clear|compact",)}
-# 훅 matcher 에 있어야 하는 낱말(doctor 가 본다)
-NEEDED_MATCHERS = {"PreToolUse": "PowerShell", "SessionStart": "fork"}
+# 옛 판이 깐 matcher. 이 값이면 hooks.json 의 matcher 로 고친다(사용자가 바꾼 matcher 는 그대로 둔다).
+# "Bash|PowerShell" 은 0.2.1 ~ 0.4.0 의 matcher 다(T-47 이 worktree 도구를 더했다)
+OLD_MATCHERS = {"PreToolUse": ("Bash", "Bash|PowerShell"), "SessionStart": ("startup|resume|clear|compact",)}
+# 훅 matcher 에 있어야 하는 낱말(doctor 가 본다). hooks.json 의 matcher 낱말 모두다(S10 — Bash · startup 이 빠져 있었다)
+NEEDED_MATCHERS = {"PreToolUse": ("Bash", "PowerShell", "EnterWorktree", "Agent"),
+                   "SessionStart": ("startup", "resume", "clear", "compact", "fork")}
+# Claude Code 는 matcher 정규식을 JavaScript RegExp 로 본다. Python re 에만 있는 구문이면 맞는다고 단정하지 않는다(S10):
+# 인라인 플래그 · (?P · (?# · (?> 같은 (? 꼴 · \A \Z \z \N \U \a · 소유 수량자(*+ ++ ?+ }+) · {,n} · [] [^](JS 는 빈 클래스 ·
+# 아무 글자, Python 은 ] 를 글자로 본다) · 역참조 \1 ~ \9(JS 는 참여하지 않은 묶음을 빈 일치로 본다) · BMP 밖 글자(JS 는 유니코드
+# 모드가 아니면 서로게이트 둘로 가른다 · S10 셋째 반증). 수량자가 붙은 전후방 탐색은 _quantified_lookaround 가 본다
+PY_ONLY_REGEX_RE = re.compile(r"\(\?(?![:=!]|<[=!]|<[A-Za-z_])|\\[AZzNUa1-9]|[*+?}]\+|\{,|\[\^?\]|[^\x00-\uffff]")
+# settings.json 을 손으로 고치라는 안내(--upgrade-copies 가 고치지 않는 꼴)
+HAND_FIX = ("«손으로» 표시는 settings.json 을 손으로 고친다(--upgrade-copies 가 고치지 않는 꼴: 사용자가 바꾼 matcher · 깨진 hooks · "
+            "목록이 아닌 사건 값 · hooks.json 에 없는 사건)")
+# hooks.json 의 사건(merge_hooks 가 도는 사건). hook_state 는 원본 없이도 돌므로 상수로 둔다(시험이 hooks.json 과 대 본다)
+PLUGIN_EVENTS = ("SessionStart", "PreToolUse", "Stop", "PreCompact")
+# Claude Code 가 매처 낱말에 적용하는 도구의 옛 이름(옛 이름 → 지금 이름). 매처 «Task» 는 Agent 도구에 맞는다
+MATCHER_ALIASES = {"Task": "Agent"}
+# PreToolUse 명령 꼬리(T-18). Windows PowerShell 5.1 의 -Command 는 python 의 exit 2(사본 없음 · 막힘)를 1(막지 않음)로 바꿔
+# 가드를 연다. 꼬리가 exit 코드를 그대로 전한다. Git Bash 에서는 변수가 비어 «exit» 가 직전 상태(2)를 낸다
+GUARD_TAIL = "; exit $LASTEXITCODE"
+PRE_BASH_END = "hook pre-bash"
 VERSION_RE = re.compile(r"^__version__\s*=\s*[\"']([^\"']+)[\"']", re.M)
 
 
@@ -216,7 +234,8 @@ def merge_hooks(settings_path: str, dry: bool, add_missing: bool = True) -> str:
     cld 훅만 떼어 새 matcher 의 새 묶음으로 옮긴다(남의 훅의 matcher 는 그대로 · T-01).
     ``add_missing`` 이 거짓이면 cld 훅이 아예 없는 설정(플러그인 설치)에는 아무것도 더하지 않는다.
     한 사건이라도 cld 훅이 있으면 복사 설치로 보고, 빠진 사건의 훅은 더한다.
-    cld 훅 명령이 옛 맨 꼴(``OLD_PROJECT_CMD``)이면 matcher 와 상관없이 중괄호 꼴로 고친다(남의 훅 명령은 그대로).
+    cld 훅 명령이 옛 꼴(맨 꼴 경로 ``OLD_PROJECT_CMD`` · 꼬리 없는 PreToolUse — ``_old_command``)이면 matcher 와 상관없이
+    지금 꼴로 고친다(남의 훅 명령은 그대로).
     """
     _need_sources()
     with open(os.path.join(TOOL_ROOT, "hooks", "hooks.json"), encoding="utf-8") as f:
@@ -228,18 +247,19 @@ def merge_hooks(settings_path: str, dry: bool, add_missing: bool = True) -> str:
     copy_install = any(_is_cld(e) for v in hooks.values() if isinstance(v, list) for e in v)
     if not add_missing and not copy_install:
         return "건너뜀(cld 훅 없음 — 플러그인 설치면 정상)"
-    added = updated = split = rewritten = 0
+    added = updated = split = rewritten = tailed = 0
     for event, entries in plugin.items():
         cur = hooks.get(event)
         mine = [e for e in cur if isinstance(e, dict) and _is_cld(e)] if isinstance(cur, list) else []
         if mine:
-            for e in mine:                  # 옛 맨 꼴 명령 — PowerShell 훅 셸에서 경로가 비어 훅이 조용히 실패한다
+            for e in mine:                  # 옛 명령 꼴 — PowerShell 훅 셸에서 훅이 조용히 실패하거나 가드가 열린다
                 inner = e.get("hooks")
                 for h in inner if isinstance(inner, list) else []:
                     c = h.get("command") if isinstance(h, dict) else None
-                    if isinstance(c, str) and OLD_PROJECT_CMD in c:
-                        h["command"] = c.replace(OLD_PROJECT_CMD, PROJECT_CMD)
-                        rewritten += 1
+                    if isinstance(c, str) and _is_cld(h) and _old_command(c):
+                        rewritten += int(OLD_PROJECT_CMD in c)
+                        tailed += int(c.rstrip().endswith(PRE_BASH_END))
+                        h["command"] = _new_command(c)
             new = entries[0].get("matcher")
             for e in mine:
                 if new is None or e.get("matcher") not in OLD_MATCHERS.get(event, ()) or e.get("matcher") == new:
@@ -265,7 +285,7 @@ def merge_hooks(settings_path: str, dry: bool, add_missing: bool = True) -> str:
         for e in entries:
             cur.append(json.loads(json.dumps(e).replace(json.dumps(PLUGIN_CMD)[1:-1], json.dumps(PROJECT_CMD)[1:-1])))
             added += 1
-    if (added or updated or rewritten) and not dry:
+    if (added or updated or rewritten or tailed) and not dry:
         settings["hooks"] = hooks
         os.makedirs(os.path.dirname(settings_path), exist_ok=True)
         backup(settings_path)
@@ -276,8 +296,26 @@ def merge_hooks(settings_path: str, dry: bool, add_missing: bool = True) -> str:
         os.replace(tmp, settings_path)
     done = ([f"훅 {added}개 더함"] if added else []) + ([f"matcher {updated}개 갱신"] if updated else []) + \
         ([f"남의 훅과 한 묶음이던 cld 훅 {split}개를 새 묶음으로 뗌"] if split else []) + \
-        ([f"옛 맨 꼴 명령 {rewritten}개를 중괄호 꼴로 고침(PowerShell 훅 셸)"] if rewritten else [])
+        ([f"옛 맨 꼴 명령 {rewritten}개를 중괄호 꼴로 고침(PowerShell 훅 셸)"] if rewritten else []) + \
+        ([f"PreToolUse 명령 {tailed}개에 꼬리({GUARD_TAIL.strip('; ')})를 붙임(PowerShell 훅 셸 · 사본 없음에 가드가 열리지 않게)"]
+         if tailed else [])
     return " · ".join(done) if done else "훅 이미 있음(그대로)"
+
+
+def _old_command(command: str) -> str:
+    """cld 훅 명령이 옛 꼴이면 그 사유, 아니면 빈 문자열. 옛 꼴은 맨 꼴 경로(``OLD_PROJECT_CMD`` — PowerShell 에서 경로가 빈다)와
+    꼬리 없는 PreToolUse 명령(T-18 — PowerShell 에서 사본이 없으면 가드가 열린다)이다."""
+    if OLD_PROJECT_CMD in command:
+        return "맨 꼴 경로($CLAUDE_PROJECT_DIR)"
+    if command.rstrip().endswith(PRE_BASH_END):
+        return f"꼬리({GUARD_TAIL.strip('; ')}) 없음"      # hook_state 가 사건 이름(PreToolUse)을 앞에 붙인다
+    return ""
+
+
+def _new_command(command: str) -> str:
+    """옛 꼴 cld 훅 명령을 지금 꼴로 고친다(맨 꼴 경로를 중괄호 꼴로 · 꼬리 없는 PreToolUse 명령에 ``GUARD_TAIL``)."""
+    c = command.replace(OLD_PROJECT_CMD, PROJECT_CMD)
+    return c.rstrip() + GUARD_TAIL if c.rstrip().endswith(PRE_BASH_END) else c
 
 
 def _plugin_setting(target: str) -> tuple[Optional[bool], str]:
@@ -296,24 +334,92 @@ def _plugin_setting(target: str) -> tuple[Optional[bool], str]:
     return None, ""
 
 
-def _matcher_covers(matcher: object, word: str) -> bool:
-    """matcher 가 ``word`` 에 맞는가. 없음 · 빈 값 · ``*`` 는 모두에 맞는다. ``a|b`` 낱말 목록은 정확히 맞춘다.
+def _named_groups(pattern: str) -> str:
+    """JavaScript 이름 붙은 묶음 ``(?<이름>`` 을 Python 꼴 ``(?P<이름>`` 으로 바꾼다.
 
-    그 밖의 꼴은 Claude Code 처럼 정규식 부분 일치(search)로 본다.
+    이스케이프(``\\(``)와 문자 클래스(``[…]``) 안은 묶음이 아니므로 그대로 둔다. 클래스는 ``PY_ONLY_REGEX_RE`` 가 ``[]`` · ``[^]`` 를
+    먼저 거르므로 첫 ``]`` 가 닫는다(S10 재검토 — 클래스 안 ``(?<x`` 를 바꿔 doctor 가 거짓 ✓ 를 냈다).
     """
-    m = "" if matcher is None else str(matcher)
+    out: list[str] = []
+    i, n, cls = 0, len(pattern), False
+    while i < n:
+        c = pattern[i]
+        if c == "\\":
+            out.append(pattern[i:i + 2])
+            i += 2
+            continue
+        if cls:
+            cls = c != "]"
+        elif c == "[":
+            cls = True
+        elif pattern.startswith("(?<", i) and re.match(r"[A-Za-z_]", pattern[i + 3:i + 4]):
+            out.append("(?P<")
+            i += 3
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _quantified_lookaround(pattern: str) -> bool:
+    """수량자가 붙은 전후방 탐색(``(?<=a)*`` · ``(?!x)?``)이 있는가.
+
+    JavaScript 는 뒤 탐색에 붙은 수량자를 구문 오류로 본다(Claude Code 는 그 matcher 를 맞지 않는 것으로 본다). Python 은 받는다.
+    앞 탐색은 두 쪽이 다 받지만 뜻이 같다고 단정하지 않는다(닫히는 쪽 · S10 셋째 반증). 이스케이프와 문자 클래스 안은 묶음이 아니다.
+    """
+    stack: list[bool] = []                   # 열린 괄호마다 전후방 탐색인가
+    i, n, cls = 0, len(pattern), False
+    while i < n:
+        c = pattern[i]
+        if c == "\\":
+            i += 2
+            continue
+        if cls:
+            cls = c != "]"
+        elif c == "[":
+            cls = True
+        elif c == "(":
+            stack.append(pattern.startswith(("(?=", "(?!", "(?<=", "(?<!"), i))
+        elif c == ")" and stack and stack.pop() and pattern[i + 1:i + 2] in ("*", "+", "?", "{"):
+            return True
+        i += 1
+    return False
+
+
+def _matcher_covers(matcher: object, word: str) -> bool:
+    """matcher 가 ``word`` 에 맞는가. 없음 · 빈 값 · ``*`` 는 모두에 맞는다.
+
+    Claude Code(2.1.233)처럼 본다. 영숫자 · ``_`` · ``|`` · ``,`` · 공백 · ``-`` 만이면 ``|`` · ``,`` 로 나눠 앞뒤 공백을 떼고
+    정확히 맞춘다. 그 밖의 꼴은 정규식 부분 일치(search)다. 둘 다 도구의 옛 이름(``MATCHER_ALIASES`` — ``Task`` 는 ``Agent``)도
+    맞춘다(T-47). Claude Code 는 JavaScript RegExp 로 본다. Python re 와 뜻이 갈리는 구문 가운데 알려진 것(``PY_ONLY_REGEX_RE``)이면
+    거짓이다(닫히는 쪽 · doctor 가 손으로 고치라고 알린다). 알려지지 않은 차이까지 JavaScript 와 같다고 보장하지는 않는다.
+    JavaScript 의 이름 붙은 묶음 ``(?<이름>`` 은 Python 꼴 ``(?P<이름>`` 으로 바꿔 본다(문자 클래스 안 · ``\\(`` 뒤는 그대로).
+    문자열이 아닌 matcher(목록 등)는 Claude Code 가 설정 오류로 그 파일을 버리므로 거짓이다. 없음(None)은 키가 없는 것이다 —
+    값이 null 로 적힌 꼴은 ``hook_state`` 가 깨진 hooks 로 따로 거른다. Python 이 읽지 못하는 정규식(``re.error`` · 수 범위를 넘은
+    반복 · 깊은 괄호)도 거짓이다(doctor 가 표를 끝까지 낸다 · S10 셋째 반증).
+    """
+    if matcher is None:
+        return True
+    if not isinstance(matcher, str):
+        return False
+    m = matcher
     if m in ("", "*"):
         return True
-    if re.fullmatch(r"[\w|]+", m):
-        return word in m.split("|")
+    names = {word} | {old for old, new in MATCHER_ALIASES.items() if new == word}
+    if re.fullmatch(r"[A-Za-z0-9_|, -]+", m):
+        return bool(names & {w.strip() for w in re.split(r"[|,]", m)})
+    if PY_ONLY_REGEX_RE.search(m) or _quantified_lookaround(m):
+        return False
+    m = _named_groups(m)
     try:
-        return re.search(m, word) is not None
-    except re.error:
+        return any(re.search(m, n) is not None for n in names)
+    except (re.error, OverflowError, RecursionError, ValueError):
         return False
 
 
 def hook_state(target: str) -> tuple[bool, str]:
-    """(괜찮은가, 자세히) — 프로젝트 settings.json 의 cld 훅 matcher 가 PowerShell · fork 에 맞는가 · 플러그인이 켜졌나."""
+    """(괜찮은가, 자세히) — 프로젝트 settings.json 의 cld 훅 matcher 가 ``NEEDED_MATCHERS`` 낱말에 맞는가 · cld 훅 명령이 옛 꼴이
+    아닌가(T-33) · 플러그인이 켜졌나."""
     path = os.path.join(target, ".claude", "settings.json")
     try:
         hooks = _load_settings(path).get("hooks", {})
@@ -321,8 +427,18 @@ def hook_state(target: str) -> tuple[bool, str]:
         return False, str(e)
     if not isinstance(hooks, dict):
         return False, "settings.json 의 hooks 가 객체가 아니다"
+    # Claude Code 는 스키마에 어긋난 설정 파일을 통째로 버린다(cld 훅 전부가 꺼진다). 갱신은 이 꼴을 고치지 않는다 — 사건 값이
+    # 목록이 아니면 merge_hooks 가 SourceError 로 멈추고, 객체가 아닌 항목 · null matcher 는 건드리지 않는다(S10 셋째 반증)
+    notlist = sorted(ev for ev, v in hooks.items() if not isinstance(v, list))
+    broken = sorted({ev for ev, v in hooks.items() if isinstance(v, list) for e in v
+                     if not isinstance(e, dict) or ("matcher" in e and not isinstance(e["matcher"], str))
+                     or (isinstance(e.get("hooks"), list) and not all(isinstance(h, dict) for h in e["hooks"]))})
+    schema = ([f"{' · '.join(notlist)} 의 값이 목록이 아니다"] if notlist else []) + \
+        ([f"깨진 hooks({' · '.join(broken)} — 객체가 아닌 항목 · 문자열이 아닌 matcher)"] if broken else [])
     found = {ev: [e for e in v if isinstance(e, dict) and _is_cld(e)] for ev, v in hooks.items() if isinstance(v, list)}
     found = {ev: v for ev, v in found.items() if v}
+    if not found and schema:                 # 플러그인 설치인지 모른다 — 깨진 꼴만 알린다
+        return False, " · ".join(p + "(손으로)" for p in schema) + " — " + HAND_FIX
     if not found:
         on, where = _plugin_setting(target)
         if on:
@@ -330,24 +446,37 @@ def hook_state(target: str) -> tuple[bool, str]:
         if on is False:
             return False, f"플러그인이 꺼져 있다({where}) — 훅 · git 가드가 돌지 않는다"
         return False, "cld 훅이 없다 — 플러그인이 아니면 scripts/install.py 를 다시 돈다"
-    problems: list[str] = []
+    problems: list[tuple[str, bool]] = [(p, True) for p in schema]   # (문제, 손으로 고치나) — 문제마다 가른다(S10 재검토)
     bad = sorted({ev for ev, es in found.items() for e in es if not isinstance(e.get("hooks"), list)})
     if bad:                                  # Claude Code 가 훅으로 쓰지 못하는 꼴 — matcher 가 맞아도 ✓ 가 아니다
-        problems.append(f"{' · '.join(bad)} cld 묶음의 hooks 가 목록이 아니다")
-    hand = bool(bad)
-    for ev, word in NEEDED_MATCHERS.items():
+        problems.append((f"{' · '.join(bad)} cld 묶음의 hooks 가 목록이 아니다", True))
+    for ev, words in NEEDED_MATCHERS.items():
         ms = [e.get("matcher") for e in found.get(ev, [])]
         if not ms:
-            problems.append(f"{ev} cld 훅 없음")
-        elif not any(_matcher_covers(m, word) for m in ms):
-            problems.append(f"{ev} matcher({' · '.join(str(m) for m in ms)})에 {word} 가 없다")
-            hand = hand or any(m not in OLD_MATCHERS.get(ev, ()) for m in ms)
-    if "Stop" not in found:
-        problems.append("Stop cld 훅 없음")
+            if ev not in notlist:            # 목록이 아닌 값 안의 훅은 «목록이 아니다» 가 이미 알린다
+                problems.append((f"{ev} cld 훅 없음", False))
+            continue
+        missing = [w for w in words if not any(_matcher_covers(m, w) for m in ms)]
+        if missing:
+            more = f"({' · '.join(missing[1:])} 도)" if missing[1:] else ""
+            # merge_hooks 는 옛 판 matcher(목록인 hooks)만 새 matcher 로 바꾼다. 그런 묶음이 없으면 손으로 고친다
+            fixable = any(e.get("matcher") in OLD_MATCHERS.get(ev, ()) and isinstance(e.get("hooks"), list) for e in found[ev])
+            problems.append((f"{ev} matcher({' · '.join(str(m) for m in ms)})에 {missing[0]} 가 없다{more}", not fixable))
+    olds = sorted({(ev, why) for ev, es in found.items() for e in es if isinstance(e.get("hooks"), list)
+                   for h in e["hooks"] if isinstance(h, dict) and _is_cld(h) and isinstance(h.get("command"), str)
+                   for why in [_old_command(h["command"])] if why})
+    for hand_old in (False, True):           # merge_hooks 는 hooks.json 의 사건(PLUGIN_EVENTS)만 돈다
+        part = [f"{ev} {why}" for ev, why in olds if (ev not in PLUGIN_EVENTS) == hand_old]
+        if part:
+            problems.append(("옛 꼴 명령(" + " · ".join(part) + ")", hand_old))
+    if "Stop" not in found and "Stop" not in notlist:
+        problems.append(("Stop cld 훅 없음", False))
+    if any(ev in PLUGIN_EVENTS for ev in notlist):   # 갱신이 SourceError 로 멈춰 아무것도 고치지 못한다 — 모두 손으로
+        problems = [(p, True) for p, _ in problems]
     if problems:
-        fix = ("--upgrade-copies 가 고치지 않는 꼴(사용자가 바꾼 matcher · 깨진 hooks)이다 — settings.json 을 손으로 고친다" if hand
-               else "`cld.py init --target <저장소> --upgrade-copies`")
-        return False, " · ".join(problems) + f" — {fix}"
+        fix = (["`cld.py init --target <저장소> --upgrade-copies`"] if any(not h for _, h in problems) else []) + \
+            ([HAND_FIX] if any(h for _, h in problems) else [])
+        return False, " · ".join(p + ("(손으로)" if h else "") for p, h in problems) + " — " + " · ".join(fix)
     return True, " · ".join(f"{ev} {found[ev][0].get('matcher', '(모두)')}" for ev in sorted(found))
 
 

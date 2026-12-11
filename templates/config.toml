@@ -42,7 +42,7 @@ require_verdict = true         # «다음 사람에게» 에 «독립 검증: �
 # required_lines = []          # 항목에 있어야 하는 줄의 정규식 목록(없으면 실패). 예: ['^워크플로: ']
 
 [guard]
-git_write = true               # 에이전트의 git commit · push · 태그 만들기 · reset · checkout … 을 훅이 거부한다(true · false 만)
+git_write = true               # 에이전트의 git commit · push · 태그 만들기 · reset · checkout … 과 worktree 를 만드는 도구를 훅이 거부한다(true · false 만)
 extra_deny = []                # 더 막을 명령의 정규식(예: '\bpip\s+install\b' — 작은따옴표 TOML 문자열은 \ 를 그대로 둔다)
 
 [hooks]

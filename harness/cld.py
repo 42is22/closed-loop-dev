@@ -16,7 +16,13 @@
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+# 긴 경로가 꺼진 Windows 에서 이 폴더가 241자를 넘으면 cldlib 모듈 경로(폴더 + 19자)가 260자에 닿아 import 가 실패한다
+# (저장소 루트 228 ~ 239자 · exit 1 — 훅이면 막지 않는 오류라 가드가 열린다 · T-19 사실 10). \\?\ 접두를 붙인 경로는 그 설정과
+# 상관없이 열린다(config._fs 와 같다). 문턱 200자는 여유를 둔 값이다. 장치 경로(\\.\C:\…)는 덮지 않는다
+if os.name == "nt" and len(HERE) > 200 and not HERE.startswith("\\\\?\\"):
+    HERE = "\\\\?\\UNC\\" + HERE[2:] if HERE.startswith("\\\\") else "\\\\?\\" + HERE
+sys.path.insert(0, HERE)
 
 from cldlib.cli import main  # noqa: E402
 

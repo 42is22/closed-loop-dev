@@ -66,7 +66,7 @@ def cmd_init(a) -> int:
     if (a.upgrade_copies or a.upgrade_harness) and _refuse_downgrade(a.target):
         return 2
     here = os.path.normcase(os.path.abspath(os.path.join(initcmd.TOOL_ROOT, "harness")))
-    if a.upgrade_harness and here == os.path.normcase(os.path.abspath(os.path.join(a.target, ".cld", "harness"))):
+    if a.upgrade_harness and here == os.path.normcase(os.path.abspath(os.path.join(initcmd.plain_path(a.target), ".cld", "harness"))):
         print("대상의 하네스 사본(.cld/harness/cld.py)으로 그 사본을 갱신할 수 없다 — 새 판 도구(플러그인 · 클론)의 harness/cld.py 로 돈다",
               file=sys.stderr)
         return 2
@@ -416,7 +416,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-writing-rule", action="store_true", help="문체 규칙(cld-writing.md)을 깔지 않는다")
     s.add_argument("--upgrade-harness", action="store_true", help="하네스 사본만 갱신한다")
     s.add_argument("--upgrade-copies", action="store_true",
-                   help="스킬 · 에이전트 복사본 가운데 원본과 다른 것만 바꾸고(.cldbak) 훅 matcher 를 고친다. 도구의 cld.py 로 돈다")
+                   help="스킬 · 에이전트 복사본 가운데 원본과 다른 것만 바꾸고(.cldbak) 훅 matcher · 옛 꼴 명령을 고친다. 도구의 cld.py 로 돈다")
     s.add_argument("--force-rules", action="store_true", help="--upgrade-copies 때 규칙(.claude/rules/cld-*.md)도 바꾼다")
     s.add_argument("--adopt", action="store_true", help="기존 문서에 붙는다(문서 틀을 만들지 않는다)")
     s.add_argument("--master-plan", default="")

@@ -14,11 +14,11 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash|PowerShell",
+        "matcher": "Bash|PowerShell|EnterWorktree|Agent",
         "hooks": [
           {
             "type": "command",
-            "command": "python \"${CLAUDE_PLUGIN_ROOT}/harness/cld.py\" hook pre-bash",
+            "command": "python \"${CLAUDE_PLUGIN_ROOT}/harness/cld.py\" hook pre-bash; exit $LASTEXITCODE",
             "timeout": 10
           }
         ]

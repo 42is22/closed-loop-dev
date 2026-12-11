@@ -4,7 +4,7 @@
 플러그인과 같은 것을 저장소 안에 둔다:
     skills/*           → <대상>/.claude/skills/<이름>/
     agents/*.md        → <대상>/.claude/agents/
-    hooks/hooks.json   → <대상>/.claude/settings.json 의 hooks 에 합친다(있는 설정은 보존 · 옛 판 matcher 는 고침 · 백업 .cldbak)
+    hooks/hooks.json   → <대상>/.claude/settings.json 의 hooks 에 합친다(있는 설정은 보존 · 옛 판 matcher · 옛 꼴 명령은 고침 · 백업 .cldbak)
     harness/           → <대상>/.cld/harness/ (다시 돌리면 사본이 없거나 판이 이 도구보다 낮을 때만 깐다 · 그때 이 판이 설정을
                          못 읽으면 아무것도 바꾸지 않고 exit 2)
     + cld.py init      → 문서 셋 · tasks · 규칙 · 설정(있는 파일은 건너뜀 · 설정이 이미 있으면 이 단계를 통째로 건너뜀)

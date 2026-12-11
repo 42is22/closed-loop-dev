@@ -2,7 +2,7 @@
 """``.cld/config.toml`` 을 찾고 읽는다.
 
 설정은 대상 저장소 루트의 ``.cld/config.toml`` 하나다. 없으면 하네스 명령은 멈추고(ConfigError),
-훅은 조용히 아무것도 하지 않는다(설치하지 않은 저장소를 방해하지 않는다).
+훅은 사건 cwd 와 ``CLAUDE_PROJECT_DIR`` 어디에서도 못 찾을 때 조용히 아무것도 하지 않는다(설치하지 않은 저장소를 방해하지 않는다).
 파일이 있는데 읽지 못하면 하네스 명령은 멈추고, git 가드 훅만 기본 규칙(``GUARD_GIT_DEFAULT``)으로 돈다.
 
 문서 셋(마스터 플랜 · 세션 프롬프트 · 인수인계)은 ``[docs]``(기본 셋)와 ``[docsets.<이름>]``(더 두는 셋)이다.
@@ -160,11 +160,37 @@ class Config:
                                    decisions=ds.decisions)
 
 
+def _fs(path: str) -> str:
+    """파일 시스템 호출에 줄 경로. Windows 에서 길면(240자 넘음) ``\\\\?\\`` 접두를 붙인다(T-19 ③).
+
+    긴 경로 설정(LongPathsEnabled)이 꺼진 Windows 는 260자 넘는 경로의 isfile · open 이 실패한다. 그러면 훅이 설정을
+    못 찾아 가드가 꺼진다(플러그인 설치). 접두를 붙인 절대 경로는 그 설정과 상관없이 열린다. 다른 OS · 짧은 경로는 그대로다.
+    """
+    if os.name != "nt" or len(path) <= 240 or path.startswith("\\\\?\\"):
+        return path
+    full = os.path.abspath(path)
+    return "\\\\?\\UNC\\" + full[2:] if full.startswith("\\\\") else "\\\\?\\" + full
+
+
+def strip_git_prefix(path: str, prefix: str, ignorecase: bool) -> Optional[str]:
+    """git 최상위 기준 경로에서 설정 루트의 접두(``rev-parse --show-prefix``)를 뗀다. 설정 루트 밖이면 None(T-15).
+
+    ``ignorecase``(git ``core.ignorecase``)가 참이면 접두의 대소문자를 가리지 않는다. ``--show-prefix`` 는 디스크의
+    대소문자로 낸다. ``status`` 의 추적 파일과 ``diff`` 는 색인의 대소문자로, 추적하지 않는 파일은 디스크의 대소문자로 낸다.
+    그래서 대소문자를 가리지 않는 파일 시스템에서는 접두와 경로의 대소문자가 다를 수 있다.
+    다르면 바뀐 파일이 하나도 없는 것으로 보였다(S10 검토 🔴).
+    """
+    head = path[:len(prefix)]
+    if head == prefix or (ignorecase and head.lower() == prefix.lower()):
+        return path[len(prefix):]
+    return None
+
+
 def find_root(start: str) -> Optional[str]:
     """``start`` 에서 위로 올라가며 ``.cld/config.toml`` 이 있는 폴더를 찾는다. 없으면 None."""
     cur = os.path.abspath(start)
     while True:
-        if os.path.isfile(os.path.join(cur, CONFIG_REL)):
+        if os.path.isfile(_fs(os.path.join(cur, CONFIG_REL))):
             return cur
         parent = os.path.dirname(cur)
         if parent == cur:
@@ -224,7 +250,7 @@ def load(start: str = ".") -> Config:
         raise ConfigError(f"{CONFIG_REL} 을 찾지 못했다(시작={os.path.abspath(start)}) — 먼저 `cld.py init` 을 돌린다")
     path = os.path.join(root, CONFIG_REL)
     try:
-        with open(path, "rb") as f:
+        with open(_fs(path), "rb") as f:
             d = tomllib.load(f)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:   # UTF-8 이 아닌 파일(cp949 · UTF-16)은 UnicodeDecodeError 다
         hint = " — 설정은 UTF-8 로 저장한다" if isinstance(e, UnicodeDecodeError) else ""

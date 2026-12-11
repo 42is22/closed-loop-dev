@@ -14,7 +14,7 @@ import subprocess
 from dataclasses import dataclass
 
 from . import ledger, tree
-from .config import Config
+from .config import Config, strip_git_prefix
 
 DEFAULT_LENSES = (
     "정합성 — 바뀐 코드가 주장대로 도는가(재현 스크립트로 증명)",
@@ -43,7 +43,12 @@ def _git(cfg: Config, *args: str) -> str:
 
 def scope(cfg: Config, base: str, head: str) -> Scope:
     commits = tuple(l for l in _git(cfg, "log", "--format=%h %ad %s", "--date=format:%m-%d %H:%M", f"{base}..{head}").splitlines() if l)
-    files = tuple(l for l in _git(cfg, "diff", "--name-only", base, head).splitlines() if l)
+    # 설정 루트 기준(그 아래만 · 접두를 뗀다) — [verify.lenses] glob 이 설정 루트 기준이다. 루트가 git 최상위면 출력이 같다(T-15).
+    # --relative 는 접두의 대소문자를 가린다 — 디스크와 색인의 대소문자가 다르면 비었다(S10 검토). 그래서 접두를 직접 뗀다
+    prefix = _git(cfg, "rev-parse", "--show-prefix").rstrip("\n")
+    ignorecase = _git(cfg, "config", "--bool", "--default", "false", "--get", "core.ignorecase").strip() == "true"
+    files = tuple(rel for l in _git(cfg, "diff", "--name-only", base, head).splitlines() if l
+                  for rel in [strip_git_prefix(l, prefix, ignorecase)] if rel)
     hits: list[str] = []
     for pat, lens in cfg.lenses:                  # 0.2.0 과 같다 — 글이 같은 관점만 한 번
         if any(fnmatch.fnmatch(f, pat) for f in files) and lens not in hits:

@@ -24,12 +24,24 @@ sys.path.insert(0, os.path.join(ROOT, "harness"))
 from cldlib import config, handover, hooks, initcmd, mdtext, patch, prompt, status  # noqa: E402
 
 CLD = os.path.join(ROOT, "harness", "cld.py")
+PRE_MATCHER = "Bash|PowerShell|EnterWorktree|Agent"     # hooks.json PreToolUse matcher(T-47)
+GUARD_TAIL = "; exit $LASTEXITCODE"                      # PreToolUse 명령 꼬리(T-18)
+
+
+def _env(**extra: str) -> dict[str, str]:
+    """하네스 프로세스에 줄 환경. 물려받은 CLAUDE_PROJECT_DIR 을 지운다.
+
+    훅은 사건 cwd 에서 설정을 못 찾으면 CLAUDE_PROJECT_DIR 에서 다시 찾는다(T-19). Claude Code 안에서 시험을 돌리면 그 값이
+    이 저장소(설정 있음)라 «설정 없음» 시험이 이 저장소의 설정을 잡는다(공허한 통과). 시험이 주면 그 값을 쓴다.
+    """
+    env = {k: v for k, v in os.environ.items() if k.upper() != "CLAUDE_PROJECT_DIR"}
+    env.update(extra)
+    return env
 
 
 def _run(args: list[str], cwd: str, stdin: str = "", extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-    env = dict(os.environ, PYTHONIOENCODING="utf-8", **(extra_env or {}))
     return subprocess.run([sys.executable, CLD, *args], cwd=cwd, input=stdin, capture_output=True, text=True,
-                          encoding="utf-8", env=env, timeout=120)
+                          encoding="utf-8", env=_env(PYTHONIOENCODING="utf-8", **(extra_env or {})), timeout=120)
 
 
 class InitedRepo(unittest.TestCase):
@@ -357,6 +369,338 @@ class TestGitGuard(unittest.TestCase):
             self.assertIsNotNone(hooks.git_write_reason(deep))
             self.assertLess(time.monotonic() - t0, 8.0)
 
+    # S10 T-22: 분류(2026-12-11) 때 0.4.0 이 허용하던 꼴 — 과제 사실 1 · 5 · 9. 사용자 결정 ⓪(1) «모두 막는다»(2026-12-11)
+    DENY_T22 = ["(git config --global user.email '')", "(cd sub && git config core.hooksPath '')",
+                "cmd /c git config --global user.email ''", "git config edit&", "sleep 0&git push", "true& git push",
+                "eval git push", "eval \"git push\"", "eval 'git push'", "git 2>/dev/null push", "2>/dev/null git push",
+                "$'git' push", "$\"git\" push", "git $(echo push)"]
+    # S10 이해 · 반증 워크플로가 찾은 꼴. 리다이렉션 연산자 · 치환으로 만든 하위 명령 · ANSI-C 이스케이프 · zsh 꼴(Bash 도구는
+    # $SHELL 이 zsh 면 zsh 로 돈다) · cmd //c · 빈 따옴표 뒤 리다이렉션. git 전역 옵션 값의 치환은 0.4.0 에 있던 🔴 이다
+    DENY_S10 = ["> f git push", "git -C . 2>/dev/null push", "git 2>/dev/null -C . push", "git 2>&1 tag v1", "git < /dev/null push",
+                "git `echo push`", "git \"$(echo push)\"", "git -C . $(echo push)", "git (echo push)",
+                "git -C \"$(pwd)\" commit -m x", "git -C $(pwd) commit -m x", "git -C $(git rev-parse --show-toplevel) commit -m x",
+                "git --work-tree=$(pwd) commit -m x", "git -c x=$(echo y) push", "git -c \"user.name=$(whoami)\" commit",
+                "git -C \"$(cd a && pwd)\" push", "git -C `cd a; pwd` push", "git -C (Get-Location) commit -m x",
+                "<<< x git push", ">| f git push", "<> f git push", "git <<< x push", "git config core.hooksPath ''>/dev/null",
+                "git config user.email ''2>&1", "git config k ''; echo", "(git config k \"\")", "eval git config k ''",
+                "$'\\x67it' push", "$'\\147it' push", "g$'it' push", "git -c 'x=$(' commit -m x", "git -C 'a`' push",
+                "=git push", "noglob git push", "nocorrect git push",
+                "cmd //c git push", "cmd /c \"git status&git push\"",
+                "bash <<'EOF'\necho \"$(git push)\"\nEOF"]          # 여러 줄 명령은 줄마다 $( 를 본다(사용자 결정 2026-12-11)
+    ALLOW_S10 = ["git config user.name", "(git config user.name)", "nohup python x.py &", "git config k 2>&1", "git log 2>&1 | head",
+                 "> f echo git push", "echo hi&& git status", "git -C \"$(pwd)\" status", "git -C (Get-Location) log",
+                 "cmd /c \"git log\"", "echo 'a $' && git status", "eval echo hi", "git --no-pager log", "echo $'hello\\n'",
+                 "git tag 2>/dev/null", "git tag &>/dev/null", "git branch >&2", "git tag |& cat", "> git push",
+                 "timeout 5 git tag > tags.txt", "printf $'a\\tb'", "git log $'--oneline'",
+                 "& \"C:\\Program Files\\Git\\cmd\\git.exe\" status",
+                 # S10 셋째 반증: zsh 의 - 앞말은 보지 않는다(마크다운 글머리 «- git tag …» 를 heredoc 으로 쓰는 일과 가를 수 없다 ·
+                 # 0.4.0 과 같다 · README «보지 않는 것»). bash · PowerShell 에서는 명령이 아니다
+                 "- git push"]
+    # 셸 값을 주면 그 셸에서만 뜻이 다른 꼴(S10 이 셸 값으로도 돌리며 확인했다). bash 는 \ 를 지워 경로가 깨지고 · PowerShell 의 ` 는 이스케이프다
+    SHELL_ONLY_ALLOW = {"bash": {"C:\\Git\\cmd\\git.exe push", "& C:\\Git\\cmd\\git.exe commit -m x"},
+                        "ps": {"x=`git push`", "echo `git commit -am x`", "echo \"use `git push` later\""}}
+
+    def test_s10_t22_forms_in_every_shell(self):
+        for sh in ("", "bash", "ps"):
+            for c in self.DENY_T22 + self.DENY_S10:
+                self.assertIsNotNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+            for c in self.ALLOW_S10:
+                self.assertIsNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+        # 앞 판들의 표도 셸 값으로 돈다(셸을 모를 때의 판정은 위 시험들이 본다)
+        for sh in ("bash", "ps"):
+            for c in self.DENY + self.DENY_T05 + self.DENY_REVIEW + self.DENY_REREVIEW:
+                if c not in self.SHELL_ONLY_ALLOW[sh]:
+                    self.assertIsNotNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+            for c in self.ALLOW + self.ALLOW_T05 + self.ALLOW_REVIEW + self.ALLOW_REREVIEW:
+                self.assertIsNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+            for c in self.SHELL_ONLY_ALLOW[sh]:
+                self.assertIsNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+                self.assertIsNotNone(hooks.git_write_reason(c), c)                # 셸을 모르면 막는다(닫히는 쪽)
+
+    def test_s10_comment_mask(self):
+        """줄 머리 주석만 가린다(사용자 결정 2026-12-11 · T-22 ⓪(2)). 셸을 아는 도구 명령(깊이 0)에서, 앞 줄들이 따옴표 ·
+        이스케이프 · heredoc 없이 끝날 때만이다. 나머지는 0.4.0 처럼 거부한다(닫히는 쪽)."""
+        for sh in ("bash", "ps"):
+            self.assertIsNone(hooks.git_write_reason("# run $(git push) later\ngit status", shell=sh), sh)
+            self.assertIsNone(hooks.git_write_reason("cd x\n  # $(git commit -m y)\ngit log", shell=sh), sh)
+            self.assertIsNotNone(hooks.git_write_reason("# x\ngit push", shell=sh), sh)                   # 주석 뒤 줄은 본다
+            self.assertIsNotNone(hooks.git_write_reason("echo \"a\nb\"\n# $(git push)\ngit status", shell=sh), sh)   # 따옴표 줄 뒤
+            self.assertIsNotNone(hooks.git_write_reason("git status # $(git push)", shell=sh), sh)        # 줄 안 주석은 가리지 않는다
+            self.assertIsNotNone(hooks.git_write_reason("bash -c '# $(git push)\ngit status'", shell=sh), sh)   # 깊이 1 은 가리지 않는다
+        self.assertIsNotNone(hooks.git_write_reason("# run $(git push) later\ngit status"))           # 셸을 모르면 가리지 않는다
+        self.assertIsNotNone(hooks.git_write_reason("cat <<EOF\n# $(git push)\nEOF", shell="bash"))   # heredoc 본문은 줄마다 본다
+        # S10 검토: 홀 CR 은 PowerShell 의 줄 끝이다 · 따옴표 · ${ · \ · 백틱 · (( · [[ · here-string · <# 줄 뒤로는 가리지 않는다 ·
+        # 깊이 1(cmd /c 의 인자)은 가리지 않는다
+        unsure = ["echo 'a\nb'", "echo ${x}", "echo a\\", "echo `a`", "(( x = 1 ))", "[[ -f a ]]", "@'", "<# x"]
+        for sh in ("bash", "ps"):
+            self.assertIsNotNone(hooks.git_write_reason("# c\rgit push", shell=sh), sh)
+            self.assertIsNone(hooks.git_write_reason("# c\r\ngit status\r\n", shell=sh), sh)            # CRLF 는 줄 끝이다
+            for line in unsure:
+                self.assertIsNotNone(hooks.git_write_reason(f"{line}\n# $(git push)\ngit status", shell=sh), (sh, line))
+            self.assertIsNotNone(hooks.git_write_reason("cmd /c \"# x & git push\"", shell=sh), sh)
+
+    def test_s10_t20_time_bounds(self):
+        """T-20: 감싸는 명령 반복 · 블록 꼴 · PowerShell 위치 인자 꼴이 훅 시간 상한(10 s) 안에서 끝나고, 다 못 보면 거부한다."""
+        import time
+        cases = {"감싸는 명령 반복": "timeout 9 " + "sh -c x " * 1500 + "; git push",
+                 "cmd 반복": "timeout 9 " + "cmd /c x " * 1500 + "; git push",
+                 "블록 꼴": "timeout 9 " + "iex x " * 500 + "'" + "\n" * 2970 + "' ; git push",
+                 "PowerShell 위치 인자 2,000개": "powershell " + "a " * 2000}
+        for name, cmd in cases.items():
+            t0 = time.monotonic()
+            reason = hooks.git_write_reason(cmd)
+            self.assertLess(time.monotonic() - t0, 2.0, name)
+            self.assertEqual(reason is None, name.startswith("PowerShell"), (name, reason))
+        reason = hooks.git_write_reason("powershell " + "-X 1 " * 9 + "git status")   # 후보 아홉 — 상한(8) 넘음
+        self.assertIn(f"후보가 {hooks.PS_MAX_CANDIDATES}개를 넘어", reason)
+        big = " ; ".join(f"bash -c 'echo {i}{'x' * 100_000}'" for i in range(3))      # 펼칠 글 30만 자(같은 글은 메모가 한 번만 센다)
+        self.assertIn("200,000자를 넘어", hooks.git_write_reason(big))
+        self.assertIsNone(hooks.git_write_reason(" ; ".join(f"bash -c 'echo {i}{'x' * 10_000}'" for i in range(3))))
+        same = " ; ".join(f"bash -c 'echo {'x' * 100_000}'" for _ in range(3))      # 같은 글 셋 — 메모가 없으면 30만 자로 센다
+        self.assertIsNone(hooks.git_write_reason(same))
+        # S10 검토: 감싸는 명령 뒤 git 낱말 수천 개(인자를 끝까지 모아 제곱 · 24,000자 10.9 s) · 긴 config 인자 · 짝 없는 옵션 값
+        for name, cmd, shell in (("git 낱말 반복", "env echo " + "git " * 6000 + "; git push", ""),
+                                 ("config 인자 반복", "env echo git config " + "a " * 8000, "ps"),
+                                 ("짝 없는 옵션 값 반복", "env " + "git -C $(x " * 2000, "bash")):
+            t0 = time.monotonic()
+            self.assertIsNotNone(hooks.git_write_reason(cmd, shell=shell), name)
+            self.assertLess(time.monotonic() - t0, 2.0, name)
+        self.assertIn("옵션 값이 날 토큰", hooks.git_write_reason("git -C $(" + "x " * 300 + ") status", shell="bash"))
+        self.assertIsNone(hooks.git_write_reason("git -C $(" + "x " * 200 + ") status", shell="bash"))
+        # S10 재검토: 감싸는 명령 뒤 git · 셸 낱말 꼴 머리 수천 개(머리마다 끝까지 걸어 제곱 · 32,000자 17 ~ 61 s). 셸 모름이 가장 느리다
+        for name, cmd, want in (("옵션 꼴 머리", "env " + "-/git " * 5300 + "; git push", "git push"),
+                                ("리다이렉션 꼴 머리", "env " + "> /git " * 4500 + "; git push", "git push"),
+                                ("같은 하위 명령 뒤 리다이렉션", "env " + "-/git " * 2600 + "tag " + ">/x " * 4000, None),
+                                ("셸 낱말 머리", "env " + "sh " * 10000, "셸 낱말 머리 뒤 인자")):
+            t0 = time.monotonic()
+            reason = hooks.git_write_reason(cmd)
+            self.assertLess(time.monotonic() - t0, 2.0, name)
+            if want in (None, "git push"):
+                self.assertEqual(reason, want, name)
+            else:
+                self.assertIn(want, reason or "", name)
+
+    # S10 검토 · PowerShell 7 워크플로가 찾은 꼴(2026-12-12 · 새 심각도 기준 §9 2026-12-11 로 🔴). 옵션 값의 ${…} · 안쪽 ( · 백틱,
+    # 홀 CR, 리다이렉션 대상의 치환 · {fd}> · *>, 셸 낱말 인자의 변형, 주석으로 읽던 산술 · ${…} 안, PowerShell 의 붙여 쓴 { } ( ) ·
+    # 점 원천 · 대입 앞말, 하위 명령 뒤 괄호 인자(pwsh 7 은 빈 값을 넘긴다)
+    DENY_S10R = [
+        "git -C ${REPO:-$(git rev-parse --show-toplevel)} commit -m x", "git -C $(dirname ${BASH_SOURCE[0]:-$0}) commit -m x",
+        "git -c user.name=$(echo ${USER:-me}) commit -m x", "git -c user.email=`git config --get user.email` commit -m x",
+        "git -C ([IO.Path]::Combine($PWD, 'sub')) commit -m x", "git -C ($PWD.Path.Replace('a','b')) commit -m x",
+        "git --config-env=a=B commit -m x", "git --config-env a=B commit -m x",
+        "git --attr-source HEAD commit -m x",
+        "# c\rgit push", "#\rgit push", "echo a\n# c\rgit push", "# c\rgit config k ''",
+        "git 2>\"$(mktemp)\" push", "git 2>$(mktemp) push", "git > $(mktemp) 2>&1 push", "git <<<$(echo x) push",
+        "git >/dev/$(echo null) push", "{fd}>/dev/null git push", "git {fd}>/dev/null push", "git *>$null push", "git *>&1 commit -m x",
+        "git -C . *>&1 commit -m x", "git *> $null push", "git *>>x.txt push", "git > (Join-Path $env:TEMP 'x') push",
+        "git *>$null tag v1",
+        "bash -c -e 'git push'", "bash -c -o errexit 'git push'", "eval -- git push", "cmd //r git push", "cmd /r git push",
+        "Invoke-Expression -Command:'git push'", "iex -c 'git push'", "iex -Co 'git push'", "Invoke-Expression -Comm 'git push'",
+        "cmd /c --% git push", "cmd /c --% \"git push\"", "pwsh -c --% git push", "cmd /c 'call git push'", "iex('git push')",
+        "powershell -Command '' git push", "eval '' git push", "iex '' git push",
+        ": $((\n\t#$(git push)\n))", "echo ${x:-\n\t#$(git push)\n}", "echo $[\n\t#$(git push)\n]]",
+        "git {push,origin}", "git {commit,-m,x}",
+        "(git push).Count", "(git pull).Length", "Write-Host(git push)", "!(git push)", "@{a=(git push)}", "$true ?(git push):1",
+        "$x=$false ?0:(git push)", "$x = $true ? (git push):0", "$null ??(git push)", "($null)??(git push)", "$x ??=(git push)",
+        "${x}??=(git push)", "$a=@(1);${a}?[(git push)]", "$x?.Foo((git push))", "if true;then(git push);fi",
+        ". git push", ". 'git' push", ".'git' push", "return git push", "throw git push", "return(git push)", "[string]$x=git push",
+        "git config k ('')", "git config core.hooksPath ([string]'')", "git config k $([string]::Empty)", "git config k \"$()\"",
+        "git config k @('')", "git config k (,'')", "git config k (\"\")", "git config k ( '' )", "$true ?(git config k ('')):0",
+        "git tag ('v1')", "git tag (echo v1)", "git tag $('v1')", "git tag @('v1')", "git tag (Get-Content VERSION)",
+        "git tag \"$(echo v1)\"", "git branch ('nb')", "git config user.name (whoami)", "git remote ('add') o u", "git tag $(cat VERSION)"]
+    DENY_S10R_BASH = ["git pu{sh,}", ": $((\n#`git push`\n))"]          # bash 만 펼친다(PowerShell 에는 중괄호 펼침 · 산술 백틱이 없다)
+    DENY_S10R_PS = [                                                    # PowerShell 만 토큰을 끊는 꼴(bash 에서는 한 낱말 · 다른 뜻)
+        ".{git push}", "<#\n#>git push", "<#x#>git push", "git <#x#>push", "Get-ChildItem -Directory|%{git -C $_.FullName pull}",
+        "foreach($d in Get-ChildItem -Directory){git -C $d.FullName pull}", "git add -A;if($?){git commit -m wip}",
+        "try{git push origin main}catch{Write-Error $_}", "1..2|%{git stash}",
+        "if((git branch --show-current) -ne 'main'){git switch main}", "{git push}.Invoke()", "Invoke-Command{git push}",
+        "1|ForEach-Object -Parallel{git push}", "1|% -Parallel{git push}", "1|ForEach-Object -Parallel:{git push}",
+        "Start-ThreadJob{git push}|Receive-Job -Wait", "Start-ThreadJob -ScriptBlock:{git push}|Receive-Job -Wait",
+        "& {process{}clean{git push}}", "$x =git push", "$x +=git push", "[string]$x =git push", "${x}=git push", "$x.y=git push",
+        "$x[0]=git push", "$a,$b=git push", "$x=$y=git push", "@{a=git push}", "[pscustomobject]@{a=git push}",
+        "@'\n\"C:\\x\\$(git push)\"\n'@ | iex",
+        "git -C (pwd).Path commit -m x"]   # bash 에서는 문법 오류다(괄호 뒤에 붙은 낱말 · Git Bash 5.2 exit 2 실측 · S10 셋째 반증)
+    ALLOW_S10R = [
+        "git --work-tree=$(pwd) status", "git -C (pwd).Path status", "git -C ([IO.Path]::Combine($PWD, 'sub')) status",
+        "git -C ${REPO:-$(git rev-parse --show-toplevel)} status", "git tag *>$null", "git branch *>$null", "git config user.name *>$null",
+        "git log --format='%h (%s)'", "if ($LASTEXITCODE) { git status }", "Get-ChildItem | Where-Object {$_.Name -like '*git*'}",
+        "$b = (git branch --show-current).Trim()", "if((git branch --show-current) -ne 'main'){Write-Host x}", "echo \"(git push)\"",
+        "Write-Host('git push')", "git tag -l (x)", "git config --get (x)", "git tag --sort=-v:refname", "echo 'a=git push'",
+        "(git log -1 --format=%H)", "git -C $PWD.Path status", "@(git branch -a).Count", "(git tag).Count", "(git branch).Count",
+        "$(git tag -l).Count", "echo $(git tag)x", "for f in $(git ls-files); do echo $f; done"]
+
+    def test_s10_review_forms(self):
+        for sh in ("", "bash", "ps"):
+            for c in self.DENY_S10R:
+                self.assertIsNotNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+            for c in self.ALLOW_S10R:
+                self.assertIsNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+        for sh, cases in (("bash", self.DENY_S10R_BASH), ("ps", self.DENY_S10R_PS)):
+            for c in cases:
+                self.assertIsNotNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+                self.assertIsNotNone(hooks.git_write_reason(c), c)                # 셸을 모르면 두 셸로 다 본다
+        self.assertIsNone(hooks.git_write_reason("git pu{sh,}", shell="ps"))     # PowerShell 의 { } 는 스크립트 블록이다
+        self.assertEqual(hooks.git_write_reason("git {push,origin}", shell="bash"), "git <치환으로 만든 하위 명령>")
+        self.assertEqual(hooks.git_write_reason("git pu{sh,}", shell="bash"), "git <중괄호 펼침으로 만든 하위 명령>")
+        self.assertEqual(hooks.git_write_reason("git remote ('add') o u", shell="ps"), "git remote <치환>")
+
+    # S10 재검토(2026-12-12 · 새 심각도 기준 🔴). (꼴, 판정하는 셸). 퇴행 · 토큰 가르기 · 하위 명령 낱말 · 셸 낱말 · 주석 · bash 5.3
+    # ${ 명령; } · 새 셸과 감싸는 명령 · 시험 빈틈(돌연변이가 살아남던 꼴). 허용 꼴은 이 고침이 오거부로 바꾸지 않아야 하는 꼴이다
+    _B, _P, _A = ("bash",), ("ps",), ("", "bash", "ps")
+    DENY_S10R2 = [
+        # 이번 변경의 퇴행
+        ("echo \"${'}\" ; echo \"$(git push)\" ; echo \"${'}\"", _A), ("echo \"$['\" ; echo \"$(git push)\" ; echo \"']\"", _A),
+        ("echo \"$${'\" ; echo \"$(git push)\" ; echo \"'}\"", _A), ("echo \"$$['\" ; echo \"$(git push)\" ; echo \"']\"", _A),
+        ("git tag > $(mktemp) v1", _A), ("git branch > $(mktemp) nb", _A), ("git tag *>$(New-TemporaryFile) v1", _A),
+        ("git config 2>$(mktemp) user.name evil", _A),
+        # tokenize
+        ("Write-Host '$('; if($?){git push}", _P), ("Write-Host '@('; 1|%{git push}", _P), ("Write-Host '${'; try{git push}catch{}", _P),
+        ("Write-Host '$('; Write-Host(git push)", _P), ("git add -A; Write-Host 'done $('; if($?){git commit -m wip}", _P),
+        ("echo '$('; if true;then(git push);fi", _B), ("echo \"$(printf '(')\"; if true;then(git push);fi", _B),
+        ("${x(}='v'; if($?){git push}", _P), ("echo ${x:-(}; if true;then(git push);fi", _B),
+        ("Write-Host '<#'; git <#x#>push", _P), ("git status # <#\ngit <#x#>push", _P), ("Write-Host '<#'\n<#\nnote\n#>git push", _P),
+        ("Write-Host '<#'; <#c#>git push", _P),
+        ("exit git push", _P), ("coproc git push; wait", _B), ("cmd /c \"if 1==1 git push\"", _P),
+        ("cmd /c \"if exist C:\\Windows git push\"", _P), ("cmd /c \"@git push\"", _P), ("cmd /c \"IF 1==1 git push\"", _P),
+        ("Write-Host \"a`\"b\"; & \"C:\\x y\\git.exe\" push", _P), ("$msg = \"tag `\"v1\"; & \"C:\\x y\\git.exe\" push", _P),
+        ("echo \"$(printf '\"')\"; \"/c/x y/git\" push", _B), ("Write-Host \"a`\"b\"; & \"git\" push", _P),
+        ("git -C $(pwd) -c core.commentChar='(' commit -m x", _B), ("git -C (Get-Location) -c core.commentChar='(' commit -m x", _P),
+        # words
+        ("git -C $(pwd | sed 's/(.*//') commit -m x", _B), ("git -c a.b=$(printf %s {) commit", _B),
+        ("git -C ($PWD.Path.Split('(')[0]) commit -m x", _P), ("git *>$('x' + ')') push", _P),
+        ("git config $(echo user.name) evil", _A), ("git config \"$(echo user.name)\" evil", _B), ("git config (echo user.name) evil", _P),
+        ("git config ('user.name','evil')", _P), ("git config $(echo user.name evil)", _B), ("git config $(echo core.hooksPath) ''", _A),
+        ("git config core.commentChar \">\"", _A), ("git tag '>x'", _A), ("git config user.name '}'", _A), ("git branch '}'", _A),
+        ("git remote -v add o u", _A), ("git remote --verbose add o2 u", _A), ("git tag --sort=refname v1", _A),
+        ("git tag --format='%(refname)' v2", _A), ("git branch -v b1", _A), ("git branch --sort=refname b3", _A),
+        ("git tag --column t1", _A),
+        # shellwords · comments
+        ("iex -ErrorAction Stop 'git push'", _P), ("iex -Verbose 'git push'", _P), ("Invoke-Expression -ErrorAction:Stop 'git push'", _P),
+        ("iex -OutVariable o 'git push'", _P), ("Invoke-Expression -ErrorAction Stop -Command 'git push'", _P),
+        ("cmd /d/c git push", _P), ("cmd /q/c git push", _P), ("cmd /s/c \"git push\"", _P), ("cmd /e:on/c git push", _P),
+        ("cmd /v:on/c git push", _P), ("cmd --% /d/c git push", _P), ("cmd /c cmd/c git push", _P),
+        ("bash -co pipefail 'git push'", _A), ("bash -oc pipefail 'git push'", _A), ("bash -cO extglob 'git push'", _A),
+        ("bash -c -oe pipefail 'git push'", _A), ("bash -c -Oe extglob 'git push'", _A), ("bash -c -oo pipefail errexit 'git push'", _A),
+        ("bash -c -O extglob 'git push'", _A), ("bash -c +o errexit 'git push'", _A),
+        ("foreach ($x in git push) { }", _P), ("cmd /c \"if not exist zz git push\"", _P),
+        ("((\n#$(git push)\n1 ))", _B), ("for ((i=0;\n#$(git push)\ni<0;)); do :; done", _B),
+        ("echo a\r#$(git push)", _B), ("echo a\r#`git push`", _B), ("echo a<#$(git push)#>", _P), ("git status a<#$(git push)#>", _P),
+        ("${'} ; git push ; ${'}", _P), ("${a'b} ; echo \"$(git push)\" ; ${a'b}", _P),
+        # copies 4 · critic
+        ("echo ${ git push; }", _B), ("${ git push; }", _B), ("echo \"${ git push; }\"", _B), (": ${ git commit -qm x; }", _B),
+        ("echo a${ git push; }b", _B), ("echo ${\tgit push; }", _B), ("echo ${| git push; }", _B),
+        ("bash -c 'git pu{sh,}'", _P), ("bash -c ': $((\n#`git push`\n))'", _P), ("cmd /c bash -c 'git -C `cd a; pwd` push'", _P),
+        ("cmd //c bash -c \"git pu{sh,}\"", _A), ("pwsh -c \"bash -c 'git pu{sh,}'\"", _A),
+        ("zsh -c 'git push'", _A), ("dash -c 'git push'", _A), ("ksh -c 'git push'", _A), ("/bin/zsh -c 'git push'", _A),
+        ("busybox sh -c 'git push'", _A), ("repeat 1 git push", _A), ("repeat 1 do git push; done", _A), ("wsl git push", _A),
+        ("wsl -e git push", _A), ("winpty git push", _A), ("cmd /c start /b /wait git push", _A), ("setsid git push", _A),
+        ("flock /tmp/l git push", _A), ("watch -n1 git push", _A), ("watch 'git push'", _A), ("strace git push", _A),
+        ("caffeinate git push", _A), ("chronic git push", _A), ("uv run git push", _A), ("conda run -n x git push", _A),
+        ("unbuffer git push", _A), ("script -qc 'git push' /dev/null", _A), ("su -c 'git push'", _A), ("su root -c 'git push'", _A),
+        ("runuser -u x -- git push", _A), ("flock /tmp/l -c 'git push'", _A), ("torsocks git push", _A), ("proxychains git push", _A),
+        ("systemd-run --user git push", _A), ("git -P push", _A), ("git --no-pager push", _A),
+        ("start git push", _A), ("start /b git push", _A), ("Start \"\" git push", _A), ("Start-Process git push", _A),
+        ("saps git push", _A), ("Start-Process -FilePath git -ArgumentList push", _A),
+        # 시험 빈틈(돌연변이)
+        ("${x}=iex 'git push'", _P), ("$x=iex 'git push'", _P), ("$x.y=pwsh -c 'git push'", _P), ("@{a=iex 'git push'}", _P),
+        ("$x =iex 'git push'", _P), ("REPO=. git -C ${REPO:-/no such dir} commit -m x", _B),
+        ("git config user.name" + " --global" * 63 + " evil", _A),
+    ]
+    ALLOW_S10R2 = [
+        ("git -C $(dirname $(pwd)) log -1", _B), ("git -C $(echo $(pwd)) status", _B), ("git -C ((Get-Location).Path) status", _P),
+        ("git -C ((Resolve-Path ..).Path) log -1", _P), ("git -C ($(pwd)) log -1", _P), ("git --git-dir ((Join-Path $PWD .git)) log -1", _P),
+        ("git -C ((git rev-parse --show-toplevel).Trim()) log -1", _P), ("git -C $(pwd) log -1", _B),
+        ("git -c core.commentChar='(' log -1" + "\necho line done" * 80, _B), ("git 2>'err(1.txt' status" + "\necho x" * 80, _B),
+        ("echo $(pwd)git push", _B), ("printf '%s\\n' $(date)git commit", _B), ("cmd=(git push origin main); echo \"${cmd[@]}\"", _B),
+        ("cmd /c \"set X=git push\"", _P), ("echo `pwd`git push", _B), ("git tag --sort=refname", _A), ("git tag -n5 v3", _A),
+        ("git tag -l 'v*'", _A), ("git tag --contains HEAD", _A), ("git branch -v", _A), ("git branch -vv", _A),
+        ("git branch --contains HEAD", _A), ("git remote -v", _A), ("git remote --verbose show", _A), ("git config --get user.name", _A),
+        ("git log --format='%h (%s)'", _A), ("git tag --format='%(refname)'", _A), ("echo '$(git push)'", _A), ("git status", _A),
+        ("# $(git push) later\r\ngit status\r\n", _B + _P), ("git remote update", _A), ("foreach ($x in 1,2) { git status }", _P),
+        ("for f in a b; do git log $f; done", _B), ("if [ -d .git ]; then git status; fi", _B),
+        ("git log --author=git push", _A), ("echo \\(git push\\)", _B), ("Start-Process git -ArgumentList log", _A),
+        ("Start-Process notepad", _A),
+    ]
+
+    def test_s10_rereview_forms(self):
+        import time
+        for c, shells in self.DENY_S10R2:
+            for sh in shells:
+                t0 = time.monotonic()
+                self.assertIsNotNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+                self.assertLess(time.monotonic() - t0, 2.0, (sh, c))
+        for c, shells in self.ALLOW_S10R2:
+            for sh in shells:
+                self.assertIsNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+        # 재검토 비평: 하위 명령 자리 중괄호 · <# 반복 · 줄 이음과 치환을 섞은 긴 꼴이 훅 시간 상한 안에서 거부로 끝난다
+        for name, cmd, sh in (("중괄호", "git x{" + "," * 30000 + " ; git push", ""),
+                              ("<# 반복", "<#" * 16000 + "\n; git push", "ps"),
+                              ("<# 반복 + 줄 이음", "<#" * 16000 + " `\n\"$(git push)\"", "ps"),
+                              ("백틱 중괄호", "git x`{" + "." * 24000 + " `\n<#c#> C:\\x \"$(git push)\"\n1", "ps")):
+            t0 = time.monotonic()
+            self.assertIsNotNone(hooks.git_write_reason(cmd, shell=sh), name)
+            self.assertLess(time.monotonic() - t0, 2.0, name)
+
+    # S10 셋째 반증(2026-12-12 · 새 심각도 기준 🔴). (꼴, 판정하는 셸). 다른 셸에서 문법 오류이거나 글자로 남는 꼴은 그 셸을 뺐다
+    # (셸 모름 "" 은 모두 막는다). 퇴행(PowerShell 의 `` · $$( · 시간 · tag · branch 옵션) · 0.4.0 부터인 `' · 굽은 따옴표 · 치환 몸을
+    # 비운 판 · )then · 중괄호 낱말 · 이스케이프 뒤 # · heredoc 끝말 · $'…' · case · ${ 명령; } · config · .exe 하위 명령 · 셸 낱말 인자 · npx
+    _BE, _PE = ("", "bash"), ("", "ps")
+    DENY_S10R3 = [
+        ('Write-Host "Run ``git status``"; git push; Write-Host "then ``git log``"', _A),
+        ('$m = "see ``x``"; git commit -am wip; $n = "and ``y``"', _A), ("Write-Host `'; git push; Write-Host `'", _A),
+        ("Write-Host ‘\"’; git push; Write-Host ‘\"’", _PE), ("Write-Host “'”; git push; Write-Host “'”", _PE),
+        ("Write-Output “'”; Write-Output “$(git push)”; Write-Output “'”", _PE),
+        ("echo \"$(printf '\"')\"; git push; echo \"$(printf '\"')\"", _A), ("Write-Host \"$('\"')\"; git push; Write-Host \"$('\"')\"", _A),
+        ("git -C \"$(echo . ; : \")\")\" commit -m x", _A),
+        ("case x in x)git push;; esac", _BE), ("case x in (x)git push;; esac", _BE), ("if (true)then git push; fi", _BE),
+        ("for ((i=0;i<1;i++))do git push; done", _BE),
+        ("git -C $(cd sub && { pwd; }) push", _A), ("git -c a.b=$(printf %s }) commit -m x", _A),
+        ("git config 2>$(echo /dev/null; { :; }) user.name evil", _A), ("git -C $(Write-Output .; if(1){}) commit -m x", _A),
+        ("Write-Output $$(git push)", _PE), ("Write-Output a$$(git push)", _PE),
+        ("echo a\\ #$(git push)", _BE), ("echo my\\ #notes \"$(git push)\"", _BE), ("echo a\\;#$(git push)", _BE),
+        ("cat <<EOF\n EOF\n' \"$(git push)\" '\nEOF", _BE), ("cat <<-EOF\n\t EOF\n' \"$(git push)\" '\nEOF", _BE),
+        ("echo $'it\\'s' \"$(git push)\" \\'", _BE), ("echo \"$(case x in *) git push;; esac)\"", _BE),
+        ("echo \"${ echo }; git push; }\"", _BE), ("echo \"${ echo {; git push; }\"", _BE),
+        ("git tag -m -l v1", _A), ("git tag -m -n v1", _A), ("git tag --format -l v1", _A), ("git branch --sort -l b1", _A),
+        ("git branch -dr origin/x -r", _A), ("git branch --del -r origin/x", _A), ("git branch -uorigin/x", _A),
+        ("git branch --set-upstream-t=origin/x", _A), ("git branch --unset-u", _A), ("git branch -a -dr origin/x", _A),
+        ("git config core.hooksPath /tmp/h --show-origin", _A), ("git config user.name evil --get", _A),
+        ("git config --comment -l user.name evil", _A), ("git config --unset-a user.name", _A), ("git config --remove-s user", _A),
+        ("git commit.exe -am x", _A), ("git tag.exe v1", _A), ("git config.exe user.name evil", _A),
+        ("git -C . commit.exe --allow-empty -m y", _A),
+        ("su -c'git push'", _A), ("script -qc'git push' /dev/null", _A), ("fish --command 'git push'", _A),
+        ("fish --command='git push'", _A), ("fish -C 'git push' -c true", _A),
+        ("npx -c 'git push'", _A), ("npx --call 'git push'", _A), ("npm exec -c 'git push'", _A),
+    ]
+    ALLOW_S10R3 = [
+        ("git branch --sort committerdate", _A), ("git branch --sort=-committerdate --format '%(refname:short)'", _A),
+        ("git tag --sort=-v:refname --format '%(refname:short)'", _A), ("git tag --sort version:refname", _A),
+        ("git branch --points-at HEAD", _A), ("git branch --list '- git push'", _A), ("git tag -ln 'v*'", _A),
+        ("git config -f .gitmodules --get-regexp path", _A), ("git config --type bool core.filemode", _A),
+        ("git config --default false core.ignorecase", _A), ("git config --get-urlmatch http.proxy https://example.com", _A),
+        ("git config --get-color color.diff.new green", _A),
+        ("echo \"$$(git push)\"", _A), ("Write-Output \"$$(git push)\"", _A),   # 따옴표 안 $$( 는 두 셸 모두 치환이 아니다(실측)
+        ("cat > /tmp/msg.txt <<'EOF'\nfeat: 요약\n\n- git tag v0.4.1 은 사용자가 단다\nEOF", _B),
+        ("@'\nfeat: 요약\n\n- git branch 정리는 사용자가 한다\n'@ | Set-Content -Encoding utf8 msg.txt", _P),
+        ("@'\nIf git tag fails, ask the user\n'@ | Set-Content notes.md", _P),
+    ]
+
+    def test_s10_third_refutation_forms(self):
+        import time
+        for c, shells in self.DENY_S10R3:
+            for sh in shells:
+                self.assertIsNotNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+        for c, shells in self.ALLOW_S10R3:
+            for sh in shells:
+                self.assertIsNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+        # 판 곱하기: 치환 여덟 겹 안의 줄 이음 · $'…' · ${…} · <#…#> 줄 1,400개(30,000자 · ps 27.6 s · bash 5.2 s 이던 꼴)
+        body = "".join(f"a{i} $'a' ${{-}} <##>\\\n" for i in range(1400))
+        for sh in ("ps", "bash", ""):
+            t0 = time.monotonic()
+            self.assertEqual(hooks.git_write_reason("echo " + "$(" * 8 + "\n" + body + "\n" + ")" * 8 + ' "$(git push)"', shell=sh),
+                             "git push", sh)
+            self.assertLess(time.monotonic() - t0, 2.0, sh)
+
 
 class TestHooks(InitedRepo):
     def test_pre_bash_deny_and_allow(self):
@@ -496,12 +840,12 @@ class TestHooks(InitedRepo):
                     ev = {"cwd": repo, "tool_name": tool, "tool_input": {"command": "git push origin main"}}
                     r = subprocess.run([sys.executable, CLD, "hook", "pre-bash"], cwd=os.path.dirname(base),
                                        input=json.dumps(ev, ensure_ascii=False).encode("utf-8"), capture_output=True,
-                                       env=dict(os.environ, PYTHONIOENCODING=f"{enc}:surrogateescape"), timeout=120)
+                                       env=_env(PYTHONIOENCODING=f"{enc}:surrogateescape"), timeout=120)
                     self.assertEqual(r.returncode, 0, r.stderr)
                     self.assertEqual(json.loads(r.stdout.decode("utf-8"))["hookSpecificOutput"]["permissionDecision"], "deny", (enc, tool))
                 r = subprocess.run([sys.executable, CLD, "hook", "pre-compact"], cwd=os.path.dirname(base),
                                    input=json.dumps({"cwd": repo}, ensure_ascii=False).encode("utf-8"), capture_output=True,
-                                   env=dict(os.environ, PYTHONIOENCODING=f"{enc}:surrogateescape"), timeout=120)
+                                   env=_env(PYTHONIOENCODING=f"{enc}:surrogateescape"), timeout=120)
                 self.assertIn("압축 요약", r.stdout.decode("utf-8"), enc)
         finally:
             shutil.rmtree(base, ignore_errors=True)
@@ -1282,14 +1626,15 @@ class TestInstall(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("matcher 2개 갱신", r.stdout)
             s = json.loads(Path(settings).read_text(encoding="utf-8"))["hooks"]
-            self.assertEqual([e["matcher"] for e in s["PreToolUse"]], ["Bash|PowerShell", "Bash"])   # 남의 훅은 그대로 · 항목이 늘지 않는다
+            self.assertEqual([e["matcher"] for e in s["PreToolUse"]], [PRE_MATCHER, "Bash"])   # 남의 훅은 그대로 · 항목이 늘지 않는다
             self.assertEqual(s["SessionStart"][0]["matcher"], "startup|resume|clear|compact|fork")
             self.assertEqual((len(s["SessionStart"]), len(s["Stop"])), (1, 1))
             # V2 🔴: 옛 맨 꼴 cld 명령 셋을 중괄호 꼴로 고친다. 남의 훅 명령은 그대로
             self.assertIn("옛 맨 꼴 명령 3개를 중괄호 꼴로 고침", r.stdout)
+            self.assertIn("PreToolUse 명령 1개에 꼬리(exit $LASTEXITCODE)를 붙임", r.stdout)     # T-18
             new = cmd.replace("$CLAUDE_PROJECT_DIR", "${CLAUDE_PROJECT_DIR}")
             self.assertEqual([h["command"] for ev in ("SessionStart", "PreToolUse", "Stop", "PreCompact") for e in s[ev] for h in e["hooks"]],
-                             [new + "session-start", new + "pre-bash", "other-tool", new + "stop", new + "pre-compact; exit 0"])
+                             [new + "session-start", new + "pre-bash" + GUARD_TAIL, "other-tool", new + "stop", new + "pre-compact; exit 0"])
             backup = json.loads(Path(settings + ".cldbak").read_text(encoding="utf-8"))["hooks"]
             self.assertEqual(backup["PreToolUse"][0]["matcher"], "Bash")
             self.assertEqual(backup["Stop"][0]["hooks"][0]["command"], cmd + "stop")
@@ -1299,41 +1644,85 @@ class TestInstall(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_copy_install_hook_runs_in_both_hook_shells(self):
-        """V2 🔴: 복사 설치 훅 명령이 두 훅 셸(Git Bash · PowerShell)에서 하네스를 부르는가.
+        """V2 🔴 · T-18 · T-32 ③ ⑦: 복사 설치 훅 넷이 두 훅 셸(Git Bash · PowerShell)에서 하네스를 부르는가.
 
-        Git Bash 가 없는 Windows 에서 Claude Code 는 훅을 PowerShell 로 돌린다. Claude Code(2.1.229 ~ 2.1.233 확인)는
-        PowerShell 훅 명령의 ``${CLAUDE_PROJECT_DIR}`` 를 ``${env:CLAUDE_PROJECT_DIR}`` 로 바꾸고 맨 꼴은 그대로 둔다. 그 바꿈을 흉내 낸다.
+        셸은 Claude Code(2.1.233)가 찾는 자리에서 찾는다(``_hook_shells``). 못 찾은 셸은 그 갈래만 skip 사유로 남긴다
+        (0.4.0 은 Windows PATH 에 없는 bash 갈래를 조용히 건너뛰었다). Claude Code 는 PowerShell 훅 명령의
+        ``${CLAUDE_PROJECT_DIR}`` 를 ``${env:CLAUDE_PROJECT_DIR}`` 로 바꾸고 맨 꼴은 그대로 둔다. 그 바꿈을 흉내 낸다.
         """
         tmp = tempfile.mkdtemp(prefix="cld_install_")
         try:
             self.assertEqual(_install(tmp).returncode, 0)
-            pre = json.loads(Path(tmp, ".claude", "settings.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
-            cmd = pre[0]["hooks"][0]["command"].replace("python", Path(sys.executable).as_posix(), 1)
-            ev = json.dumps({"cwd": tmp, "tool_name": "Bash", "tool_input": {"command": "git push"}}).encode("utf-8")
-            env = dict(os.environ, CLAUDE_PROJECT_DIR=tmp, PYTHONIOENCODING="utf-8")
-            ps = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]
-            runs = [(["bash", "-c"], cmd)]
-            if os.name == "nt":
-                runs.append((ps, cmd.replace("${CLAUDE_PROJECT_DIR}", "${env:CLAUDE_PROJECT_DIR}")))
-            ran = 0
-            for sh, line in runs:
-                if not shutil.which(sh[0]):
-                    continue
-                r = subprocess.run([*sh, line], input=ev, capture_output=True, env=env, timeout=60)
-                self.assertEqual(r.returncode, 0, (sh[0], r.stderr))
-                out = json.loads(r.stdout.decode("utf-8", "replace"))["hookSpecificOutput"]
-                self.assertEqual(out["permissionDecision"], "deny", sh[0])
-                ran += 1
-                if sh is ps:        # 음성 대조 — 옛 맨 꼴은 PowerShell 에서 경로가 비어 하네스를 못 찾는다(막지 않는 오류 · 가드 열림)
-                    old = line.replace("${env:CLAUDE_PROJECT_DIR}", "$CLAUDE_PROJECT_DIR")
-                    r = subprocess.run([*sh, old], input=ev, capture_output=True, env=env, timeout=60)
-                    self.assertNotEqual(r.returncode, 0)
-                    self.assertNotIn(b"deny", r.stdout)
-            if not ran:
-                self.skipTest("bash · powershell 이 없다")
+            installed = json.loads(Path(tmp, ".claude", "settings.json").read_text(encoding="utf-8"))["hooks"]
+            harness = os.path.join(tmp, ".cld", "harness")
+            git_push = {"cwd": tmp, "tool_name": "Bash", "tool_input": {"command": "git push"}}
+            for name, head, why in _hook_shells():
+                with self.subTest(shell=name):
+                    if head is None:
+                        self.skipTest(why)
+                    ps = name != "Git Bash" and name != "bash"
+                    # Claude Code 는 bash 훅에 / 구분 경로를 준다
+                    env = _env(CLAUDE_PROJECT_DIR=tmp if ps else Path(tmp).as_posix(), PYTHONIOENCODING="utf-8")
+
+                    def line(event: str) -> str:
+                        c = installed[event][0]["hooks"][0]["command"].replace("python", Path(sys.executable).as_posix(), 1)
+                        return c.replace("${CLAUDE_PROJECT_DIR}", "${env:CLAUDE_PROJECT_DIR}") if ps else c
+
+                    def go(cmd: str, ev: dict) -> subprocess.CompletedProcess:
+                        return subprocess.run([*head, cmd], input=json.dumps(ev).encode("utf-8"), capture_output=True, env=env,
+                                              timeout=60)
+
+                    r = go(line("SessionStart"), {"cwd": tmp})
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn("[closed-loop-dev]", json.loads(r.stdout.decode("utf-8"))["hookSpecificOutput"]["additionalContext"])
+                    r = go(line("PreToolUse"), git_push)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(json.loads(r.stdout.decode("utf-8"))["hookSpecificOutput"]["permissionDecision"], "deny")
+                    r = go(line("Stop"), {"cwd": tmp})
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    r = go(line("PreCompact"), {"cwd": tmp})
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn("압축 요약", r.stdout.decode("utf-8"))
+                    # T-18: 사본이 없으면 PreToolUse 는 두 셸 모두 exit 2(막는 오류)다 — 가드가 조용히 열리지 않는다
+                    os.rename(harness, harness + "_gone")
+                    try:
+                        r = go(line("PreToolUse"), git_push)
+                        self.assertEqual(r.returncode, 2, r.stderr)
+                        if ps:      # 음성 대조 — 꼬리가 없으면 PowerShell -Command 가 exit 2 를 1(막지 않는 오류 · 가드 열림)로 바꾼다(5.1 · 7.7 실측)
+                            r = go(line("PreToolUse").removesuffix(GUARD_TAIL), git_push)
+                            self.assertNotEqual(r.returncode, 2)
+                    finally:
+                        os.rename(harness + "_gone", harness)
+                    if ps:          # 음성 대조 — 0.2.2 까지의 맨 꼴(꼬리 없음)은 PowerShell 에서 경로가 비어 하네스를 못 찾는다(가드 열림)
+                        old = line("PreToolUse").removesuffix(GUARD_TAIL).replace("${env:CLAUDE_PROJECT_DIR}", "$CLAUDE_PROJECT_DIR")
+                        r = go(old, git_push)
+                        self.assertNotEqual(r.returncode, 0)
+                        self.assertNotIn(b"deny", r.stdout)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+
+def _hook_shells() -> list[tuple[str, list[str] | None, str]]:
+    """Claude Code(2.1.233)가 훅을 돌리는 셸을 같은 자리에서 찾는다. (이름, 명령 머리 · 못 찾으면 None, 못 찾은 사유).
+
+    Windows 의 Git Bash 는 PATH 를 쓰지 않는다. ``CLAUDE_CODE_GIT_BASH_PATH`` · ``C:\\Program Files\\Git\\bin\\bash.exe`` ·
+    ``(x86)`` · PATH 의 git 기준 ``..\\..\\bin\\bash.exe`` 순이다. PowerShell 은 PATH 의 pwsh · PS7 기본 자리 · PATH 의
+    powershell 순으로 먼저 찾은 하나를 쓴다. pwsh 7 이 없는 PC 에서는 5.1 이 훅 셸이 되므로 둘 다 낸다(있는 것만 돈다).
+    다른 OS 는 PATH 의 bash 하나다(PowerShell 훅 셸이 없다).
+    """
+    if os.name != "nt":
+        bash = shutil.which("bash")
+        return [("bash", [bash, "-c"] if bash else None, "PATH 에 bash 가 없다")]
+    git = shutil.which("git")
+    cands = [os.environ.get("CLAUDE_CODE_GIT_BASH_PATH", ""), r"C:\Program Files\Git\bin\bash.exe",
+             r"C:\Program Files (x86)\Git\bin\bash.exe", os.path.join(os.path.dirname(os.path.dirname(git)), "bin", "bash.exe") if git else ""]
+    bash = next((c for c in cands if c and os.path.isfile(c)), None)
+    pwsh = shutil.which("pwsh") or next((p for p in (r"C:\Program Files\PowerShell\7\pwsh.exe",) if os.path.isfile(p)), None)
+    ps51 = shutil.which("powershell")
+    args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]
+    return [("Git Bash", [bash, "-c"] if bash else None, "Git Bash 가 Claude Code 가 찾는 자리에 없다"),
+            ("PowerShell 7", [pwsh, *args] if pwsh else None, "pwsh 가 없다(Claude Code 는 5.1 로 돈다)"),
+            ("Windows PowerShell 5.1", [ps51, *args] if ps51 else None, "powershell 이 없다")]
 
 def _install(target: str, *extra: str) -> subprocess.CompletedProcess:
     """복사 설치(scripts/install.py)를 돈다."""
@@ -1359,6 +1748,254 @@ def _call_stop(ev: dict, changed: list[str]) -> str:
     finally:
         hooks._changed = orig
     return buf.getvalue()
+
+
+def _git_cmd(repo: str) -> list[str]:
+    """임시 저장소에 쓰는 git 명령 머리(사용자 설정 · 서명 · 줄 끝 변환을 끈다)."""
+    return ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@invalid", "-c", "commit.gpgsign=false",
+            "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"]
+
+
+class TestS10Hooks(InitedRepo):
+    """S10(0.4.1): worktree 도구(T-47) · 설정 찾기 폴백(T-19) · 설정 오류 알림(T-40 ③) · 훅 프로세스 시간(T-20)."""
+
+    def pre(self, tool: str, tin: object, cwd: str | None = None, proc: str | None = None, **env: str) -> subprocess.CompletedProcess:
+        """pre-bash 훅을 프로세스로 돈다. ``cwd`` 는 사건 cwd, ``proc`` 는 프로세스 cwd(없으면 사건 cwd)."""
+        ev = {"cwd": cwd or self.tmp, "hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tin}
+        return _run(["hook", "pre-bash"], proc or cwd or self.tmp, json.dumps(ev), env)
+
+    def test_worktree_tools_denied(self):
+        for tool, tin in (("EnterWorktree", {"name": "x"}), ("EnterWorktree", {"path": "p"}), ("EnterWorktree", {}),
+                          ("Agent", {"prompt": "p", "isolation": "worktree"}), ("Agent", {"prompt": "p", "isolation": "remote"})):
+            r = self.pre(tool, tin)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = json.loads(r.stdout)["hookSpecificOutput"]
+            self.assertEqual(out["permissionDecision"], "deny", (tool, tin))
+            self.assertIn("git worktree 만들기", out["permissionDecisionReason"])
+            self.assertIn("cld.py tree", out["permissionDecisionReason"])           # 사본 안내
+        for tin in ({"prompt": "p"}, {"prompt": "p", "isolation": None}, {"prompt": "git push"}, "not a dict"):
+            self.assertEqual((self.pre("Agent", tin).stdout, self.pre("Agent", tin).returncode), ("", 0), tin)
+        cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        Path(cfgp).write_text(Path(cfgp).read_text(encoding="utf-8").replace("git_write = true", "git_write = false", 1), encoding="utf-8")
+        self.assertEqual(self.pre("EnterWorktree", {"name": "x"}).stdout, "")    # 가드를 끄면 막지 않는다
+
+    def test_config_found_from_project_dir(self):
+        """T-19 ⓪(가): 사건 cwd 가 저장소 밖이면 CLAUDE_PROJECT_DIR 에서 설정을 다시 찾는다(네 훅 모두)."""
+        outside = tempfile.mkdtemp(prefix="cld_outside_")
+        try:
+            for cmd in (f'git -C "{self.tmp}" push origin main', f'cd "{self.tmp}" && git commit -m x'):
+                self.assertEqual(self.pre("Bash", {"command": cmd}, outside).stdout, "", cmd)     # 0.4.0 처럼 폴백이 없으면 열린다
+                r = self.pre("Bash", {"command": cmd}, outside, CLAUDE_PROJECT_DIR=self.tmp)
+                self.assertEqual(json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"], "deny", cmd)
+            ss = _run(["hook", "session-start"], outside, json.dumps({"cwd": outside}), {"CLAUDE_PROJECT_DIR": self.tmp})
+            self.assertIn("다음: ① P1", json.loads(ss.stdout)["hookSpecificOutput"]["additionalContext"])
+            pc = _run(["hook", "pre-compact"], outside, json.dumps({"cwd": outside}), {"CLAUDE_PROJECT_DIR": self.tmp})
+            self.assertEqual(pc.stdout, hooks.COMPACT_INSTRUCTIONS + "\n")
+            empty = os.path.join(outside, "none")
+            os.makedirs(empty)
+            self.assertEqual(self.pre("Bash", {"command": "git push"}, outside, CLAUDE_PROJECT_DIR=empty).stdout, "")   # 둘 다 없으면 조용하다
+            # S10 검토: 사건 cwd 의 설정이 먼저다 — 둘 다 설정이 있으면 CLAUDE_PROJECT_DIR 은 보지 않는다
+            other = os.path.join(outside, "other")
+            os.makedirs(os.path.join(other, ".cld"))
+            Path(other, ".cld", "config.toml").write_text('[guard]\ngit_write = true\nextra_deny = ["\\\\bproj-marker\\\\b"]\n',
+                                                          encoding="utf-8")
+            self.assertEqual(self.pre("Bash", {"command": "proj-marker"}, self.tmp, CLAUDE_PROJECT_DIR=other).stdout, "")
+            r = self.pre("Bash", {"command": "proj-marker"}, other, CLAUDE_PROJECT_DIR=self.tmp)
+            self.assertIn("guard.extra_deny", json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
+            # Stop 도 폴백한다 — 폴백한 저장소의 깨진 설정을 알린다(T-40 ③)
+            Path(other, ".cld", "config.toml").write_bytes(b"[[[\n")
+            sid = f"s10fb{os.getpid()}x{id(self)}"
+            mark = hooks._once_marker({"session_id": sid}, "config")
+            try:
+                stop = _run(["hook", "stop"], outside, json.dumps({"cwd": outside, "session_id": sid}), {"CLAUDE_PROJECT_DIR": other})
+                self.assertIn("설정 오류", json.loads(stop.stdout)["systemMessage"])
+            finally:
+                if mark and os.path.exists(mark):
+                    os.remove(mark)
+        finally:
+            shutil.rmtree(outside, ignore_errors=True)
+
+    @unittest.skipUnless(os.name == "nt", "Windows 의 경로 길이 상한(260자)만 본다")
+    def test_long_path_config(self):
+        """T-19 ③: 긴 경로 설정(LongPathsEnabled)이 꺼진 Windows 에서도 260자 넘는 저장소의 설정을 찾는다(``\\\\?\\`` 접두)."""
+        deep = self.tmp
+        while len(deep) < 300:
+            deep = os.path.join(deep, "d" * 40)
+        os.makedirs("\\\\?\\" + os.path.join(deep, ".cld"))
+        with open("\\\\?\\" + os.path.join(deep, ".cld", "config.toml"), "w", encoding="utf-8") as f:
+            f.write('[guard]\ngit_write = true\nextra_deny = ["\\\\bdeep-marker\\\\b"]\n')
+        try:
+            self.assertEqual(config.find_root(deep), deep)
+            self.assertEqual(config.load(deep).guard_extra_deny, (r"\bdeep-marker\b",))
+            r = self.pre("Bash", {"command": "deep-marker"}, deep, proc=self.tmp)        # 위 짧은 저장소가 아니라 긴 경로의 설정을 읽었다
+            self.assertIn("guard.extra_deny", json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
+        finally:
+            shutil.rmtree("\\\\?\\" + os.path.join(self.tmp, "d" * 40), ignore_errors=True)
+
+    @unittest.skipUnless(os.name == "nt", "Windows 의 경로 길이 상한(260자)만 본다")
+    def test_long_path_harness_copy(self):
+        """T-19 사실 10: 사본 자리가 길어 cldlib 모듈 경로가 260자를 넘어도 사본의 훅이 막는다(import 실패 exit 1 은 가드를 연다).
+
+        사본으로 제 사본을 갱신하는 것도 여전히 막는다 — ``\\\\?\\`` 접두가 비교 경로(TOOL_ROOT)에 새지 않는다.
+        """
+        deep = os.path.join(self.tmp, "L")
+        while len(deep) < 190:
+            deep = os.path.join(deep, "d" * 40)
+        deep = os.path.join(deep, "e" * (235 - len(deep)))                       # 사본 루트 236자(S10 실측 창: 228 ~ 239자)
+        target = os.path.join(deep, ".cld", "harness")
+        shutil.copytree("\\\\?\\" + os.path.join(ROOT, "harness"), "\\\\?\\" + target, ignore=shutil.ignore_patterns("__pycache__"))
+        cld = os.path.join(target, "cld.py")
+        self.assertLess(len(cld), 260)                                             # python 은 스크립트를 연다
+        self.assertGreater(len(os.path.join(target, "cldlib", "__init__.py")), 259)   # 접두 없이는 패키지를 못 연다
+        try:
+            ev = {"cwd": self.tmp, "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "git push"}}
+            r = subprocess.run([sys.executable, cld, "hook", "pre-bash"], cwd=self.tmp, input=json.dumps(ev), capture_output=True,
+                               text=True, encoding="utf-8", env=_env(PYTHONIOENCODING="utf-8"), timeout=120)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+            up = subprocess.run([sys.executable, cld, "init", "--target", deep, "--upgrade-harness"], cwd=self.tmp, capture_output=True,
+                                text=True, encoding="utf-8", env=_env(PYTHONIOENCODING="utf-8"), timeout=120)
+            self.assertEqual(up.returncode, 2, up.stderr)
+            self.assertIn("새 판 도구", up.stderr)
+            up = subprocess.run([sys.executable, cld, "init", "--target", "\\\\?\\" + deep, "--upgrade-harness"], cwd=self.tmp,
+                                capture_output=True, text=True, encoding="utf-8", env=_env(PYTHONIOENCODING="utf-8"), timeout=120)
+            self.assertEqual(up.returncode, 2, up.stderr)                            # 접두 붙인 대상도 같은 폴더다(S10 반증)
+            self.assertIn("새 판 도구", up.stderr)
+        finally:
+            shutil.rmtree("\\\\?\\" + os.path.join(self.tmp, "L"), ignore_errors=True)
+
+    def test_broken_config_system_message(self):
+        """T-40 ③: 설정을 못 읽으면 사용자 화면(systemMessage)에 알린다. SessionStart 는 늘 · Stop 은 세션마다 한 번이다."""
+        Path(self.tmp, ".cld", "config.toml").write_bytes(b"[[[\n")
+        sids = [f"s10cfg{os.getpid()}x{id(self)}{n}" for n in range(2)]
+        marks = [hooks._once_marker({"session_id": s}, "config") for s in sids]
+        try:
+            ss = json.loads(_run(["hook", "session-start"], self.tmp, json.dumps({"cwd": self.tmp, "session_id": sids[0]})).stdout)
+            self.assertIn("설정 오류", ss["systemMessage"])
+            self.assertIn("git 가드는 기본 규칙", ss["systemMessage"])
+            for text in (ss["systemMessage"], ss["hookSpecificOutput"]["additionalContext"]):  # 모델 문맥도 그대로
+                self.assertIn("설정 오류", text)
+                self.assertIn("extra_deny 없음", text)                                     # T-32 사실 15 · 꺼진 extra_deny 를 알리는 문장
+            stop = lambda sid: _run(["hook", "stop"], self.tmp, json.dumps({"cwd": self.tmp, "session_id": sid}))
+            self.assertEqual(stop(sids[0]).stdout, "")                                    # 세션 시작에 이미 알렸다
+            first = stop(sids[1])                                                         # 시작 뒤에 깨진 설정 · cd 로 들어간 폴더
+            self.assertEqual(first.returncode, 0)
+            self.assertIn("설정 오류", json.loads(first.stdout)["systemMessage"])
+            self.assertEqual(stop(sids[1]).stdout, "")                                    # 세션마다 한 번
+            self.assertFalse(os.path.exists(hooks._once_marker({"session_id": sids[1]})))   # 인수인계 알림 표식과 따로다
+        finally:
+            for m in marks:
+                if m and os.path.exists(m):
+                    os.remove(m)
+
+    def test_hook_process_time(self):
+        """T-20 ③: 훅 진입점 프로세스 전체 시간 — 긴 감싸는 명령 · 블록 꼴도 훅 상한(10 s) 안에서 거부한다."""
+        import time
+        for cmd in ("timeout 9 " + "sh -c x " * 1000 + "; git push", "timeout 9 " + "iex x " * 458 + "'" + "\n" * 2722 + "' ; git push"):
+            t0 = time.monotonic()
+            r = self.pre("Bash", {"command": cmd})
+            self.assertLess(time.monotonic() - t0, 4.0)
+            self.assertEqual(json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+
+@unittest.skipUnless(shutil.which("git"), "git 이 없다")
+class TestS10StopPaths(unittest.TestCase):
+    """S10: Stop 의 인수인계 판정(T-12 — 추적하지 않는 인수인계) · 하위 폴더 설정 루트(T-15 — Stop · verify scope)."""
+
+    def setUp(self) -> None:
+        self.repo = tempfile.mkdtemp(prefix="cld_s10stop_")
+        subprocess.run(["git", "init", "-q", self.repo], check=True, timeout=60)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.repo, ignore_errors=True)
+
+    def commit(self, add: bool = True) -> None:
+        if add:
+            subprocess.run(_git_cmd(self.repo) + ["add", "-A"], check=True, timeout=60)
+        subprocess.run(_git_cmd(self.repo) + ["commit", "-q", "-m", "c"], check=True, timeout=60)
+
+    def stop(self, root: str) -> str:
+        return _run(["hook", "stop"], root, json.dumps({"cwd": root})).stdout
+
+    def test_untracked_and_ignored_handover_use_mtime(self):
+        initcmd.run(self.repo, "S", slug="s", date="2026-12-11")
+        cfg = config.load(self.repo)
+        os.makedirs(os.path.join(self.repo, "src"))
+        code = Path(self.repo, "src", "a.py")
+        code.write_text("x = 1\n", encoding="utf-8")
+        ho = Path(cfg.path(cfg.handover))
+        for kind in ("ignored", "untracked"):
+            with self.subTest(kind=kind):
+                if kind == "ignored":
+                    Path(self.repo, ".gitignore").write_text(cfg.handover + "\n", encoding="utf-8")
+                    self.commit()
+                else:                                       # 무시하지 않고 add 하지도 않은 인수인계(`??`)
+                    os.remove(os.path.join(self.repo, ".gitignore"))
+                    subprocess.run(_git_cmd(self.repo) + ["rm", "-q", "--cached", ".gitignore"], check=True, timeout=60)
+                    self.commit(add=False)
+                    self.assertEqual(subprocess.run(_git_cmd(self.repo) + ["ls-files", "--", cfg.handover], capture_output=True,
+                                                    timeout=60).stdout, b"")
+                code.write_text(code.read_text(encoding="utf-8") + "y = 2\n", encoding="utf-8")
+                os.utime(code, (2_000_000, 2_000_000))
+                os.utime(ho, (1_000_000, 1_000_000))
+                self.assertIn("systemMessage", self.stop(self.repo))      # 0.4.0: ignored 는 고쳐도 알리고 · untracked 는 늘 조용했다
+                os.utime(ho, (3_000_000, 3_000_000))
+                self.assertEqual(self.stop(self.repo), "")
+                subprocess.run(_git_cmd(self.repo) + ["checkout", "-q", "--", "src/a.py"], check=True, timeout=60)
+
+    def test_tracked_handover_keeps_git_rule(self):
+        initcmd.run(self.repo, "S", slug="s", date="2026-12-11")
+        cfg = config.load(self.repo)
+        os.makedirs(os.path.join(self.repo, "src"))
+        Path(self.repo, "src", "a.py").write_text("x = 1\n", encoding="utf-8")
+        self.commit()
+        Path(self.repo, "src", "a.py").write_text("x = 2\n", encoding="utf-8")
+        os.utime(cfg.path(cfg.handover), (9_000_000_000, 9_000_000_000))    # mtime 만 뒤다 — 추적 파일은 git 목록으로 본다(그대로다)
+        self.assertIn("systemMessage", self.stop(self.repo))
+        Path(cfg.path(cfg.handover)).write_text(Path(cfg.path(cfg.handover)).read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        self.assertEqual(self.stop(self.repo), "")
+
+    def test_subdir_config_root(self):
+        """T-15: 설정 루트가 git 최상위의 하위 폴더면 Stop · verify scope 의 경로는 설정 루트 기준이다."""
+        from cldlib import verify
+        sub = os.path.join(self.repo, "pkg")
+        os.makedirs(os.path.join(sub, "src"))
+        os.makedirs(os.path.join(self.repo, "src"))
+        initcmd.run(sub, "S", slug="s", date="2026-12-11")
+        Path(sub, "src", "a.py").write_text("x = 1\n", encoding="utf-8")
+        Path(self.repo, "src", "other.py").write_text("o = 1\n", encoding="utf-8")
+        self.commit()
+        cfg = config.load(sub)
+        Path(sub, "src", "a.py").write_text("x = 2\n", encoding="utf-8")
+        Path(self.repo, "src", "other.py").write_text("o = 2\n", encoding="utf-8")       # 설정 루트 밖 · 같은 이름의 code_paths
+        self.assertEqual(sorted(hooks._changed(cfg)), ["src/a.py"])
+        self.assertIn("코드 1개 파일", json.loads(self.stop(sub))["systemMessage"])       # 0.4.0: pkg/src/a.py 라 code_paths 에 안 맞아 조용했다
+        self.commit()
+        scope = verify.scope(cfg, "HEAD~1", "HEAD")
+        self.assertEqual(scope.files, ("src/a.py",))
+
+    def test_subdir_case_differs_from_index(self):
+        """S10 검토: 대소문자를 가리지 않는 파일 시스템에서 설정 루트 폴더의 디스크 대소문자가 색인과 다르면
+        ``--show-prefix``(디스크 꼴)와 ``status`` · ``diff``(색인 꼴)가 어긋나 바뀐 파일이 하나도 없는 것으로 보였다."""
+        from cldlib import verify
+        sub = os.path.join(self.repo, "pkg")
+        os.makedirs(os.path.join(sub, "src"))
+        if not os.path.isdir(os.path.join(self.repo, "PKG")):
+            self.skipTest("대소문자를 가리는 파일 시스템이다")
+        initcmd.run(sub, "S", slug="s", date="2026-12-12")
+        Path(sub, "src", "a.py").write_text("x = 1\n", encoding="utf-8")
+        self.commit()
+        os.rename(sub, os.path.join(self.repo, "tmpname"))
+        os.rename(os.path.join(self.repo, "tmpname"), os.path.join(self.repo, "Pkg"))   # 색인은 pkg/ · 디스크는 Pkg/
+        sub = os.path.join(self.repo, "Pkg")
+        cfg = config.load(sub)
+        Path(sub, "src", "a.py").write_text("x = 2\n", encoding="utf-8")
+        self.assertEqual(subprocess.run(_git_cmd(sub) + ["rev-parse", "--show-prefix"], capture_output=True, text=True,
+                                        timeout=60).stdout.strip(), "Pkg/")              # 전제: 디스크 꼴이다
+        self.assertEqual(hooks._changed(cfg), ["src/a.py"])
+        self.assertIn("코드 1개 파일", json.loads(self.stop(sub))["systemMessage"])
+        self.commit()
+        self.assertEqual(verify.scope(cfg, "HEAD~1", "HEAD").files, ("src/a.py",))
 
 
 class TestDocsets(InitedRepo):
@@ -1754,7 +2391,7 @@ class TestCopies(unittest.TestCase):
         pre = self.settings()["hooks"]["PreToolUse"]
         new = cmd.replace("$CLAUDE_PROJECT_DIR", "${CLAUDE_PROJECT_DIR}")     # V2 🔴: 옛 맨 꼴 명령은 중괄호 꼴로 고친다
         self.assertEqual([(e["matcher"], [h["command"] for h in e["hooks"]]) for e in pre],
-                         [("Bash", ["other-tool"]), ("Bash|PowerShell", [new + "pre-bash"])])   # 남의 훅은 넓어지지 않는다
+                         [("Bash", ["other-tool"]), (PRE_MATCHER, [new + "pre-bash" + GUARD_TAIL])])   # 남의 훅은 넓어지지 않는다
         r2 = _install(self.tmp)
         self.assertIn("훅 이미 있음", r2.stdout)
         self.assertEqual(len(self.settings()["hooks"]["PreToolUse"]), 2)
@@ -1822,7 +2459,7 @@ class TestCopies(unittest.TestCase):
         self.assertIn("옛 줄", Path(str(skill) + ".cldbak").read_text(encoding="utf-8"))
         self.assertIn("손으로 고친 규칙", rule.read_text(encoding="utf-8"))      # 규칙은 --force-rules 일 때만
         self.assertIn("--force-rules", r.stdout)
-        self.assertEqual(self.settings()["hooks"]["PreToolUse"][0]["matcher"], "Bash|PowerShell")
+        self.assertEqual(self.settings()["hooks"]["PreToolUse"][0]["matcher"], PRE_MATCHER)
         r = _run(["init", "--target", self.tmp, "--upgrade-copies", "--force-rules"], self.tmp)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(rule.read_text(encoding="utf-8"), rule_orig)
@@ -1897,7 +2534,7 @@ class TestCopies(unittest.TestCase):
         cmd = "python \"${CLAUDE_PROJECT_DIR}/.cld/harness/cld.py\" hook "
 
         def state(pre: object, start: object = "startup|resume|clear|compact|fork", extra: dict = None) -> tuple[bool, str]:
-            ev = {"PreToolUse": [{"hooks": [{"type": "command", "command": cmd + "pre-bash"}]}],
+            ev = {"PreToolUse": [{"hooks": [{"type": "command", "command": cmd + "pre-bash" + GUARD_TAIL}]}],
                   "SessionStart": [{"matcher": start, "hooks": [{"type": "command", "command": cmd + "session-start"}]}],
                   "Stop": [{"hooks": [{"type": "command", "command": cmd + "stop"}]}],
                   # 0.3.0: 다 갖춘 cld 훅에 PreCompact 가 든다(사용자 승인 2026-12-07 — 없으면 merge_hooks 가 더해 «이미 있음» 이 아니다)
@@ -1907,15 +2544,80 @@ class TestCopies(unittest.TestCase):
             Path(self.tmp, ".claude", "settings.json").write_text(json.dumps({"hooks": ev, **(extra or {})}), encoding="utf-8")
             return copies.hook_state(self.tmp)
 
-        for ok_matcher in (None, "", "*", "Bash|PowerShell", "Bash|Power.*", "^Bash$|Power"):
+        # T-47: 낱말 목록은 «|» · «,» 로 나누고 앞뒤 공백을 뗀다. 옛 이름 Task 는 Agent 에 맞는다(Claude Code 2.1.233 매처 해석)
+        for ok_matcher in (None, "", "*", PRE_MATCHER, "Bash|Power.*|EnterWorktree|Agent", "^Bash$|Power|Worktree|Agent",
+                           "Bash, PowerShell, EnterWorktree, Task", "Bash|PowerShell|EnterWorktree|Ta.k"):
             self.assertTrue(state(ok_matcher)[0], ok_matcher)                     # 모든 도구 · 정규식(부분 일치)도 PowerShell 에 맞는다
-        old = state("Bash")
-        self.assertFalse(old[0])
-        self.assertIn("--upgrade-copies", old[1])
+        for old_matcher in ("Bash", "Bash|PowerShell"):                           # 0.4.0 까지의 matcher — 갱신이 고친다
+            old = state(old_matcher)
+            self.assertFalse(old[0], old_matcher)
+            self.assertIn("--upgrade-copies", old[1])
+            self.assertNotIn("손으로", old[1])                                     # 손 고침 안내가 아니라 갱신 안내다
+        self.assertIn("EnterWorktree 가 없다(Agent 도)", state("Bash|PowerShell")[1])
+        # S10 검토: Bash · startup 도 있어야 한다 · Claude Code 는 JavaScript RegExp 로 본다(Python 에만 있는 구문은 맞는다고 단정하지 않는다)
+        self.assertIn("Bash 가 없다", state("PowerShell|EnterWorktree|Agent")[1])
+        self.assertIn("startup 가 없다", state(PRE_MATCHER, start="fork")[1])
+        for py_only in ("(?i)bash|powershell|enterworktree|agent", "\\ABash\\Z|PowerShell|EnterWorktree|Agent",
+                        "(?P<x>Bash|PowerShell|EnterWorktree|Agent)", "(?>Bash|PowerShell|EnterWorktree|Agent)",
+                        "Bash|Power.*+|EnterWorktree|Agent", "Bash{,3}|PowerShell|EnterWorktree|Agent",
+                        "(?#c)Bash|PowerShell|EnterWorktree|Agent"):
+            self.assertFalse(copies._matcher_covers(py_only, "Bash"), py_only)
+        self.assertTrue(copies._matcher_covers("Bash|PowerShell|EnterWorktree|(?<x>Agent)", "Agent"))   # JavaScript 이름 묶음
+        # S10 재검토: 클래스 안 (?< 는 묶음이 아니다(바꾸면 클래스에 P 가 든다) · \U \a · [] [^] 는 JavaScript 와 뜻이 다르다 ·
+        # 목록 matcher 는 Claude Code 가 설정 오류로 버린다. 모두 doctor 가 ✓ 를 내던 꼴이다
+        for m, w in (("[(?<x]owerShell", "PowerShell"), ("Bash|[(?<x]owerShell|EnterWorktree|Agent", "PowerShell"),
+                     ("Power\\U00000053hell", "PowerShell"), ("[\\U00000041]gent", "Agent"), ("^B[^\\a]sh", "Bash"),
+                     ("[]P]owerShell", "PowerShell"), ("[^]x]owerShell", "PowerShell"),
+                     (["Bash", "PowerShell", "EnterWorktree", "Agent"], "Bash")):
+            self.assertFalse(copies._matcher_covers(m, w), m)
+        self.assertTrue(copies._matcher_covers("Bash|[(?<x]|PowerShell", "PowerShell"))
+        with open(os.path.join(ROOT, "hooks", "hooks.json"), encoding="utf-8") as f:
+            self.assertEqual(set(copies.PLUGIN_EVENTS), set(json.load(f)["hooks"]))     # hook_state 가 갱신이 고치는 사건을 가른다
+        self.assertTrue(state(PRE_MATCHER)[0])                                    # T-18 · T-33: 꼬리 없는 PreToolUse 명령은 옛 꼴이다
+        s = json.loads(Path(self.tmp, ".claude", "settings.json").read_text(encoding="utf-8"))
+        s["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = cmd + "pre-bash"
+        Path(self.tmp, ".claude", "settings.json").write_text(json.dumps(s), encoding="utf-8")
+        tail = copies.hook_state(self.tmp)
+        self.assertFalse(tail[0])
+        self.assertIn("PreToolUse 꼬리(exit $LASTEXITCODE) 없음", tail[1])
+        self.assertNotIn("PreToolUse PreToolUse", tail[1])                        # 사건 이름을 두 번 쓰지 않는다(S10 검토)
+        self.assertIn("--upgrade-copies", tail[1])
+        self.assertIn("꼬리", copies.merge_hooks(os.path.join(self.tmp, ".claude", "settings.json"), False))
+        self.assertTrue(copies.hook_state(self.tmp)[0])                           # 꼬리만 빠진 꼴도 갱신이 파일에 쓴다
+        # 0.4.0 이 깐 꼴(Bash|PowerShell · 꼬리 없음 · 사건 넷)을 갱신하면 matcher 와 꼬리가 함께 고쳐진다
+        state("Bash|PowerShell")
+        s = json.loads(Path(self.tmp, ".claude", "settings.json").read_text(encoding="utf-8"))
+        s["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = cmd + "pre-bash"
+        Path(self.tmp, ".claude", "settings.json").write_text(json.dumps(s), encoding="utf-8")
+        copies.merge_hooks(os.path.join(self.tmp, ".claude", "settings.json"), False)
+        pre = json.loads(Path(self.tmp, ".claude", "settings.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+        self.assertEqual([(e["matcher"], [h["command"] for h in e["hooks"]]) for e in pre], [(PRE_MATCHER, [cmd + "pre-bash" + GUARD_TAIL])])
+        self.assertTrue(copies.hook_state(self.tmp)[0])
+        state(PRE_MATCHER)                                                        # T-33: matcher 를 다 갖추고 명령만 맨 꼴이면 ✗ 다
+        s = json.loads(Path(self.tmp, ".claude", "settings.json").read_text(encoding="utf-8"))
+        s["hooks"]["Stop"][0]["hooks"][0]["command"] = cmd.replace("${CLAUDE_PROJECT_DIR}", "$CLAUDE_PROJECT_DIR") + "stop"
+        Path(self.tmp, ".claude", "settings.json").write_text(json.dumps(s), encoding="utf-8")
+        bare = copies.hook_state(self.tmp)
+        self.assertFalse(bare[0])                                                 # 0.4.0 까지는 ✓ 였다(V2 RF-1)
+        self.assertIn("Stop 맨 꼴 경로($CLAUDE_PROJECT_DIR)", bare[1])
+        self.assertIn("--upgrade-copies", bare[1])
         hand = state("Bash|Edit")
         self.assertFalse(hand[0])
         self.assertIn("손으로 고친다", hand[1])                                   # 사용자 matcher 는 갱신이 고치지 않는다
-        state("Bash|PowerShell")
+        # S10 재검토: 안내는 문제마다 붙는다 — 사용자 matcher 와 옛 SessionStart matcher 가 섞이면 갱신 명령과 손 고침을 함께 낸다
+        mixed = state("Bash|Write", start="startup|resume|clear|compact")
+        self.assertIn("Agent 도)(손으로)", mixed[1])
+        self.assertIn("fork 가 없다 — ", mixed[1])                               # 옛 matcher 는 갱신이 고친다(손 표시 없음)
+        self.assertIn("`cld.py init --target <저장소> --upgrade-copies`", mixed[1])
+        state(PRE_MATCHER)                                                        # hooks.json 에 없는 사건의 옛 꼴은 갱신이 고치지 않는다
+        s = json.loads(Path(self.tmp, ".claude", "settings.json").read_text(encoding="utf-8"))
+        s["hooks"]["UserPromptSubmit"] = [{"hooks": [{"type": "command",
+                                                      "command": cmd.replace("${CLAUDE_PROJECT_DIR}", "$CLAUDE_PROJECT_DIR") + "x"}]}]
+        Path(self.tmp, ".claude", "settings.json").write_text(json.dumps(s), encoding="utf-8")
+        other = copies.hook_state(self.tmp)
+        self.assertIn("UserPromptSubmit 맨 꼴 경로($CLAUDE_PROJECT_DIR))(손으로)", other[1])
+        self.assertNotIn("`cld.py init", other[1])
+        state(PRE_MATCHER)
         s = json.loads(Path(self.tmp, ".claude", "settings.json").read_text(encoding="utf-8"))
         s["hooks"]["PreToolUse"][0]["hooks"] = cmd + "pre-bash"
         Path(self.tmp, ".claude", "settings.json").write_text(json.dumps(s), encoding="utf-8")
@@ -1927,13 +2629,58 @@ class TestCopies(unittest.TestCase):
         off = copies.hook_state(self.tmp)
         self.assertFalse(off[0])
         self.assertIn("플러그인이 꺼져 있다", off[1])                              # 프로젝트에서 끈 플러그인은 ✓ 가 아니다
-        state("Bash|PowerShell")
+        state(PRE_MATCHER)
         s = json.loads(Path(self.tmp, ".claude", "settings.json").read_text(encoding="utf-8"))
         s["hooks"]["PreToolUse"] = [{"matcher": "Bash", "hooks": cmd + "pre-bash"}]          # hooks 가 목록이 아닌 깨진 꼴
         Path(self.tmp, ".claude", "settings.json").write_text(json.dumps(s), encoding="utf-8")
         self.assertIn("이미 있음", copies.merge_hooks(os.path.join(self.tmp, ".claude", "settings.json"), False))
         after = json.loads(Path(self.tmp, ".claude", "settings.json").read_text(encoding="utf-8"))
         self.assertEqual(after["hooks"]["PreToolUse"], s["hooks"]["PreToolUse"])             # 글자로 쪼개지 않고 그대로 둔다
+
+    def test_hook_state_third_refutation(self):
+        """S10 셋째 반증: JavaScript 와 뜻이 갈리는 matcher · Python 이 못 읽는 matcher · 목록이 아닌 사건 값 · 스키마에 어긋난 꼴."""
+        from cldlib import copies
+        os.makedirs(os.path.join(self.tmp, ".claude"))
+        cmd = "python \"${CLAUDE_PROJECT_DIR}/.cld/harness/cld.py\" hook "
+        # 수량자 붙은 전후방 탐색 · BMP 밖 글자 · 역참조(Claude Code 는 구문 오류이거나 맞지 않는다)
+        for m in ("(?<=a)*|Bash|PowerShell|EnterWorktree|Agent", "(?<!a)?Agent", "(?=x){0}Agent", "[\U0001F600-\U0001F601]|Agent",
+                  "\U0001F600?(Bash|PowerShell|EnterWorktree|Agent)", "(x)?(?!\\1)Agent"):
+            self.assertFalse(copies._matcher_covers(m, "Agent"), m)
+        # Python 이 읽지 못하는 꼴(큰 반복 수 · 깊은 괄호)은 doctor 를 죽이지 않는다(✗ 는 닫히는 쪽 · Claude Code 는 받는다)
+        for m in ("x{4294967295}|Agent", "x{99999999999999999999}|Agent", "(" * 1000 + "Agent" + ")" * 1000):
+            self.assertIsInstance(copies._matcher_covers(m, "Agent"), bool)
+        self.assertTrue(copies._matcher_covers("[(?<=a)*]|Agent", "Agent"))     # 클래스 안 · 이스케이프 뒤는 탐색이 아니다
+        self.assertTrue(copies._matcher_covers("\\(?<=a\\)*|Agent", "Agent"))
+
+        def state(hooks_value: dict) -> tuple[bool, str]:
+            Path(self.tmp, ".claude", "settings.json").write_text(json.dumps({"hooks": hooks_value}), encoding="utf-8")
+            return copies.hook_state(self.tmp)
+
+        good = {"PreToolUse": [{"matcher": PRE_MATCHER, "hooks": [{"type": "command", "command": cmd + "pre-bash" + GUARD_TAIL}]}],
+                "SessionStart": [{"matcher": "startup|resume|clear|compact|fork",
+                                  "hooks": [{"type": "command", "command": cmd + "session-start"}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": cmd + "stop"}]}],
+                "PreCompact": [{"hooks": [{"type": "command", "command": cmd + "pre-compact"}]}]}
+        self.assertTrue(state(good)[0])
+        for ev in ("Stop", "PreToolUse"):                                        # 목록이 아닌 사건 값 — 갱신은 SourceError 로 멈춘다
+            bad = json.loads(json.dumps(good))
+            bad[ev] = bad[ev][0]
+            ok, detail = state(bad)
+            self.assertFalse(ok)
+            self.assertIn(f"{ev} 의 값이 목록이 아니다(손으로)", detail)
+            self.assertNotIn(f"{ev} cld 훅 없음", detail)
+            self.assertNotIn("`cld.py init", detail)                              # 모든 문제가 손 고침이다
+        for name, edit in (("null matcher", lambda h: h["PreToolUse"][0].update(matcher=None)),
+                           ("null 항목", lambda h: h["PreToolUse"].append(None)),
+                           ("문자열 훅", lambda h: h["PreToolUse"][0]["hooks"].append("x"))):
+            bad = json.loads(json.dumps(good))
+            edit(bad)
+            ok, detail = state(bad)
+            self.assertFalse(ok, name)                                           # Claude Code 는 이 파일을 통째로 버린다
+            self.assertIn("깨진 hooks(PreToolUse", detail, name)
+        ok, detail = state({"Notification": {"hooks": []}})                     # cld 훅이 없어도 깨진 꼴은 플러그인 경로로 빠지지 않는다
+        self.assertFalse(ok)
+        self.assertIn("Notification 의 값이 목록이 아니다(손으로)", detail)
 
     def test_copy_harness_with_upgrade_harness_is_clean_error(self):
         self.assertEqual(_install(self.tmp).returncode, 0)
@@ -1983,7 +2730,8 @@ class TestManifests(unittest.TestCase):
 
     def test_hook_matchers_and_init_skill(self):
         hooks_json = json.loads(Path(ROOT, "hooks", "hooks.json").read_text(encoding="utf-8"))["hooks"]
-        self.assertEqual(hooks_json["PreToolUse"][0]["matcher"], "Bash|PowerShell")
+        self.assertEqual(hooks_json["PreToolUse"][0]["matcher"], PRE_MATCHER)
+        self.assertTrue(hooks_json["PreToolUse"][0]["hooks"][0]["command"].endswith("hook pre-bash" + GUARD_TAIL))   # T-18
         self.assertIn("fork", hooks_json["SessionStart"][0]["matcher"].split("|"))
         head = Path(ROOT, "skills", "cld-init", "SKILL.md").read_text(encoding="utf-8").split("\n---\n", 1)[0]
         self.assertIn("disable-model-invocation: true", head)           # 저장소에 파일을 까는 스킬은 사용자만 부른다

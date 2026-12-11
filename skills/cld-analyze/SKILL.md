@@ -43,7 +43,7 @@ description: 폐루프의 분석 세션. 마스터 세션이 낸 분석 프롬�
 🔴 · 🟡 분석 세션은 경쟁 가설을 실행자 에이전트에 하나씩 맡긴다. 실행자는 범용 에이전트다. 맡은 가설을 바꾸지 않는다.
 
 - 사본은 `python .cld/harness/cld.py tree <rev> --out <스크래치>/A<n>/H<k>` 로 푼다. `<스크래치>` 는 대상 저장소와 다른 git 작업 트리 밖이다. `git -C <사본> rev-parse` 가 실패해야 한다.
-- `EnterWorktree` 도구와 Agent 도구 · 워크플로의 worktree 격리(isolation)를 쓰지 않는다. 에이전트는 격리 없이 띄운다. 셸 밖에서 worktree 를 만드는 이 길들은 git 가드 훅(매처 Bash · PowerShell)을 거치지 않는다.
+- `EnterWorktree` 도구와 Agent 도구 · 워크플로의 worktree 격리(isolation)를 쓰지 않는다. 에이전트는 격리 없이 띄운다. git 가드는 `EnterWorktree` 와 격리를 건 Agent 호출만 거부하고, 워크플로의 격리는 보지 못한다.
 - 공통 규칙은 `verify scope <rev> <rev> --out <스크래치>/A<n>/rules.md` 로 받는다. 쓰기 폴더 줄만 빼고 붙인다. 그 자리와 허용한 무거운 도구는 브리프의 «이 일의 규칙» 이 정한다.
 - 선택 데이터 경로만 준다. 확인 데이터는 다른 폴더에 두고 메인 루프가 돌린다.
 - 띄우기 전과 거둔 뒤에 원본 저장소의 지문(`executor-brief.md` «띄우기 전» 4)을 대 본다. 다르면 그 결과를 버리고 사용자에게 알린다.
