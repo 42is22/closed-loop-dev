@@ -4668,5 +4668,189 @@ class TestS9AnalyzeSession(InitedRepo):
         self.assertIn("분석 세션(마스터가 열 때만", ctx)
 
 
+# ───────────────────────────── S11 — 판정 스킬 cld-severity · 심각도 정의 옮기기 · T-48 ─────────────────────────────
+
+SEVERITY = "cld-severity"
+# 출하물 원천: 대상 저장소 · 플러그인 사용자에게 가는 글. CHANGELOG(이력) · tests · CLAUDE.md 는 뺀다.
+# 저장소 루트를 걷지 않는다. 자기 적용 사본(.claude/ · .cld/)은 추적하지 않는 옛 판이라 옛 정의를 가진다.
+SHIPPED_DIRS = ("skills", "agents", "rules", "templates", "hooks", "harness", "scripts", ".claude-plugin")
+SHIPPED_TEXT = (".md", ".py", ".json", ".toml")
+_SEP = r"\s*[·,/ㆍ・]?\s*"                                               # 가운뎃점 · 쉼표 · 빗금 · 줄바꿈 변형
+# 옛 정의(0.4.0)와 결정 전 경미 문구(«뜻을 바꾸지 않는» 한정이 없는 꼴 · 결정 2026-12-12 문서의 오염)
+OLD_SEVERITY = re.compile(rf"운용{_SEP}안전{_SEP}데이터\s*손실|도달\s*조건이\s*좁|표기{_SEP}시험\s*빈틈"
+                          r"|경미는\s*표기|\|\s*경미\s*\|\s*표기")
+MATRIX_CELLS = ("치명×일반 🔴", "치명×드묾 🟡", "보통×일반 🟡", "그 밖 ⚪", "사람 · 설비의 안전을 해침")
+# 에이전트가 받는 세 글(cld-reviewer · cld-refuter · verify.agent_rules)의 결과 · 대안 · 드묾 정의(스킬을 읽지 못한다)
+AGENT_SUMMARY = ("치명은 결과물 · 증거 · 문서의 오염, 데이터 손실, 사람 · 설비의 안전을 해침, 대안 없는 정상 동작 불가다",
+                 "오염은 틀린 값이 맞는 값처럼 남는 것이다", "문서의 오염은 판정 · 증거로 쓰이는 기록에만 이른다",
+                 "그 밖의 문서 사실 오류는 보통이다", "보통은 틀리지만 사용자가 알아채고 피할 수 있는 것이다",
+                 "경미는 뜻을 바꾸지 않는 표기 · 문구와 시험 위생이다", "대안이 있으면 결과는 보통이다", "두 조건 가운데 하나라도 못 갖추면 결과를 내리지 않는다",
+                 "이례적인 입력 · 설정 · 순서가 있어야 닿")
+REACH_EXCEPTIONS = ("사용자군에만 닿아도 그 안에서 평범하면 일반이다", "보안 경계(인증 · 권한 · 바깥 입력)를 가진 제품에서 그 경계를 노린 악의적 입력은 비현실이 아니다",
+                    "결함이 든 저장소의 README · 스킬 · 규칙이 안내하는 평범한 사용이나 그것을 따르는 에이전트가 흔히 하는 행동",
+                    "cld 의 git 가드는 에이전트의 실수를 막는 장치다. 그래서 일부러 만든 우회는 비현실이다",
+                    "대안은 화면(오류 문구 · 출력)만 보고 찾을 수 있고 결함이 든 저장소의 안내를 어기지 않는 길이다",
+                    "그 저장소의 위협 모형 밖에서만 닿", "위협 모형은 그 장치가 막으려는 것이다")
+NARROW_REFUTED = re.compile(r"(때|경우)에?만\s*REFUTED|REFUTED\s*[은는][^.\n]*(에\s*한한다|뿐이다|때만)|위협 모형 밖[^.\n]*REFUTED 다")
+
+
+def _shipped_texts() -> list[str]:
+    """출하물 원천의 글 파일(저장소 기준 경로). 시험이 import 하며 만든 __pycache__ 는 뺀다."""
+    out = ["README.md"]
+    for d in SHIPPED_DIRS:
+        for base, dirs, files in os.walk(os.path.join(ROOT, d)):
+            dirs[:] = [x for x in dirs if x != "__pycache__"]
+            out += [os.path.relpath(os.path.join(base, f), ROOT).replace("\\", "/") for f in files if f.endswith(SHIPPED_TEXT)]
+    return sorted(out)
+
+
+class TestS11Severity(InitedRepo):
+    """판정 스킬이 설치 경로에 실리고, 옛 심각도 정의가 출하물에 남지 않고, T-48 문구가 지켜진다."""
+
+    def test_every_skill_rides_copy_install_cursor_doctor_upgrade(self):
+        src = Path(ROOT, "skills", SEVERITY, "SKILL.md")
+        self.assertTrue(src.is_file(), src)
+        tmp = tempfile.mkdtemp(prefix="cld_s11_")
+        try:
+            r = _install(tmp, "--cursor")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            for d in sorted(os.listdir(os.path.join(ROOT, "skills"))):     # 새 스킬 폴더가 또 빠지지 않게 skills/ 를 다 돈다
+                s = Path(ROOT, "skills", d, "SKILL.md")
+                dst = Path(tmp, ".claude", "skills", d, "SKILL.md")
+                self.assertEqual(dst.read_bytes().replace(b"\r\n", b"\n"), s.read_bytes().replace(b"\r\n", b"\n"), d)
+                head = s.read_text(encoding="utf-8").split("\n---\n", 1)[0]
+                desc = next(l for l in head.splitlines() if l.startswith("description:")).split(":", 1)[1].strip()
+                self.assertNotIn(desc[:1], (">", "|", ""), d)                  # 한 줄 description(접힘이면 Cursor 설명이 '>' 가 된다)
+                mdc = Path(tmp, ".cursor", "rules", f"{d}.mdc").read_text(encoding="utf-8")
+                self.assertIn("alwaysApply: false", mdc, d)
+                self.assertIn("description: " + json.dumps(desc.strip('"'), ensure_ascii=False), mdc, d)
+            shutil.rmtree(Path(tmp, ".claude", "skills", SEVERITY))         # 0.4.0 복사 설치 꼴: 새 스킬 폴더가 없다
+            d = _run(["doctor"], tmp)
+            self.assertIn("| 복사본 | ⚠", d.stdout)
+            self.assertIn(f"없음 .claude/skills/{SEVERITY}/SKILL.md", d.stdout)
+            r = _run(["init", "--target", tmp, "--upgrade-copies"], tmp)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(f".claude/skills/{SEVERITY}/SKILL.md", r.stdout)
+            self.assertTrue(Path(tmp, ".claude", "skills", SEVERITY, "SKILL.md").is_file())
+            self.assertIn("| 복사본 | ✓", _run(["doctor"], tmp).stdout)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_old_severity_definition_gone_from_shipped(self):
+        files = _shipped_texts()
+        self.assertGreater(len(files), 40, files)                          # 빈 목록으로 통과하지 않는다
+        for rel in ("harness/cldlib/verify.py", "agents/cld-reviewer.md", "rules/cld-verification.md", f"skills/{SEVERITY}/SKILL.md"):
+            self.assertIn(rel, files)
+        hits = []
+        for rel in files:                                                   # 줄을 넘는 꼴도 잡게 글 전체를 본다
+            text = Path(ROOT, rel).read_text(encoding="utf-8")
+            hits += [f"{rel}:{text.count(chr(10), 0, m.start()) + 1}" for m in OLD_SEVERITY.finditer(text)]
+        self.assertEqual(hits, [])
+        self.assertIsNotNone(OLD_SEVERITY.search("운용,\n안전 / 데이터 손실"))   # 변형 꼴도 옛 정의로 본다
+        for old in ("경미는 표기 · 문구 · 시험 위생이다", "경미는\n표기", "| 경미 | 표기 · 문구 · 시험 위생 |"):
+            self.assertIsNotNone(OLD_SEVERITY.search(old), old)
+        for rel in ("agents/cld-reviewer.md", "agents/cld-refuter.md", "rules/cld-verification.md"):   # 행렬을 글로 담은 다른 자리
+            text = Path(ROOT, rel).read_text(encoding="utf-8")
+            for want in MATRIX_CELLS + AGENT_SUMMARY[:4]:                    # 행렬 칸 · 치명 문장 · 오염 한정(치명 범위 · 문서의 오염 결정)
+                self.assertIn(want, text, rel)
+        self.assertIn("| 심각도 판정 | `cld-severity` |", Path(ROOT, "README.md").read_text(encoding="utf-8"))
+        handover = Path(ROOT, "templates", "handover.md").read_text(encoding="utf-8")
+        self.assertIn("🔴 · 🟡 · ⚪ · 미확정을 번호로 적는다", handover)      # 미확정도 이월 목록으로 간다
+        self.assertIn("🟡 · ⚪ · 미확정은 과제(tasks/)로 넘기고", handover)
+        self.assertIn("+ 미확정(정할 측정 한 줄 · 🔴 이 될 수 있으면 ⓪ 에도", Path(ROOT, "skills", "cld-handover", "SKILL.md").read_text(encoding="utf-8"))
+        verify_skill = Path(ROOT, "skills", "cld-verify", "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("🟡 · ⚪ · 미확정 코드 결함은 과제로", verify_skill)
+        self.assertIn("🔴 → 🟡 → ⚪ → 미확정", verify_skill)
+        self.assertIn("🔴 이 될 수 있는 미확정은 «정하실 것» 에도", verify_skill)
+        self.assertIn("| 한계 문서 | 치명 × 비현실 발견", verify_skill)               # 치명 × 비현실의 기록 자리
+        self.assertIn("치명 × 비현실을 적는 저장소의 한계 문서", Path(ROOT, "rules", "cld-verification.md").read_text(encoding="utf-8"))
+        for rel in ("rules/cld-process.md", "rules/cld-verification.md", "agents/cld-reviewer.md", "agents/cld-refuter.md",
+                    "skills/cld-verify/SKILL.md", "skills/cld-implement/SKILL.md", "skills/cld-analyze/SKILL.md", "README.md"):
+            self.assertIn(SEVERITY, Path(ROOT, rel).read_text(encoding="utf-8"), rel)   # 옛 정의 자리가 스킬을 가리킨다
+
+    def test_agent_rules_severity_line(self):
+        from cldlib import verify
+        rules = verify.agent_rules(self.cfg(), "s")
+        self.assertIsNone(OLD_SEVERITY.search(rules))
+        bullets = [b for b in re.split(r"\n(?=- )", rules) if b.startswith("- ")]
+        sev = [b for b in bullets if "심각도" in b]
+        self.assertEqual(len(sev), 1, sev)                                  # executor-brief 가 «심각도 줄» 이라는 이름으로 뺀다
+        flat = " ".join(sev[0].split())
+        for want in (SEVERITY, "«미확정»", "인수인계나 저장소의 한계 문서에 이미 적힌 한계는 발견이 아니다") + MATRIX_CELLS + REACH_EXCEPTIONS + AGENT_SUMMARY:
+            self.assertIn(want, flat, want)                                 # 에이전트는 스킬을 못 읽으므로 행렬과 내림 규칙을 글로 받는다
+        self.assertIsNone(NARROW_REFUTED.search(rules))
+        self.assertEqual(sum(b.startswith("- 반증 담당") for b in bullets), 1)   # «반증 판정 줄» 도 하나다
+        brief = Path(ROOT, "skills", "cld-analyze", "executor-brief.md").read_text(encoding="utf-8")
+        self.assertIn("공통 규칙의 심각도 줄과 반증 판정 줄은 이 일에 쓰지 않는다", brief)
+
+    def test_t48_wording(self):
+        brief = Path(ROOT, "skills", "cld-analyze", "executor-brief.md").read_text(encoding="utf-8")
+        self.assertIn("측정을 다시 돌 수 없을 때만 직접 재현으로 본다", brief)        # 사실 1 (가)
+        self.assertIn("같은 값이어도 REFUTED · PLAUSIBLE 이 먼저다", brief)
+        self.assertNotIn("같은 값이 나오면 직접 재현한 것으로 보고 CONFIRMED 를 낸다", brief)
+        self.assertIn("반증 담당이 사본 트리에서 측정을 다시 돈다", brief)
+        self.assertIn("지문은 다섯이다", brief)                                     # 사실 3 A
+        self.assertIn("결정 기록과 검증 장부", brief)
+        self.assertIn("저장소 안팎을 가르지 않고 모두 뜬다", brief)
+        self.assertIn("설정이 가리키는 문서 셋 · 장부 파일마다의 sha256", brief)
+        self.assertIn("이 지문도 Git Bash(`sha256sum --`)나 `python -I -X utf8` 로 뜬다", brief)   # 셸을 정한다(PowerShell 은 공허)
+        self.assertIn("앞뒤가 모두 «없음» 으로 같게 나온다", brief)
+        self.assertIn("지문 다섯을 다시 떠서", brief)
+        self.assertIn("지문 다섯", Path(ROOT, "skills", "cld-analyze", "SKILL.md").read_text(encoding="utf-8"))
+        refuter = Path(ROOT, "agents", "cld-refuter.md").read_text(encoding="utf-8")
+        self.assertIn("- **CONFIRMED**: 직접 재현했다(재현 스크립트 경로 · 출력).", refuter)   # 에이전트 정의는 넓히지 않는다(T-48 ⓪)
+        self.assertIn("\n- **REFUTED**: 발견의 재현이 되지 않는다 · 인용한 코드가 그렇게 동작하지 않는다 · 도달 경로가 막혀 있다"
+                      "(막는 코드 · 호출 자리를 댄다).\n", refuter.replace("\r\n", "\n"))   # 정의 줄 전체(덧붙여 좁히지 않는다)
+        self.assertIn("판정 값은 위 «판정» 정의로 정한다. 칸은 따로 고친다", refuter)
+        for word in ("저장한 출력", "다시 분석", "같은 값"):
+            self.assertNotIn(word, refuter)
+        self.assertIn("도달 칸을 특히 반박한다", refuter)
+        self.assertIn("위협 모형 밖에서만 닿는 것은 REFUTED 가 아니라 비현실이다", refuter)
+        self.assertIsNone(NARROW_REFUTED.search(refuter))                       # REFUTED 정의를 좁히지 않는다
+        for want in REACH_EXCEPTIONS + AGENT_SUMMARY + MATRIX_CELLS + ("닿는 경로의 근거가 없으면 도달 칸은 «미확정» 이다",):
+            self.assertIn(want, refuter)
+        reviewer = Path(ROOT, "agents", "cld-reviewer.md").read_text(encoding="utf-8")
+        for want in (("  - 결과:", "  - 도달:", "  - 등급:", "칸 하나가 미확정이어도 결과가 경미이거나 도달이 비현실이면 ⚪ 다",
+                      "인수인계나 저장소의 한계 문서에 이미 적힌 한계") + REACH_EXCEPTIONS + AGENT_SUMMARY):
+            self.assertIn(want, reviewer)
+        self.assertIsNone(NARROW_REFUTED.search(reviewer))
+        for rel in ("agents/cld-refuter.md", "agents/cld-reviewer.md", f"skills/{SEVERITY}/SKILL.md"):   # 옛 미확정 · PLAUSIBLE 문장
+            text = Path(ROOT, rel).read_text(encoding="utf-8")
+            for old in ("칸 하나가 미확정이면", "PLAUSIBLE 이면 도달"):
+                self.assertNotIn(old, text, rel)
+        for rel in ("skills/cld-verify/SKILL.md", "rules/cld-verification.md"):     # 사실 7: 판정 값마다 대응
+            text = Path(ROOT, rel).read_text(encoding="utf-8")
+            self.assertIn("REFUTED 면 고침을 버리고 사용자에게 알린다", text, rel)
+            self.assertIn("CONFIRMED · PLAUSIBLE 이면 받", text, rel)
+            self.assertIn("PLAUSIBLE 이면 반증 담당이 입증되지 않았다고 짚은 점을 인수인계 «믿지 말 것» 에 적는다", text, rel)
+
+    def test_severity_skill_content(self):
+        text = Path(ROOT, "skills", SEVERITY, "SKILL.md").read_text(encoding="utf-8")
+        for word in ("ETALS", "크레인", "비콘", "임상"):                           # 제품 저장소의 내용을 넣지 않는다
+            self.assertNotIn(word, text)
+        for want in ("| 치명 | 🔴 | 🟡 | ⚪", "| 보통 | 🟡 | ⚪ | ⚪ |", "| 경미 | ⚪ | ⚪ | ⚪ |", "위협 모형",
+                     "좁은 사용자군은 내림 사유가 아니다", "화면(오류 문구 · 출력)만 보고 찾을 수 있다", "«미확정»",
+                     "가능성만으로 올린다", "한 과제의 판단을 규칙으로 키운다", "오거부를 보지 않는다", "사람 · 설비의 안전을 해침",
+                     "| 결과 \\ 도달 | 일반 | 드묾 | 비현실 |", "안내(README · 스킬 · 규칙)를 어기지 않는다",
+                     "그 경계를 노린 악의적 입력은 위협 모형 안이다", "결과가 경미이거나 도달이 비현실이면 ⚪ 다",
+                     "미확정은 🔴 이 아니다", "이월 목록에 «미확정» 으로 적는다",
+                     "REFUTED 의 뜻은 반증 담당(`cld-refuter`)의 정의 그대로다", "대안(5 절 2) 없이 평범한 명령을 막으면 결과는 치명이다",
+                     "재현되지 않거나, 코드가 그렇게 동작하지 않거나, 도달 경로가 막힌 경우다", "비현실 발견은 REFUTED 가 아니다",
+                     "🟡 · ⚪ 처럼 과제와 이월 목록으로 간다", "남은 칸을 채우면 🔴 이 될 수 있는 미확정은 판단이 애매한 경우다",
+                     "PLAUSIBLE 이어도 도달 칸은 근거로 따로 매긴다", "`cld-process` 대로 사용자에게 묻는다",
+                     "반증 담당이 칸을 옮기면 판정 값과 따로 고친 칸과 고친 등급을 낸다",
+                     "결함이 든 저장소의 README · 스킬 · 규칙이 안내하는 평범한 사용", "cld 의 git 가드는 에이전트의 실수를 막는 장치다",
+                     "오염은 틀린 값이 맞는 값처럼 남는 것이다", "문서의 오염은 판정 · 증거로 쓰이는 기록이 틀린 값을 맞는 값처럼 담는 것에만 이른다",
+                     "그 밖의 문서 사실 오류는 보통이다", "뜻을 바꾸지 않는 표기 · 문구 잘못은 경미다", "한 조건이라도 못 갖추면 결과를 내리지 않는다",
+                     "| 치명 | 결과물 · 증거 · 문서의 오염, 데이터 손실, 사람 · 설비의 안전을 해침, 마땅한 대안이 없는 정상 동작 불가(",
+                     "등급과 따로 `cld-process` · `cld-handover` 가 정한다", "| 경미 | 뜻을 바꾸지 않는 표기 · 문구와 시험 위생 |"):
+            self.assertIn(want, text)
+        self.assertNotIn("막는 코드가 있어 아예 닿지 않", text)
+        self.assertIsNone(NARROW_REFUTED.search(text))
+        for piece in re.split(r"(?<=\.)\s+|\n", text):                      # 평범한 명령 · 입력을 막아 치명이라는 문장 · 표 줄은 늘 대안을 함께 단다
+            if re.search(r"평범한 (명령|입력)", piece) and "치명" in piece:
+                self.assertIn("대안", piece, piece)
+
+
 if __name__ == "__main__":
     unittest.main()
