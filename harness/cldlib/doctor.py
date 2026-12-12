@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""설치 진단 — 읽기만 한다. 하네스 판 · 복사본 · 규칙 · 훅 · 문서 셋 · Python 을 표로 낸다.
+"""설치 진단 — 읽기만 한다. 하네스 판 · 복사본 · 규칙 · Cursor 변환 · 훅 · code_paths · 문서 셋 · Python 을 표로 낸다.
 
 설정을 읽으면 경고가 있어도 exit 0 이다. 설정이 없거나 깨졌으면 다른 명령처럼 exit 2 로 멈춘다.
 
 도구(플러그인 · 클론)의 ``harness/cld.py`` 로 돈다: ``python <도구>/harness/cld.py --root <저장소> doctor``.
-대상 저장소의 ``.cld/harness`` 사본으로 돌면 원본이 없어 복사본 · 규칙 행은 ℹ «원본 없음» 이다.
+대상 저장소의 ``.cld/harness`` 사본으로 돌면 원본이 없어 복사본 · 규칙 · Cursor 행은 ℹ «원본 없음» 이다.
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import os
 import sys
 from dataclasses import dataclass
 
-from . import __version__, copies, handover
+from . import __version__, copies, handover, ledger, tree
 from .config import Config
 
 OK, WARN, INFO = "✓", "⚠", "ℹ"
@@ -75,6 +75,26 @@ def _docs_rows(cfg: Config) -> list[Row]:
     return rows
 
 
+def _code_paths_row(cfg: Config) -> Row:
+    """code_paths 항목마다 HEAD 에 맞는 추적 파일이 있나(T-25 ① · Stop 훅 · status · ship check 4 가 같은 경로를 쓴다)."""
+    if not cfg.code_paths:
+        return Row("code_paths", INFO, "비어 있다 — status · ship check 는 장부 밖 전부를 코드로 본다 · Stop 알림은 꺼진다")
+    try:
+        if not tree.tracked_any(cfg.root, "HEAD", cfg.code_paths):   # ship check 4 · status 가 멈추는 조건과 같다(S12 넷째 반증 D-doctor)
+            return Row("code_paths", WARN, f"code_paths {list(cfg.code_paths)} 가 HEAD 의 추적 파일에 하나도 맞지 않는다 — "
+                                           "ship check 4 · status 가 코드 커밋을 셀 수 없다. [hooks] code_paths 를 고친다(대소문자도 같게)")
+        missing = ledger.missing_paths(cfg, ("HEAD",))
+    except tree.TreeError as e:
+        return Row("code_paths", INFO, f"HEAD 와 대 보지 못했다: {e}")
+    if missing:
+        return Row("code_paths", WARN, ledger.missing_note(missing))
+    globs = [p for p in cfg.code_paths if any(c in p for c in "*?[")]
+    if globs:
+        return Row("code_paths", OK, f"글자 항목 {len(cfg.code_paths) - len(globs)} 개 모두 HEAD 의 추적 파일에 맞는다 · "
+                                     f"glob 항목 {globs} 는 보지 않는다")
+    return Row("code_paths", OK, f"{len(cfg.code_paths)} 항목 모두 HEAD 의 추적 파일에 맞는다")
+
+
 def run(cfg: Config) -> list[Row]:
     """진단 행 목록. 아무것도 고치지 않는다."""
     rows = [_harness_row(cfg)]
@@ -87,11 +107,14 @@ def run(cfg: Config) -> list[Row]:
                               stale if older else "`init --target <저장소> --upgrade-copies`"))
         rows.append(_diff_row("규칙", copies.compare_rules(cfg), "깔린 cld 규칙 없음",
                               stale if older else "손으로 합치거나 `init --target <저장소> --upgrade-copies --force-rules`"))
+        rows.append(_diff_row("Cursor", copies.compare_cursor(cfg), "Cursor 변환 없음(.cursor/rules/cld-*.mdc)",
+                              stale if older else "`init --target <저장소> --upgrade-copies`(규칙 .mdc 는 --force-rules)"))
     else:
         hint = "원본 없음 — 대상 저장소의 하네스 사본으로 돌았다. 도구(플러그인 · 클론)의 harness/cld.py 로 doctor 를 돈다"
-        rows += [Row("복사본", INFO, hint), Row("규칙", INFO, hint)]
+        rows += [Row("복사본", INFO, hint), Row("규칙", INFO, hint), Row("Cursor", INFO, hint)]
     ok, detail = copies.hook_state(cfg.root)
     rows.append(Row("훅", OK if ok else WARN, detail))
+    rows.append(_code_paths_row(cfg))
     rows += _docs_rows(cfg)
     v = sys.version_info
     rows.append(Row("Python", OK if v >= (3, 11) else WARN, f"{v.major}.{v.minor}.{v.micro}" + ("" if v >= (3, 11) else " — 3.11 이상이 필요하다")))

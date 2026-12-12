@@ -29,7 +29,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Optional
 
-from . import evidence, handover, ledger, mdtext, tree
+from . import evidence, gates as gatesmod, handover, ledger, mdtext, tree
 from .config import CONFIG_REL, Config
 from .status import PhaseRow, phase_rows
 
@@ -366,13 +366,13 @@ def _gates(cfg: Config, gates_dir: Optional[str]) -> Item:
         s = evidence.load(gates_dir)
     except evidence.EvidenceError as e:
         return Item(5, FAIL, t, str(e))
-    why = evidence.worktree_problem(s, tree.repo_state(cfg.root), cfg.root)
+    why = evidence.worktree_problem(s, tree.repo_state(cfg.root), cfg.root, gatesmod.definition_digest(cfg.gates))
     if why and s.finished and not s.gates and s.selected_by.startswith("changed:"):   # 끝나지 않은 실행도 gates 가 비었다
         why += " — 바뀐 파일에 닿는 게이트가 없으면 --changed 없이 다시 돈다"
     if why:
         return Item(5, FAIL, t, why)
     skip = f" · 건너뜀 {s.skipped}" if s.skipped else ""
-    return Item(5, OK, t, f"{s.tally} PASS{skip} · HEAD {str(s.head)[:12]} · 지문 같음")
+    return Item(5, OK, t, f"{s.tally} PASS{skip} · HEAD {str(s.head)[:12]} · 작업 트리 지문 같음")
 
 
 def _criteria_item(cfg: Config) -> Item:
@@ -450,22 +450,24 @@ def ship_check(cfg: Config, version: str, gates_dir: Optional[str], base_gates_d
         base_gates_dir: 장부 마지막 head 에서 전부 돈 폴더(``--base-gates`` · 짝 증거 · S8).
     """
     items: list[Item] = []
+    version = version[1:] if re.fullmatch(r"v\d.*", version) else version   # T-24 ③ — 인자의 앞 v 는 뗀다(1 · 2 · 6)
     vf = cfg.path(cfg.ship_version_file)
     v, why = _text(vf)                                    # _text 가 BOM 을 뗀다(PowerShell 의 UTF-8 BOM)
     if v is None and why.startswith("없다"):
         items.append(Item(1, INFO, "판 파일", f"{cfg.ship_version_file} — {why}"))
     elif v is None:                                       # 있는데 못 읽으면(UTF-16 등) 판을 대 보지 못한 것이다 — 넘기지 않는다
         items.append(Item(1, FAIL, "판 파일", f"{why} — 판 파일은 UTF-8 로 쓴다"))
-    elif v.strip() == version:
-        items.append(Item(1, OK, "판 파일", f"{cfg.ship_version_file} = {version}"))
+    elif v.strip() in (version, f"v{version}"):           # 판 파일의 앞 v 도 받는다(T-24 ③ · 옛 «v» 판 파일)
+        items.append(Item(1, OK, "판 파일", f"{cfg.ship_version_file} = {v.strip()}"))   # 문구는 맞은 글 그대로(S12 검토)
     else:
         items.append(Item(1, FAIL, "판 파일", f"{cfg.ship_version_file} 는 «{v.strip()[:40]}» 다(기대 {version})"))
     cl, why = _text(cfg.path(cfg.changelog))
     if cl is None:
         items.append(Item(2, FAIL, "CHANGELOG", why))
     else:
-        has = any(re.match(rf"^##\s*\[{re.escape(version)}\]", l) for _i, l in mdtext.unfenced(mdtext.split_lines(cl)))
-        items.append(Item(2, OK if has else FAIL, "CHANGELOG", f"## [{version}] 절이 {'있다' if has else '없다'}"))
+        hit = next((m.group(1) for _i, l in mdtext.unfenced(mdtext.split_lines(cl))
+                    for m in [re.match(rf"^##\s*\[(v?{re.escape(version)})\]", l)] if m), None)
+        items.append(Item(2, OK if hit else FAIL, "CHANGELOG", f"## [{hit or version}] 절이 {'있다' if hit else '없다'}"))
         rest = [l for l in unreleased(cl) or [] if l.strip()]
         if rest:
             items.append(Item(2, INFO, "CHANGELOG", f"[Unreleased] 가 비지 않았다({len(rest)}줄) — 출하할 판의 절로 옮겼는지 본다"))
@@ -482,46 +484,47 @@ def ship_check(cfg: Config, version: str, gates_dir: Optional[str], base_gates_d
         items.append(Item(3, FAIL, "작업 트리", f"깨끗하지 않다 — {shown or '설정 루트 밖 변경'}"))
     else:
         items.append(Item(3, OK, "작업 트리", "깨끗하다"))
-    items.append(_verified(cfg, state.head))
+    items += _verified(cfg, state.head)
     items += _ship_gates(cfg, gates_dir, base_gates_dir, state.head)
     items.append(_tag(cfg, version, state.head))
     return items
 
 
-def _verified(cfg: Config, head: Optional[str]) -> Item:
+def _verified(cfg: Config, head: Optional[str]) -> list[Item]:
     """장부 마지막 검증 뒤 미검증 코드 커밋. 판정은 코드 pathspec 의 내용이다(``ledger.since``) —
     검증한 head 와 HEAD 의 코드 내용이 같으면 그 사이 커밋 · squash · rebase 와 무관하게 검증된 코드다."""
     t = "검증"
     try:
         raw, text = ledger.read(cfg)
         if raw is None:
-            return Item(4, INFO, t, f"검증 장부가 없다({cfg.ledger}) — 출하 직전 독립 검증 뒤 `verify record` 가 만든다. 미검증 커밋을 대 보지 못했다")
+            return [Item(4, INFO, t, f"검증 장부가 없다({cfg.ledger}) — 출하 직전 독립 검증 뒤 `verify record` 가 만든다. 미검증 커밋을 대 보지 못했다")]
         rs = ledger.rows(text)
     except ledger.LedgerError as e:
-        return Item(4, FAIL, t, str(e))
+        return [Item(4, FAIL, t, str(e))]
     if not rs:
-        return Item(4, FAIL, t, f"검증 장부에 줄이 없다({cfg.ledger})")
+        return [Item(4, FAIL, t, f"검증 장부에 줄이 없다({cfg.ledger})")]
     if head is None:
-        return Item(4, FAIL, t, "HEAD 를 읽지 못했다")
+        return [Item(4, FAIL, t, "HEAD 를 읽지 못했다")]
     last = rs[-1]
     try:
         s = ledger.since(cfg, last)
         behind = not s.descendant and tree.is_ancestor(cfg.root, s.now, s.head)
     except tree.TreeError as e:
-        return Item(4, FAIL, t, f"{last.id} 의 head «{last.head}» 를 쓰지 못했다 — {e}")
+        return [Item(4, FAIL, t, f"{last.id} 의 head «{last.head}» 를 쓰지 못했다 — {e}")]
     basis = "code_paths" if cfg.code_paths else "code_paths 가 비어 장부 밖 전부"
+    warn = [Item(4, WARN, t, ledger.missing_note(s.missing))] if s.missing else []   # T-25 ① 일부 항목 불일치
     where = f"{last.id}({last.date} · ..{last.head})"
     if s.same_code:
         if s.head == s.now:
-            return Item(4, OK, t, f"{where} 이 HEAD 를 검증했다")
+            return [Item(4, OK, t, f"{where} 이 HEAD 를 검증했다")] + warn
         if s.descendant:
-            return Item(4, OK, t, f"{where} 뒤 커밋 {len(s.commits)}개 — 코드({basis}) 내용이 검증한 head 와 같다")
-        return Item(4, OK, t, f"HEAD 는 {where} 의 자손이 아니지만(squash · rebase) 코드({basis}) 내용이 같다")
+            return [Item(4, OK, t, f"{where} 뒤 커밋 {len(s.commits)}개 — 코드({basis}) 내용이 검증한 head 와 같다")] + warn
+        return [Item(4, OK, t, f"HEAD 는 {where} 의 자손이 아니지만(squash · rebase) 코드({basis}) 내용이 같다")] + warn
     if not s.descendant:
         why = "HEAD 가 검증한 head 보다 앞 커밋이다" if behind else "HEAD 가 검증한 head 의 자손이 아니다"
-        return Item(4, FAIL, t, f"{why}({where}) — 코드({basis}) 내용이 다르다")
+        return [Item(4, FAIL, t, f"{why}({where}) — 코드({basis}) 내용이 다르다")] + warn
     shown = " · ".join(tree.subject(cfg.root, c)[:60] for c in s.code[:5]) or "(경로 기록상 없음 — 병합 커밋을 본다)"
-    return Item(4, FAIL, t, f"미검증 코드 커밋 {len(s.code)}개({last.id} 뒤 · {basis}): {shown}")
+    return [Item(4, FAIL, t, f"미검증 코드 커밋 {len(s.code)}개({last.id} 뒤 · {basis}): {shown}")] + warn
 
 
 def _ship_gates(cfg: Config, gates_dir: Optional[str], base_dir: Optional[str], head: Optional[str]) -> list[Item]:
@@ -539,15 +542,16 @@ def _ship_gates(cfg: Config, gates_dir: Optional[str], base_dir: Optional[str], 
         s = evidence.load(gates_dir)
     except evidence.EvidenceError as e:
         return [Item(5, FAIL, t, str(e))]
+    digest = gatesmod.definition_digest(cfg.gates)
     if s.selected_by == "all" or not base_dir:
-        why = evidence.commit_problem(s, head, need_all=True, root=cfg.root)
+        why = evidence.commit_problem(s, head, need_all=True, root=cfg.root, digest=digest)
         if why and base_dir and (s.tree or s.head) != head:   # 전부 돈 실행이 HEAD 밖 커밋을 시험했다 — 두 폴더를 바꿔 줬을 수 있다
             why += " — --gates 는 HEAD 의 실행이다(--base-gates 와 바꿔 주지 않았는지 본다)"
         elif why and s.finished and not s.gates and s.selected_by.startswith("changed:"):   # 0 개 사유는 짝 안내가 없다
             why += " — --changed 실행은 장부 head 에서 전부 돈 폴더를 --base-gates 로 함께 줄 때만 짝으로 받는다"
         if why:
             return [Item(5, FAIL, t, why)]
-        out = [Item(5, OK, t, f"{s.tally} PASS · {head[:12]}")]
+        out = [Item(5, OK, t, f"{s.tally} PASS · {head[:12]}")] + _digest_notes(cfg, (s,))
         if base_dir:
             out.append(Item(5, INFO, t, "--base-gates 는 보지 않았다 — --gates 가 HEAD 에서 전부 돈 실행이다"))
         return out
@@ -564,19 +568,30 @@ def _ship_gates(cfg: Config, gates_dir: Optional[str], base_dir: Optional[str], 
         since = ledger.since(cfg, last)
     except tree.TreeError as e:
         return [Item(5, FAIL, t, f"{last.id} 의 head «{last.head}» 를 쓰지 못했다 — {e}")]
-    why = evidence.pair_head_problem(s, since.head, head, since.same_code, cfg.root)   # 장부 head 의 긴 실행보다 먼저
+    why = evidence.pair_head_problem(s, since.head, head, since.same_code, cfg.root, digest)   # 장부 head 의 긴 실행보다 먼저
     if why:
         return [Item(5, FAIL, t, why)]
     try:
         base = evidence.load(base_dir)
     except evidence.EvidenceError as e:
         return [Item(5, FAIL, t, f"--base-gates: {e}")]
-    why = evidence.pair_base_problem(base, since.head, cfg.root)
+    why = evidence.pair_base_problem(base, since.head, cfg.root, digest)
     if why:
         return [Item(5, FAIL, t, why)]
     skip = f" · 건너뜀 {s.skipped}" if s.skipped else ""
     return [Item(5, OK, t, f"짝 — {last.id} head {since.head[:12]} {base.tally} PASS + HEAD {head[:12]} {s.tally}{skip} · "
-                           "코드 내용 같음")]
+                           "코드 내용 같음")] + _digest_notes(cfg, (base, s))
+
+
+def _digest_notes(cfg: Config, runs: tuple[evidence.Summary, ...]) -> list[Item]:
+    """5 의 ℹ — 지문이 없는 옛 증거 · 추적하지 않는 설정(check 6 의 «대 보지 못했다» 와 같은 판정 · T-25 ③)."""
+    t = "게이트 증거"
+    out = [Item(5, INFO, t, f"게이트 정의 지문이 없는 증거다({r.path}) — 0.4.1 앞 하네스다. 정의를 지금 설정과 대 보지 못했다")
+           for r in runs if r.gates_digest is None]
+    _t, why = _at_head(os.path.join(cfg.root, CONFIG_REL))
+    if why:
+        out.append(Item(5, INFO, t, f"게이트 정의는 지금 작업 트리의 설정과만 대 봤다 — 설정이 커밋에 묶이지 않는다: {why}"))
+    return out
 
 
 def _tag(cfg: Config, version: str, head: Optional[str]) -> Item:

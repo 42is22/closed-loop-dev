@@ -23,6 +23,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if os.name == "nt" and len(HERE) > 200 and not HERE.startswith("\\\\?\\"):
     HERE = "\\\\?\\UNC\\" + HERE[2:] if HERE.startswith("\\\\") else "\\\\?\\" + HERE
 sys.path.insert(0, HERE)
+# 대상 저장소의 사본(.cld/harness)에 __pycache__ 를 남기지 않는다 — 추적 안 된 pyc 가 작업 트리를 더럽혀 gates run 증거가 dirty 가
+# 되고 verify record · ship check 3 · 5 가 늘 ✗ 다(T-49). 이 프로세스에만 걸린다(게이트 자식 프로세스는 그대로)
+sys.dont_write_bytecode = True
 
 from cldlib.cli import main  # noqa: E402
 

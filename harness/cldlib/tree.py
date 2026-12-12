@@ -28,6 +28,8 @@ import tempfile
 from dataclasses import dataclass
 from typing import Optional
 
+from . import config as cfgmod
+
 EOL_MODES = ("repo", "checkout")
 
 
@@ -48,15 +50,41 @@ class RepoState:
 
 def _git(repo: str, *args: str, ctx: str = "", env: Optional[dict[str, str]] = None, stdin: Optional[bytes] = None,
          timeout: int = 120) -> bytes:
-    """git 을 인자 목록으로 부르고 stdout 바이트를 돌려준다. 실패하면 TreeError(맥락 또는 명령 · stderr)."""
-    try:
-        r = subprocess.run(["git", "-C", repo, *args], capture_output=True, env=env, input=stdin, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise TreeError(f"git 을 부르지 못했다: {e}") from None
-    if r.returncode != 0:
-        err = r.stderr.decode("utf-8", "replace").strip()[:200]
-        raise TreeError(f"git 실패: {ctx or 'git ' + ' '.join(args[:3])} error={err}")
-    return r.stdout
+    """git 을 인자 목록으로 부르고 stdout 바이트를 돌려준다. 실패하면 TreeError(맥락 또는 명령 · stderr).
+
+    stdout · stderr · 입력은 파이프가 아니라 임시 파일로 주고받는다(``_hash_diff`` 와 같다). 파이프면 git 이 띄운 필터
+    (smudge · clean)가 stderr 를 쥔 동안 Windows 의 ``subprocess.run`` 이 시간 초과 뒤에도 막힌다(T-26). 시간이 넘으면
+    Windows 는 ``taskkill /T`` 로 git 과 그 자식(필터 · ``cmd\\git.exe`` 감싸개가 띄운 진짜 git)을 끊는다. MSYS 셸이 띄운
+    손자(``sleep`` 등)는 부모 고리가 끊겨 남을 수 있다. 자격 증명 프롬프트를 끈다(GIT_TERMINAL_PROMPT=0 · 입력 없으면 DEVNULL).
+    """
+    what = ctx or "git " + " ".join(args[:3])
+    env = dict(os.environ if env is None else env, GIT_TERMINAL_PROMPT="0")
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as inp:
+        if stdin is not None:
+            inp.write(stdin)
+            inp.seek(0)
+        try:
+            p = subprocess.Popen(["git", "-C", repo, *args], stdout=out, stderr=err,
+                                 stdin=subprocess.DEVNULL if stdin is None else inp, env=env)
+        except (OSError, ValueError) as e:   # ValueError: 인자의 NUL(설정 code_paths 의 \u0000 · S12 다섯째 반증 A-nul)
+            raise TreeError(f"git 을 부르지 못했다: {e}") from None
+        try:
+            code = p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            note = ""
+            if os.name == "nt":    # git 이 띄운 필터와 cmd\git.exe 가 띄운 진짜 git 까지 끊는다(T-26 ②)
+                try:
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True, timeout=30)
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    note = f" · 하위 프로세스를 끊지 못했다(git 만 끊는다): {e}"
+            p.kill()
+            p.wait()
+            raise TreeError(f"git 시간 초과 {timeout}s: {what}{note}") from None
+        if code != 0:
+            err.seek(0)
+            raise TreeError(f"git 실패: {what} error={err.read().decode('utf-8', 'replace').strip()[:200]}")
+        out.seek(0)
+        return out.read()
 
 
 def _paths(out: bytes) -> list[str]:
@@ -64,15 +92,30 @@ def _paths(out: bytes) -> list[str]:
     return [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
 
 
+def _rel(repo: str, out: bytes) -> list[str]:
+    """git 최상위 기준 ``-z`` 경로 목록을 설정 루트 기준으로 바꾼다(그 아래만). 접두는 ``cfgmod.strip_git_prefix`` 로 뗀다.
+
+    ``--relative`` · 하위 폴더의 ``ls-files`` 는 접두(``--show-prefix`` · 디스크 꼴)로 색인 경로를 가른다. 디스크와 색인의
+    대소문자가 다르면 바뀐 파일이 비고 추적 파일이 «추적 안 됨» 으로 나온다(T-53 · S10 의 ``hooks._changed`` · ``verify.scope`` 와 같은 뿌리).
+    """
+    prefix = _git(repo, "rev-parse", "--show-prefix", timeout=60).decode("utf-8", "surrogateescape").rstrip("\n")
+    ic = _git(repo, "config", "--bool", "--default", "false", "--get", "core.ignorecase", timeout=60).strip() == b"true"
+    return [r for p in _paths(out) for r in [cfgmod.strip_git_prefix(p, prefix, ic)] if r]
+
+
 def _untracked(repo: str) -> list[str]:
     """추적 안 된 파일(.gitignore 제외) — 설정 루트 기준 · 그 아래만."""
-    return _paths(_git(repo, "ls-files", "--others", "--exclude-standard", "-z"))
+    return _rel(repo, _git(repo, "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ":/"))
 
 
 def _diff_names(repo: str, *revs: str, filt: str = "", ctx: str = "") -> list[str]:
-    """``git diff --name-only`` — 설정 루트 기준(``--relative`` · 그 아래만) · 이름 바꿈은 옛 · 새 경로 둘 다."""
+    """``git diff --name-only`` — 설정 루트 기준(그 아래만 · ``_rel``) · 이름 바꿈은 옛 · 새 경로 둘 다.
+
+    ``diff.relative`` 는 ``-c`` 로 끈다(``_hash_diff`` 와 같다). ``--no-relative`` 는 git 2.28 부터라 옛 git 에서 깨진다(S12 검토).
+    """
     extra = (f"--diff-filter={filt}",) if filt else ()
-    return _paths(_git(repo, "diff", "--name-only", "--no-renames", "--relative", *extra, "-z", *revs, "--", ctx=ctx))
+    return _rel(repo, _git(repo, "-c", "diff.relative=false", "diff", "--name-only", "--no-renames", *extra, "-z", *revs, "--",
+                           ctx=ctx))
 
 
 def worktree_changes(repo: str) -> list[str]:
@@ -194,27 +237,30 @@ def resolve(repo: str, rev: str) -> str:
     return _git(repo, "rev-parse", "--verify", f"{rev}^{{commit}}", ctx=f"rev={rev}", timeout=60).decode("ascii").strip()
 
 
-def _tracked_name(d: str, name: str) -> str:
-    """``d`` 폴더에서 ``name`` 의 추적 철자. 대소문자만 다른 추적 파일 하나가 있으면 그 이름(Windows · macOS 에서 설정 철자와
-    추적 철자가 다를 수 있다 — S4 재검토), 아니면 ``name`` 그대로."""
+def _tracked_name(d: str, name: str, rev: str) -> str:
+    """``d`` 폴더에서 ``name`` 의 ``rev`` 판 추적 철자. 대소문자만 다른 추적 파일 하나가 있으면 그 이름(Windows · macOS 에서 설정
+    철자와 추적 철자가 다를 수 있다 — S4 재검토), 아니면 ``name`` 그대로. 색인이 아니라 ``rev`` 의 트리에서 찾는다 — 철자를 바꾼
+    커밋의 앞 판도 읽는다(S12 넷째 반증 A-edge1). 파일(blob) 항목만 보고 ``lower`` 로 대 본다 — 폴더 항목이면 ``git show`` 가
+    트리 목록을 본문으로 내고, ``casefold`` 는 파일 시스템보다 넓다(``straße`` · ``strasse`` · 다섯째 반증 B-casefold-dir)."""
     try:
-        out = _paths(_git(d, "ls-files", "-z", "--", f":(icase,literal)./{name}", timeout=60))
+        out = _paths(_git(d, "ls-tree", "-z", rev, "--", ".", timeout=60))
     except TreeError:
         return name
-    hits = [p for p in out if "/" not in p]
+    hits = [p for head, _, p in (e.partition("\t") for e in out)
+            if head.split(" ")[1:2] == ["blob"] and "/" not in p and p.lower() == name.lower()]
     return hits[0] if len(hits) == 1 else name
 
 
-def file_at_head(path: str) -> Optional[bytes]:
-    """파일이 든 git 저장소(저장소 밖 문서면 그 문서의 저장소)의 HEAD 판 바이트.
+def file_at_head(path: str, rev: str = "HEAD") -> Optional[bytes]:
+    """파일이 든 git 저장소(저장소 밖 문서면 그 문서의 저장소)의 ``rev``(기본 HEAD) 판 바이트.
 
-    HEAD 에 그 경로가 없으면(새 파일 · 추적 안 함 · 커밋 없음) None 이다. 파일이 든 폴더가 git 작업 트리가 아니면 TreeError.
+    ``rev`` 에 그 경로가 없으면(새 파일 · 추적 안 함 · 커밋 없음) None 이다. 파일이 든 폴더가 git 작업 트리가 아니면 TreeError.
     """
     d, name = os.path.split(os.path.abspath(path))
     _git(d, "rev-parse", "--is-inside-work-tree", ctx=f"git 밖 문서: {path}", timeout=60)
-    for n in dict.fromkeys((name, _tracked_name(d, name))):
+    for n in dict.fromkeys((name, _tracked_name(d, name, rev))):
         try:
-            r = subprocess.run(["git", "-C", d, "show", f"HEAD:./{n}"], capture_output=True, timeout=60)
+            r = subprocess.run(["git", "-C", d, "show", f"{rev}:./{n}"], capture_output=True, timeout=60)
         except (OSError, subprocess.TimeoutExpired) as e:
             raise TreeError(f"git 을 부르지 못했다: {e}") from None
         if r.returncode == 0:

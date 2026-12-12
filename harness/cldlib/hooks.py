@@ -31,7 +31,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from typing import Optional
+from typing import Literal, Optional
 
 from . import config as cfgmod
 from . import status as statusmod
@@ -71,10 +71,10 @@ SHELL_WORDS = BASH_LIKE | STRING_RUNNERS | {"pwsh", "powershell", "cmd", "invoke
 # 셸 낱말이 부르는 셸의 종류. "bash" 는 \ 가 이스케이프다. "ps"(PowerShell · cmd)는 \ 가 글자다. ""(모름)는 둘 다로 본다
 SHELL_KIND = {**{s: "bash" for s in BASH_LIKE | STRING_RUNNERS | {"eval"}},
               "pwsh": "ps", "powershell": "ps", "invoke-expression": "ps", "iex": "ps", "cmd": "ps", "npx": ""}
-# T-05: 머리 자리에서 건너뛰는 앞말 — 셸 낱말(bash 의 if · then · do · !)과 감싸는 명령(인자로 명령을 돌린다).
-# . · return · throw · exit 는 PowerShell(점 원천 호출 · 값을 내는 문), call 은 cmd, coproc 는 bash 다(S10). PowerShell · cmd 로
-# 읽을 때는 대소문자를 가리지 않는다. bash 로 읽을 때는 대소문자를 가린다(S10 셋째 반증 — heredoc 본문의 «If git tag fails» 를
-# bash 가 돌리지 않는데 거부했다)
+# T-05: 머리 자리에서 건너뛰는 앞말 — 셸 키워드(bash 의 if · then · do · !)와 감싸는 명령(인자로 명령을 돌린다).
+# . · return · throw · exit 는 PowerShell(점 원천 호출 · 값을 내는 문), call 은 cmd, coproc 는 bash 다(S10). 셸 키워드는
+# PowerShell · cmd 로 읽을 때 대소문자를 가리지 않고, bash 로 읽을 때와 줄마다 판에서는 가린다(S10 셋째 반증 — heredoc 본문의
+# «If git tag fails» 를 bash 가 돌리지 않는데 거부했다). 감싸는 명령은 실행 파일 이름이라 늘 접는다(_exe · S12)
 KEYWORDS = {"if", "then", "do", "else", "elif", "while", "until", "!", ".", "return", "throw", "call", "exit", "coproc"}
 # noglob · nocorrect · repeat 는 zsh 의 앞말이다(macOS 의 Bash 도구는 $SHELL 이 zsh 면 zsh 로 돈다 · S10). zsh 의 «-» 는 넣지
 # 않는다 — 마크다운 글머리(«- git tag … 는 사용자가 단다»)와 가를 수 없다(S10 셋째 반증 · README «보지 않는 것»).
@@ -82,13 +82,11 @@ KEYWORDS = {"if", "then", "do", "else", "elif", "while", "until", "!", ".", "ret
 WRAPPERS = {"sudo", "doas", "env", "command", "exec", "time", "nohup", "timeout", "xargs", "nice", "ionice", "stdbuf", "builtin",
             "noglob", "nocorrect", "repeat", "winpty", "wsl", "setsid", "start", "strace", "caffeinate", "chronic", "unbuffer",
             "torsocks", "proxychains", "proxychains4", "systemd-run", "uv", "conda", "busybox", "start-process", "saps"}
-# 여러 줄 명령을 줄마다 다시 볼 때(_reason_in 의 strict)는 0.4.0 의 앞말 · 감싸는 명령 · 셸 낱말만 본다. 줄마다 판은 주석 속 따옴표가
-# 짝을 이뤄 줄을 묶는 꼴을 보려는 것이다. 새 앞말까지 보면 heredoc · here-string · 여러 줄 따옴표 인자 안의 글(커밋 메시지 초안의
-# «- git push …» · «Then git push …»)을 명령으로 읽어 거부한다(S10 셋째 반증)
-LINE_KEYWORDS = {"if", "then", "do", "else", "elif", "while", "until", "!"}
-LINE_WRAPPERS = {"sudo", "doas", "env", "command", "exec", "time", "nohup", "timeout", "xargs", "nice", "ionice", "stdbuf",
-                 "builtin"}
-LINE_SHELL_WORDS = {"bash", "sh", "pwsh", "powershell", "cmd", "invoke-expression", "iex"}
+# 여러 줄 명령을 줄마다 다시 볼 때(_reason_in 의 strict)도 위 앞말 · 감싸는 명령 · 셸 낱말을 모두 본다(T-55 사실 1 · S12). 줄마다 판은
+# 주석 속 따옴표가 짝을 이뤄 줄을 묶는 꼴을 보려는 것이다. 다만 줄마다 판은 PowerShell 로 읽어도 위 KEYWORDS 의 대소문자를 접지
+# 않고(«Then git push …» · «If git tag …» 같은 글 줄) 위치 인자 후보 상한을 거부로 보지 않는다(파이썬 글 «… 'watch', h.get('watch') …»).
+# 감싸는 명령 · 셸 낱말은 실행 파일 이름이라 늘 대소문자를 접는다(_exe) — «Start git push …» 글 줄은 거부한다(S12 검토 · README).
+# S10 이 0.4.0 낱말로 줄였던 까닭(heredoc · here-string 글의 오거부)은 KEYWORDS 접기와 «-» 글머리였다
 CMD_GLUED_RE = re.compile(r"(?i)((?:.*\\)?cmd(?:\.exe)?)(/.+)", re.S)   # cmd 는 이름 뒤 / 에서 스위치를 읽는다(cmd/c git push)
 # 어디에 있든 다음 토큰이 명령 머리다(PowerShell 대입 · 복합 대입 · find -exec)
 AFTER_ANY = {"=", "+=", "-=", "*=", "/=", "%=", "??=", "-exec", "-execdir", "-ok", "-okdir"}
@@ -112,6 +110,26 @@ PS_DQ = "\x02"               # PowerShell 의 `" (글자 따옴표) 자리표시
 PS_SQ = "\x03"               # PowerShell 의 `' (글자 작은따옴표) 자리표시 — PS_DQ 와 같다(S10 셋째 반증)
 # PowerShell 은 굽은 따옴표를 곧은 따옴표와 같게 읽는다(‘ ’ ‚ ‛ 는 ' · “ ” „ 는 "). 한 글자를 한 글자로 바꿔 자리가 그대로다
 PS_CURLY = str.maketrans({"‘": "'", "’": "'", "‚": "'", "‛": "'", "“": '"', "”": '"', "„": '"'})
+# shlex 가 따옴표를 닫지 못할 때(줄 안 주석의 don't)의 폴백 토큰 — 짝이 맞는 따옴표는 한 토큰으로 둔다(공백 있는 경로 ·
+# T-55 사실 5 · 6). 짝 안에 구분자(; & | 줄바꿈)나 «공백 뒤 #»(주석 머리)가 있거나 짝이 없는 따옴표는 글자 하나다(0.4.0 처럼
+# 공백으로 자른다). 짝 안의 공백은 빈칸 · 탭 · \r 뿐이다(\s 의 다른 공백 — \xa0 · 　 · \v · \f — 도 짝을 끊는다).
+# 주석 머리를 넘는 짝은 러너 인자의 닫는 따옴표와 주석의 don't 를 이어 «push # dont» 한 토큰을 만들었다
+# (bash -c 'cd x && git push' # don't · S12 재검토). 대신 « #» 이 든 값(A=' #')은 짝을 잃고, 그 닫는 따옴표가 뒤 따옴표와
+# 어긋난 짝을 지어 git 을 한 토큰에 숨긴다 — 그래서 _reason_in 이 짝 멈춤 자르기(_fallback_split)와 공백 자르기도 함께
+# 본다(FallbackCut · S12 반증 guard-A1 · guard2-F1). 열쇠는 \ 가 이스케이프인가
+FALLBACK_TOKEN_RE = {True: re.compile(r"""(?:\\[^ \t\r]|"(?:\\[^\n;&|]|[^"\\\n;&|\s]|[ \t\r](?!#))*"|'(?:[^'\n;&|\s]|[ \t\r](?!#))*'|[^ \t\r])+""", re.S),
+                     False: re.compile(r"""(?:"(?:[^"\n;&|\s]|[ \t\r](?!#))*"|'(?:[^'\n;&|\s]|[ \t\r](?!#))*'|[^ \t\r])+""", re.S)}
+# 짝 멈춤 자르기(_fallback_split)의 짝 — 구분자(; & | 줄바꿈)만 짝을 끊는다(« #» · 다른 공백은 짝 안에 둔다). 열쇠는 \ 가
+# 이스케이프인가
+FALLBACK_PAIR_RE = {True: {'"': re.compile(r'"(?:\\[^\n;&|]|[^"\\\n;&|])*"'), "'": re.compile(r"'[^'\n;&|]*'")},
+                    False: {'"': re.compile(r'"[^"\n;&|]*"'), "'": re.compile(r"'[^'\n;&|]*'")}}
+# 폴백 토큰의 따옴표 벗기기 — 짝의 바깥 따옴표만 벗기고 안쪽의 다른 따옴표는 남긴다. 셸 낱말 인자를 다시 자를 때 안쪽 짝이
+# 한 낱말로 남는다(bash -c 'git -C "a b" push' # don't · S12 재검토). 짝 없는 따옴표 글자는 지운다(0.4.0 처럼)
+FALLBACK_UNQUOTE_RE = re.compile(r"""'([^']*)'|"((?:\\.|[^"\\])*)"|['"]""")
+# 폴백 자르기 — pair: shlex 를 먼저 거치고 실패하면 짝 정규식(FALLBACK_TOKEN_RE) · stop: 짝 멈춤(_fallback_split) ·
+# plain: 빈칸 · 탭 · \r 로만 자르고 따옴표 글자를 지운다(39d9a0d 의 폴백). 짝 정규식은 치환 안에서 새로 열리는 따옴표
+# ("$(echo "it's")" · ${B:-"it's"})를 바깥 짝으로 묶어 git 을 숨긴다 — 그래서 셋을 함께 본다(S12 반증 guard2-F1)
+FallbackCut = Literal["pair", "stop", "plain"]
 CAST_RE = re.compile(r"\[[\w.]+\](?=[($@&{])")          # PowerShell 의 형 변환 앞말([void](git push))
 HEREDOC_RE = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_][\w.-]*)\1")    # bash heredoc 시작 — _spans 가 따옴표 · 주석 밖에서만 본다
 HERESTRING_END = {"'": re.compile(r"\r?\n[ \t]*'@"), '"': re.compile(r"\r?\n[ \t]*\"@")}   # PowerShell here-string 끝
@@ -222,7 +240,9 @@ def _space_groups(command: str, ps: bool, esc: str, qesc: str = "") -> str:
             out.append(c)
         elif c in opens:
             stack.append((")" if c == "(" else "}", True))
-            out.append(f" {c} ")
+            # bash 에서 git 에 붙은 ( (git("log") · 파이썬 글)은 띄우지 않는다 — 함수 정의 · 문법 오류라 셸이 git 을 돌리지
+            # 않는다. 0.4.0 처럼 한 낱말로 읽는다. 짝 ) 는 띄운다(S12 · 띄운 git (echo push) 는 그대로 막는다)
+            out.append(c if c == "(" and not ps and _git_call_before(command, i) else f" {c} ")
         elif c in ")}" and (c == ")" or ps or (stack and stack[-1][0] == "}")):
             if stack and stack[-1][0] == c:
                 spaced = stack.pop()[1]
@@ -250,6 +270,14 @@ def _array_assign_before(s: str, i: int) -> bool:
     return k < end and not s[k].isdigit() and (k == 0 or s[k - 1] in " \t\n;&|(")
 
 
+def _git_call_before(s: str, i: int) -> bool:
+    """``s[i]``(``(``) 바로 앞에 붙은 낱말이 git 인가(``git(`` · ``/usr/bin/git(`` · S12). 낱말은 공백 · bash 메타 글자에서 끊는다."""
+    k = i
+    while k > 0 and s[k - 1] not in " \t\r\n|&;()<>":
+        k -= 1
+    return k < i and _exe(s[k:i]) == "git"
+
+
 def _shlex(spaced: str, escape: bool) -> list[str]:
     """shlex 로 자른 날 토큰. 따옴표를 닫지 못하면 ValueError."""
     lex = shlex.shlex(spaced, posix=True)
@@ -261,15 +289,28 @@ def _shlex(spaced: str, escape: bool) -> list[str]:
     return list(lex)
 
 
-def _blank_substitutions(command: str, ps: bool) -> str:
+def _blank_substitutions(command: str, ps: bool, comments: bool = False) -> str:
     """바깥 치환(``$( … )`` · ``@( … )`` · ``<( … )`` · ``>( … )`` · bash 백틱)의 몸을 ``_`` 로 비운 글. 몸은 ``_substitutions`` 가
-    따로 본다. 치환 안은 따옴표 문맥이 새로 열린다(bash ``"$(printf '"')"``) — shlex 는 이것을 몰라 따옴표를 닫지 못한다."""
-    out = command
-    bodies = _spans(command, quotes=True, ps=ps)[0]
-    for body in bodies[:64]:
-        for a, b in (("$(", ")"), ("@(", ")"), ("<(", ")"), (">(", ")"), *((("`", "`"),) if not ps else ())):
-            out = out.replace(a + body + b, a + "_" + b)
-    return out
+    따로 본다. 치환 안은 따옴표 문맥이 새로 열린다(bash ``"$(printf '"')"``) — shlex 는 이것을 몰라 따옴표를 닫지 못한다.
+    몸은 ``_spans`` 가 낸 자리로 비운다. 글로 맞춰 바꾸면(``str.replace``) 짧은 몸을 품은 긴 몸이 홀 따옴표째 남거나(S12 셋째
+    반증 guard3-A1), 작은따옴표 글 속 같은 글자를 비우거나(넷째 반증 P1ov), 몸 64 개 상한 뒤가 남는다(T-55 ⑩). 비운 글의
+    shlex 가 성공해 폴백이 돌지 않으면 주석 속 아포스트로피가 줄을 건너 짝을 짓는다 — 줄마다 판도 비운 판을 보는 까닭이다
+    (``_reason_in`` · 넷째 반증 guard4-A1 · 사용자 결정 2026-12-12). ``comments`` 가 참이면 낱말 머리 ``#`` 주석과
+    ``<# … #>``(PowerShell)도 지운다. 주석 속 치환 사본 · 아포스트로피가 비운 글의 짝을 어긋내 폴백으로 보내면, 폴백이 줄을 건너
+    여러 줄 따옴표 값을 이어 git 과 하위 명령을 가른다(다섯째 반증 guard5-A1). 비운 판(``_cut`` · ``_fallback_text`` 의
+    ``blank``)만 지운다 — 비우지 않은 판은 원래 글과 그 폴백을 그대로 본다(사용자 결정 2026-12-12)."""
+    where: list[tuple[int, int]] = []
+    notes: list[tuple[int, int]] = []
+    _spans(command, quotes=True, ps=ps, where=where, notes=notes)
+    out: list[str] = []
+    last = 0
+    for a, b, rep in sorted([(a, b, "_") for a, b in where] + [(a, b, "") for a, b in (notes if comments else [])]):
+        if a < last:                      # 바깥 몸만 담으므로 겹치지 않는다 — 겹치면 앞 것을 둔다
+            continue
+        out += [command[last:a], rep]
+        last = b
+    out.append(command[last:])
+    return "".join(out)
 
 
 def _ps_quotes(command: str) -> str:
@@ -281,6 +322,7 @@ def _ps_quotes(command: str) -> str:
         return command
     out: list[str] = []
     quote = ""
+    subs: list[int] = []      # 큰따옴표 안 $( 마다 그 안에서 연 괄호 수 — 치환 안은 따옴표 문맥이 새로 열린다(T-55 사실 4)
     i, n = 0, len(command)
     while i < n:
         c = command[i]
@@ -291,6 +333,20 @@ def _ps_quotes(command: str) -> str:
             out += [c, PS_DQ if d == '"' else PS_SQ if d == "'" else d]
             i += 2
             continue
+        elif quote == '"' and command.startswith("$(", i):
+            subs.append(0)
+            quote = ""
+            out.append("$(")
+            i += 2
+            continue
+        elif not quote and subs and c in "()":
+            if c == "(":
+                subs[-1] += 1
+            elif subs[-1]:
+                subs[-1] -= 1
+            else:
+                subs.pop()
+                quote = '"'
         elif c in "'\"":
             quote = "" if quote == c else (quote or c)
         out.append(c)
@@ -379,9 +435,53 @@ def _mark(t: str, mk: str) -> str:
     return LITERAL + t if k and any(ch != "B" for ch in mk[:k]) else t
 
 
+def _fallback_split(text: str, qesc: bool) -> list[str]:
+    """짝 멈춤 자르기 — 왼쪽부터 따옴표 짝(``FALLBACK_PAIR_RE``)을 짓다가 짝을 짓지 못한 따옴표가 나오면 그 뒤로는 짝을 짓지 않고
+    빈칸 · 탭 · \\r 로만 자른다(0.4.0 처럼). 짝이 한 번 어긋나면 뒤의 짝이 모두 어긋나기 때문이다(S12 반증 guard-A1 —
+    ``env A=' #' git push 'origin' # don't``). 대신 짝이 깨진 뒤의 공백 경로(윗줄 주석의 ``it's`` 뒤 ``& 'C:\\Program Files\\…\\git.exe'``)
+    는 못 읽는다. 그래서 부르는 쪽이 ``FALLBACK_TOKEN_RE`` 판과 함께 본다.
+
+    Args:
+        text: 띄운 명령 글.
+        qesc: 참이면 ``\\`` 가 뒤 글자 하나를 이스케이프한다.
+
+    Returns:
+        따옴표 글자를 남긴 토큰(벗기기는 부르는 쪽이 한다).
+    """
+    pairs = FALLBACK_PAIR_RE[qesc]
+    toks: list[str] = []
+    cur: list[str] = []
+    i, n, broken = 0, len(text), False
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r":
+            if cur:
+                toks.append("".join(cur))
+                cur = []
+            i += 1
+            continue
+        if qesc and ch == "\\" and i + 1 < n and text[i + 1] not in " \t\r":
+            cur.append(text[i:i + 2])
+            i += 2
+            continue
+        if ch in "'\"" and not broken:
+            m = pairs[ch].match(text, i)
+            if m:
+                cur.append(m.group())
+                i = m.end()
+                continue
+            broken = True
+        cur.append(ch)
+        i += 1
+    if cur:
+        toks.append("".join(cur))
+    return toks
+
+
 def _tokenize(command: str, escape: bool = True, ps: bool = False, quoted: bool = True, blank: bool = False,
-              strict: bool = False) -> tuple[list[str], list[int], list[str], list[str]]:
-    """명령을 토큰으로 자른다. (토큰, 토큰마다 그것이 나온 날 토큰 번호, 날 토큰, 날 토큰의 따옴표 밖 글자)를 돌려준다.
+              strict: bool = False) -> tuple[list[str], list[int], list[str], list[str], bool]:
+    """명령을 토큰으로 자른다. (토큰, 토큰마다 그것이 나온 날 토큰 번호, 날 토큰, 날 토큰의 따옴표 밖 글자, 폴백으로 잘랐는가)를
+    돌려준다.
 
     날 토큰은 shlex 가 자른 그대로다(셸 낱말의 인자를 모을 때 쓴다). 구분자(&& · ; · | · 줄바꿈 · 홀 ``&``)는 따로 떼어
     토큰으로 둔다(``SPACE_RE``). 맨 괄호도 띄운다(``_space_groups``). 토큰 앞의 ``(`` · ``$(`` · ``@(`` · ``<(`` · ``&`` · ``{`` 와
@@ -394,8 +494,11 @@ def _tokenize(command: str, escape: bool = True, ps: bool = False, quoted: bool 
     (``PS_EQ_RE`` · ``set`` 의 인자는 가르지 않는다 — ``cmd /c "set X=git push"``). 빈 인자(``''``)는 닫는 괄호가 붙어도(``'')``)
     빈 토큰으로 남긴다(``EMPTY_CLOSE_RE``). 따옴표 안의 줄바꿈은 인자 글자로 남는다. shlex 가 따옴표를 닫지 못하면 공백으로 자르고
     따옴표 글자를 지운다(S10 재검토 — ``Write-Host "a`"b"; & "…\\git.exe" push`` 의 ``"…\\git.exe"`` 가 git 으로 읽히게).
-    ``strict``(줄마다 판)면 0.4.0 처럼 따옴표 글자를 남긴다 — 여러 줄 따옴표 인자의 한 줄(``$x = 'git push``)을 명령으로 읽지 않게
-    (S10 셋째 반증). PowerShell 따옴표는 ``_ps_quotes`` 로 먼저 바꾼다.
+    ``strict``(줄마다 판)면 짝이 맞지 않는 따옴표가 든 토큰만 따옴표 글자를 남긴다 — 여러 줄 따옴표 인자의 한 줄(``$x = 'git push``)을
+    명령으로 읽지 않게(S10 셋째 반증). 짝이 맞는 토큰(``'git push'``)은 바깥 따옴표를 벗긴다. 남기면 셸 낱말 인자가 따옴표째
+    넘어가 ``bash -c 'git push' # don't`` 를 놓친다(S12 검토). 안쪽의 다른 따옴표는 남긴다(``FALLBACK_UNQUOTE_RE`` ·
+    ``bash -c 'git -C "a b" push' # don't`` · S12 재검토). PowerShell 따옴표는 ``_ps_quotes`` 로 먼저 바꾼다. 폴백으로 잘랐으면
+    다섯째 값이 참이다. ``_reason_in`` 은 이 함수 대신 ``_cut`` · ``_shape`` 를 불러 다른 폴백 자르기(``_fallback_raw``)도 본다.
 
     Args:
         command: 명령 글.
@@ -404,19 +507,32 @@ def _tokenize(command: str, escape: bool = True, ps: bool = False, quoted: bool 
         quoted: 거짓이면 가림표를 쓰지 않는다 — 따옴표 안 괄호도 떼고 연산자 꼴을 표식 없이 둔다(셸을 모를 때의 옛 판).
         blank: 참이면 치환 몸을 비운 글(``_blank_substitutions``)부터 자른다. 치환 안은 따옴표 문맥이 새로 열린다(bash
             ``"$(printf '"')"``). shlex 는 이것을 몰라 바깥 따옴표를 어긋나게 잇는다 — 짝이 우연히 맞아도 그렇다(S10 셋째 반증).
-            그래서 부르는 쪽이 원래 글의 판과 함께 본다.
-        strict: 참이면 shlex 가 실패할 때 따옴표 글자를 지우지 않는다(줄마다 판).
+            그래서 부르는 쪽이 원래 글의 판과 함께 본다. 폴백도 비운 글을 자른다(S12 반증 guard2-F1).
+        strict: 참이면 shlex 가 실패할 때 짝이 맞지 않는 따옴표가 든 토큰의 따옴표 글자를 지우지 않는다(줄마다 판).
+    """
+    raw, masks, rest = _cut(command, escape, ps, quoted, blank, strict)
+    return (*_shape(raw, masks, ps), rest is not None)
+
+
+def _cut(command: str, escape: bool, ps: bool, quoted: bool, blank: bool,
+         strict: bool) -> tuple[list[str], list[str], Optional[str]]:
+    """``_tokenize`` 의 앞 단계 — (날 토큰, 날 토큰마다 가림표, 폴백이 자른 띄운 글)을 돌려준다. shlex 가 잘랐으면 셋째 값은
+    ``None`` 이다. 인자는 ``_tokenize`` 와 같다.
+
+    ``_reason_in`` 이 폴백의 다른 자르기를 같은 띄운 글로 자르고, 다듬기(``_shape``) 전에 날 토큰으로 대 보려고 뗐다. 띄우기와
+    다듬기가 판정 시간의 대부분이다(S12 반증 guard2-F3 — 96,000자 here-string 13 s).
     """
     if ps:                                # PowerShell 의 굽은 따옴표 · `" · `' (S10 재검토 · 셋째 반증)
         command = _ps_quotes(command)
     esc, qesc = ("`" if ps else ("\\" if escape else "")), ("\\" if escape else "")
-    pre = SPACE_RE.sub(r" \1 ", EMPTY_CLOSE_RE.sub(r"\1 ", command))
     raw: list[str] = []
     masks: list[str] = []
-    texts = (True,) if blank else ((False,) if strict else (False, True))
-    for second in texts:                  # 둘째 판: 치환 몸을 비운 글 — 치환 안의 따옴표가 바깥 따옴표를 어긋낸다(S10 재검토)
-        text = _blank_substitutions(command, ps) if second else command
-        if second and text == command and not blank:
+    rest: Optional[str] = None
+    for second in (True,) if blank else ((False,) if strict else (False, True)):                  # 둘째 판: 치환 몸을 비운 글 — 치환 안의 따옴표가 바깥 따옴표를 어긋낸다(S10 재검토)
+        text = _blank_substitutions(command, ps, blank) if second else command
+        if second and text == command:
+            if blank:                     # 비울 몸 · 지울 주석이 없다 — 비우지 않은 판이 같은 글 · 같은 폴백을 본다(S12 다섯째 반증 E1)
+                return [], [], None
             continue
         spaced = _space_groups(SPACE_RE.sub(r" \1 ", EMPTY_CLOSE_RE.sub(r"\1 ", text)), ps, esc, qesc)
         try:
@@ -427,13 +543,50 @@ def _tokenize(command: str, escape: bool = True, ps: bool = False, quoted: bool 
         masks = lexed[1] if lexed is not None and lexed[0] == raw else ["B" * len(t) for t in raw]
         break
     else:                                 # 따옴표를 모르는 띄우기로 다시 잘라 따옴표 글자를 지운다(0.4.0 처럼 괄호를 띄운다)
-        spaced = _space_groups(pre, ps, esc, "")
-        raw = [s for s in (t if strict else re.sub(r"['\"]", "", t) for t in re.split(r"[ \t\r]+", spaced)) if s]
+        rest = _fallback_text(command, ps, esc, blank)
+        raw = _fallback_raw(rest, escape, strict, "pair")
         masks = ["B" * len(t) for t in raw]
     if PS_DQ in command or PS_SQ in command:
         raw = [t.replace(PS_DQ, '"').replace(PS_SQ, "'") for t in raw]
     if not quoted:
         masks = ["B" * len(t) for t in raw]
+    return raw, masks, rest
+
+
+def _fallback_text(command: str, ps: bool, esc: str, blank: bool) -> str:
+    """폴백이 자를 띄운 글 — 구분자와 맨 괄호를 따옴표를 모르고 띄운다(0.4.0 처럼). ``blank`` 면 치환 몸을 비운 글을 띄운다.
+    원래 글은 치환 안에서 새로 열리는 따옴표가 바깥 짝을 어긋낸다(S12 반증 guard2-F1). ``command`` 는 ``_ps_quotes`` 를 거친
+    글이다(``ps`` 일 때)."""
+    text = _blank_substitutions(command, ps, True) if blank else command
+    return _space_groups(SPACE_RE.sub(r" \1 ", EMPTY_CLOSE_RE.sub(r"\1 ", text)), ps, esc, "")
+
+
+def _fallback_raw(spaced: str, escape: bool, strict: bool, cut: FallbackCut) -> list[str]:
+    """폴백 자르기 하나(``FallbackCut``)로 띄운 글(``_fallback_text``)을 날 토큰으로 자른다.
+
+    Args:
+        spaced: 띄운 글.
+        escape: 참이면 ``\\`` 가 따옴표 짝 안팎에서 뒤 글자를 가린다(``pair`` · ``stop``).
+        strict: 참이면 짝이 맞지 않는 따옴표가 든 토큰의 따옴표 글자를 지우지 않는다(줄마다 판 · ``plain`` 은 모든 토큰).
+
+    Returns:
+        날 토큰. PowerShell 자리표시(``PS_DQ`` · ``PS_SQ``)는 따옴표 글자로 되돌린다.
+    """
+    if cut == "plain":                    # 39d9a0d 의 폴백 — 빈칸 · 탭 · \r 로만 자르고 따옴표 글자를 지운다
+        raw = [s for s in (t if strict else re.sub(r"['\"]", "", t) for t in re.split(r"[ \t\r]+", spaced)) if s]
+    else:
+        parts = _fallback_split(spaced, escape) if cut == "stop" else FALLBACK_TOKEN_RE[escape].findall(spaced)
+        raw = [s for s in (t if strict and (t.count("'") % 2 or t.count('"') % 2)
+                           else FALLBACK_UNQUOTE_RE.sub(lambda m: m.group(1) or m.group(2) or "", t)
+                           for t in parts) if s]
+    if PS_DQ in spaced or PS_SQ in spaced:
+        raw = [t.replace(PS_DQ, '"').replace(PS_SQ, "'") for t in raw]
+    return raw
+
+
+def _shape(raw: list[str], masks: list[str], ps: bool) -> tuple[list[str], list[int], list[str], list[str]]:
+    """``_tokenize`` 의 뒤 단계 — 날 토큰을 다듬어 (토큰, 토큰마다 그것이 나온 날 토큰 번호, 날 토큰, 날 토큰의 따옴표 밖
+    글자)를 돌려준다. 인자는 ``_cut`` 의 결과와 ``_tokenize`` 의 ``ps`` 다."""
     out: list[str] = []
     origin: list[int] = []
     for r, t in enumerate(raw):
@@ -482,11 +635,11 @@ def _tokens(command: str, escape: bool = True, ps: bool = False) -> list[str]:
 
 
 def _exe(token: str) -> str:
-    """토큰의 실행 파일 이름(소문자 · ``.exe`` 를 뗀다). ``/`` 와 ``\\`` 를 모두 경로 구분자로 본다.
+    """토큰의 실행 파일 이름(소문자 · ``.exe`` · ``.cmd`` · ``.bat`` 를 뗀다). ``/`` 와 ``\\`` 를 모두 경로 구분자로 본다.
     앞의 ``=`` 는 뗀다(zsh 의 ``=git`` 은 git 의 경로로 펼쳐진다 · S10). 앞의 ``.`` 도 뗀다(PowerShell 의 붙여 쓴 점 원천
     ``.'git' push`` 를 shlex 가 ``.git`` 으로 잇는다 · S10). 앞의 ``@`` 도 뗀다(cmd 의 메아리 끄기 ``@git push`` · S10 재검토)."""
     base = re.split(r"[\\/]", token.lstrip("=.@") or token)[-1].lower()
-    return base[:-4] if base.endswith(".exe") else base
+    return base[:-4] if base.endswith((".exe", ".cmd", ".bat")) else base   # npx.cmd · npm.cmd(T-55 사실 7)
 
 
 def _ps_flag(a: str) -> str:
@@ -538,7 +691,7 @@ def _inner_commands(shell: str, args: list[str]) -> tuple[list[str], bool]:
                 out = _join(([m.group(2)] if m else []) + args[1:])
         starts = [j for j, a in enumerate(args) if not (len(a) > 1 and a[0] == "-")]
         return (out or _join(args)) + [c for j in starts[:PS_MAX_CANDIDATES] if j for c in _join(args[j:])], \
-            len(starts) > PS_MAX_CANDIDATES
+            _lead_starts(args, starts, "-") > PS_MAX_CANDIDATES
     if shell in STRING_RUNNERS:
         out = []
         starts = []
@@ -550,7 +703,10 @@ def _inner_commands(shell: str, args: list[str]) -> tuple[list[str], bool]:
                 out.append(glued.group(1))
             elif not (len(a) > 1 and a[0] in "-+"):
                 starts.append(j)
-        return out + [c for j in starts[:PS_MAX_CANDIDATES] for c in [args[j], *_join(args[j:])]], len(starts) > PS_MAX_CANDIDATES
+                if j and re.fullmatch(r"-[A-Za-z]*c|--(?:command|call|session-command)", args[j - 1], re.I):
+                    out.append(a)          # -c 값은 후보 상한 밖에서도 본다(S12)
+        return out + [c for j in starts[:PS_MAX_CANDIDATES] for c in [args[j], *_join(args[j:])]], \
+            _lead_starts(args, starts, "-+") > PS_MAX_CANDIDATES
     if shell == "eval":
         return _join(args[1:] if args[:1] == ["--"] else args), False
     extra: list[str] = []                 # fish 의 --command · --init-command · -C 값(S10 셋째 반증 · 다른 셸에는 글자 인자다)
@@ -592,6 +748,16 @@ def _inner_commands(shell: str, args: list[str]) -> tuple[list[str], bool]:
         if m:
             return _join(([a[m.end():]] if len(a) > m.end() else []) + args[j + 1:], quoted=True), False
     return extra, False
+
+
+def _lead_starts(args: list[str], starts: list[int], flags: str) -> int:
+    """명령 시작이 될 수 있는 위치 인자 수(S12). 첫 위치 인자부터 세고, 앞 인자가 옵션 꼴(``flags`` 로 시작 · 값을 받을 수
+    있다)인 동안 다음 위치 인자로 넘어간다. 앞이 위치 인자면 그 인자에서 멈춘다 — 명령은 늦어도 거기서 시작한다
+    (pwsh 의 0.4.0 규칙과 같다). 파이썬 글 «script = script + […]» 는 1 이다."""
+    for k, j in enumerate(starts):
+        if not j or not (len(args[j - 1]) > 1 and args[j - 1][0] in flags):
+            return k + 1
+    return len(starts)
 
 
 def _ps_braced_end(text: str, i: int) -> int:
@@ -662,7 +828,8 @@ def _strip_ps_comments(command: str, aware: bool) -> str:
 
 
 def _spans(text: str, quotes: bool = True, ps: bool = False, ticks: bool = True,
-           comments: bool = True) -> tuple[list[str], bool]:
+           comments: bool = True, where: Optional[list[tuple[int, int]]] = None,
+           notes: Optional[list[tuple[int, int]]] = None) -> tuple[list[str], bool]:
     """바깥쪽 치환의 안 글과, 끝에서 따옴표 · 괄호가 맞았는가.
 
     치환은 ``$( … )`` · ``@( … )`` · ``<( … )`` · ``>( … )`` 와 bash 의 백틱이다(``ticks`` 가 거짓이면 백틱은 보지 않는다 —
@@ -679,7 +846,10 @@ def _spans(text: str, quotes: bool = True, ps: bool = False, ticks: bool = True,
     앞 탭을 뗀다 · 따옴표 heredoc 은 끝의 CR 도 받는다 — Git Bash 가 닫는다). bash 의 ``$'…'`` 안에서는 ``\\'`` 가 따옴표를 닫지
     않는다. 치환 안 ``case`` 의 패턴 ``)`` 는 치환을 닫지 않는다(``esac`` 까지). bash 5.3 치환 ``${ … }`` 의 ``{`` · ``}`` 는 명령
     자리(``;`` · 줄바꿈 · ``&`` 뒤)에서만 묶음을 열고 닫는다(``${ echo }; git push; }``). PowerShell 은 굽은 따옴표를 곧은
-    따옴표로 읽는다(``PS_CURLY``).
+    따옴표로 읽는다(``PS_CURLY``). ``where`` 를 주면 바깥 치환 몸의 자리(``text`` 기준 시작 · 끝)를 더한다 — ``$( … )`` ·
+    ``@( … )`` · ``<( … )`` · ``>( … )`` · 백틱 · heredoc 과 ``@" … "@`` 안의 치환이다. bash 5.3 ``${ … }`` 와 닫지 못한 ``case``
+    몸은 더하지 않는다(``_blank_substitutions`` 가 비우지 않는다 · S12 넷째 반증). ``notes`` 를 주면 건너뛴 주석의 자리(낱말 머리
+    ``#`` 부터 줄 끝 앞까지 · ``<#`` 부터 ``#>`` 뒤까지)를 더한다(S12 다섯째 반증 guard5-A1).
     """
     if ps:
         text = text.translate(PS_CURLY)
@@ -708,7 +878,10 @@ def _spans(text: str, quotes: bool = True, ps: bool = False, ticks: bool = True,
                         break
                     i = n if j < 0 else j + 1
                 if not quoted:
-                    out.extend(_spans(text[start:] if body is None else body, quotes=False, ps=ps)[0])
+                    inner: Optional[list[tuple[int, int]]] = None if where is None else []
+                    out.extend(_spans(text[start:] if body is None else body, quotes=False, ps=ps, where=inner)[0])
+                    if where is not None:
+                        where.extend((a + start, b + start) for a, b in inner)
             pending = []
             continue
         if top == "'":
@@ -731,10 +904,14 @@ def _spans(text: str, quotes: bool = True, ps: bool = False, ticks: bool = True,
         if quotes and not top:
             if comments and c == "#" and (i == 0 or (text[i - 1] in word_end and i != escaped)):
                 j = text.find("\n", i)
+                if notes is not None:
+                    notes.append((i, n if j < 0 else j))
                 i = n if j < 0 else j
                 continue
             if ps and c == "<" and nxt == "#" and (i == 0 or text[i - 1] in PS_COMMENT_AFTER):
                 j = text.find("#>", i + 2)
+                if notes is not None:
+                    notes.append((i, n if j < 0 else j + 2))
                 i = n if j < 0 else j + 2
                 continue
             if not ps and c == "<" and nxt == "<" and text[i + 2:i + 3] != "<" and (i == 0 or text[i - 1] != "<"):
@@ -746,7 +923,10 @@ def _spans(text: str, quotes: bool = True, ps: bool = False, ticks: bool = True,
             if ps and c == "@" and nxt in "'\"" and text[i + 2:i + 3] in ("\n", "\r"):
                 m = HERESTRING_END[nxt].search(text, i + 2)
                 if nxt == '"':
-                    out.extend(_spans(text[i + 2:m.start() if m else n], quotes=False, ps=True)[0])
+                    inner = None if where is None else []
+                    out.extend(_spans(text[i + 2:m.start() if m else n], quotes=False, ps=True, where=inner)[0])
+                    if where is not None:
+                        where.extend((a + i + 2, b + i + 2) for a, b in inner)
                 i = m.end() if m else n
                 continue
         # 작은따옴표는 바깥 문맥(${ · $[ 칸을 건너뛴 위)이 큰따옴표가 아닐 때만 연다(S10 재검토 — "${'}" 가 뒤 "$(git push)" 를 숨겼다).
@@ -804,11 +984,15 @@ def _spans(text: str, quotes: bool = True, ps: bool = False, ticks: bool = True,
                 body = text[start:i]
                 # $(( … )) 산술의 안은 명령이 아니라 # 가 주석이 아니다 — 안쪽 치환을 주석으로 숨기지 않게 지운다(S10)
                 out.append(body.replace("#", " ") if body.startswith("(") else body)
+                if where is not None:
+                    where.append((start, i))
         elif c == "`" and not ps and ticks:   # bash 는 큰따옴표 안의 백틱도 펼친다
             if top == "`":
                 _, start = stack.pop()
                 if not any(k in ("(", "`", "f") for k, _ in stack):
                     out.append(text[start:i])
+                    if where is not None:
+                        where.append((start, i))
             else:
                 stack.append(("`", i + 1))
         i += 1
@@ -936,7 +1120,7 @@ def git_write_reason(command: str, depth: int = 0, shell: str = "", _walk: Optio
     못하므로 거부 사유를 낸다(T-20 · S10 셋째 반증).
     S10 셋째 반증: 원래 글을 먼저 보고, 치환을 작은 것부터 본 뒤, 나머지 판과 줄을 본다 — 판이 많은 긴 명령에서도 짧은
     ``"$(git push)"`` 를 먼저 찾는다. 줄마다 판은 줄 이음 판에서만
-    내고 0.4.0 의 앞말로 본다(``_reason_in`` 의 strict).
+    내고 셸 키워드 앞말의 대소문자를 접지 않고 본다(``_reason_in`` 의 strict · T-55 사실 1 · 감싸는 명령 · 셸 낱말은 접는다).
 
     Args:
         command: 명령 글.
@@ -983,17 +1167,16 @@ def git_write_reason(command: str, depth: int = 0, shell: str = "", _walk: Optio
 def _heads(toks: list[str], ps: bool = True, strict: bool = False) -> set[int]:
     """앞말 뒤의 명령 머리 자리(T-05). ``_scan`` 의 옛 머리 판정(구분자 · HEAD_PREFIX 바로 뒤)에 더한다.
 
-    구분자 · ``AFTER_ANY`` 뒤에서 bash 대입(``A=B``) · 셸 낱말(``then`` · ``!``) · 리다이렉션(``2>/dev/null`` · ``> f`` —
+    구분자 · ``AFTER_ANY`` 뒤에서 bash 대입(``A=B``) · 셸 키워드(``KEYWORDS`` — ``then`` · ``!``) · 리다이렉션(``2>/dev/null`` · ``> f`` —
     T-22 ④)을 건너뛴 첫 토큰이 머리다.
     그 머리가 감싸는 명령(``timeout`` · ``xargs`` · ``sudo -u x`` …)이면 옵션 꼴을 가리지 않고, 그 뒤 같은 명령 안의
     git · 셸 낱말 토큰을 모두 머리로 본다(닫히는 쪽 — ``xargs echo git push`` 는 거부된다).
     S10 재검토: PowerShell · cmd 로 읽을 때(``ps``) 앞말은 대소문자를 가리지 않는다. ``if`` 뒤도 감싸는 명령처럼 본다 — cmd 의 조건 꼴
     (``if 1==1`` · ``if not exist x`` · ``if /i a==b``)이 여럿이다. PowerShell ``foreach ($x in <파이프라인>)`` 의 ``in`` 뒤는 머리다.
-    S10 셋째 반증: bash 로 읽을 때는 앞말의 대소문자를 가린다. ``strict``(줄마다 판)면 0.4.0 의 앞말 ·
-    감싸는 명령 · 셸 낱말만 본다(``LINE_KEYWORDS`` · ``LINE_WRAPPERS`` · ``LINE_SHELL_WORDS``).
+    S10 셋째 반증: bash 로 읽을 때는 ``KEYWORDS`` 앞말의 대소문자를 가린다. ``strict``(줄마다 판)면 PowerShell 로 읽어도
+    가린다. 감싸는 명령 · 셸 낱말은 ``_exe`` 가 늘 접는다(실행 파일 이름 · S12 검토). 낱말 집합은 줄마다 판도 같다(T-55 사실 1 · S12).
     """
-    keywords = LINE_KEYWORDS if strict else KEYWORDS
-    wrappers, words = (LINE_WRAPPERS, LINE_SHELL_WORDS) if strict else (WRAPPERS, SHELL_WORDS)
+    keywords, wrappers, words = KEYWORDS, WRAPPERS, SHELL_WORDS
     fold = ps and not strict
     out: set[int] = set()
     expect, wrap, skip = True, False, 0
@@ -1067,9 +1250,10 @@ def _reason_in(command: str, depth: int = 0, shell: str = "", walk: Optional[_Wa
 
     ``\\`` 가 있고 셸이 bash 가 아니면 PowerShell 처럼 이스케이프 없이 자른 판도 본다. bash 에서 그 판을 보면
     ``"{\\"t\\":\\"git commit\\"}"`` 같은 JSON 글의 ``\\"`` 가 따옴표를 닫아 글 속 git 을 머리로 잘못 본다(S5 검토).
-    셸이 ps 면 PowerShell 로, bash 면 bash 로, 모르면 둘 다로 자른다(``_tokenize`` 의 ``ps``). 치환이 있으면 치환 몸을 비운
-    판도 본다(``_tokenize`` 의 ``blank`` · S10 셋째 반증). ``strict`` 는 줄마다 판이다 — 0.4.0 의 앞말로 보고(``_heads``) 치환 몸을
-    비운 판은 보지 않는다. 잘라 볼 글을 ``walk.work`` 에 더하고 상한을 넘으면 거부 사유를 낸다(닫히는 쪽).
+    셸이 ps 면 PowerShell 로, bash 면 bash 로, 모르면 둘 다로 자른다(``_cut`` 의 ``ps``). 치환이 있으면 치환 몸을 비운
+    판도 본다(``_cut`` 의 ``blank`` · S10 셋째 반증). shlex 가 실패한 판은 짝 멈춤 · 공백 자르기(``_fallback_raw`` 의 ``cut``)도
+    본다(S12 반증). ``strict`` 는 줄마다 판이다 — 대소문자를 접지 않는다(``_heads``). 줄마다 판도 치환 몸을
+    비운 판을 본다(0.4.0 처럼 · S12 넷째 반증 guard4-A1 — S10 이 뺐다). 잘라 볼 글을 ``walk.work`` 에 더하고 상한을 넘으면 거부 사유를 낸다(닫히는 쪽).
     """
     walk = _Walk(len(command)) if walk is None else walk
     key = (command, shell, strict)
@@ -1078,7 +1262,7 @@ def _reason_in(command: str, depth: int = 0, shell: str = "", walk: Optional[_Wa
     modes = {"bash": (False,), "ps": (True,)}.get(shell, (False, True))
     escapes = [True, *([False] if "\\" in command and shell != "bash" else [])]
     quoteds = (True,) if shell else (True, False)      # 셸을 모르면 가림표 없는 옛 판도 본다(닫히는 쪽 · S10 재검토)
-    subst = not strict and any(o in command for o in ("$(", "@(", "<(", ">(", "`"))
+    subst = any(o in command for o in ("$(", "@(", "<(", ">(", "`"))
     walk.work += len(modes) * len(escapes) * len(quoteds) * (1 + subst) * (len(command) + WORK_PER_CALL)
     if walk.work > walk.budget:
         return f"명령(판마다 잘라 본 글이 합쳐 {walk.budget:,}자를 넘어 다 보지 못한 것)"
@@ -1087,8 +1271,28 @@ def _reason_in(command: str, depth: int = 0, shell: str = "", walk: Optional[_Wa
         for escape in escapes:
             for quoted in quoteds:
                 for blank in (False, True) if subst else (False,):
-                    reason = reason or _scan(*_tokenize(command, escape, ps, quoted, blank, strict), depth, shell, walk,
-                                             ps, strict)
+                    if reason:
+                        break
+                    raw, masks, rest = _cut(command, escape, ps, quoted, blank, strict)
+                    reason = _scan(*_shape(raw, masks, ps), depth, shell, walk, ps, strict)
+                    if reason or rest is None:
+                        continue
+                    # 폴백이면 다른 자르기도 본다 — 어긋난 짝이 git 을 한 토큰에 숨긴다(합집합 · S12 반증 guard-A1 ·
+                    # guard2-F1). 공백 자르기는 비우지 않은 판에서만 본다(${…} 는 비우지 않는다 · 몸을 다 비우면 비운 판에서
+                    # 더 잡는 것이 없었다 — guard3-A1). 앞 자르기와 같은 토큰이면 다시 보지 않는다(작업량 · guard2-F3)
+                    seen = [raw]              # 폴백의 가림표는 모두 B 다 — 날 토큰이 같으면 다듬은 토큰도 같다
+                    for cut in ("stop",) if blank else ("stop", "plain"):
+                        raw = _fallback_raw(rest, escape, strict, cut)
+                        if raw in seen:
+                            continue
+                        seen.append(raw)
+                        masks = ["B" * len(t) for t in raw]
+                        walk.work += len(command) + WORK_PER_CALL
+                        if walk.work > walk.budget:
+                            return f"명령(판마다 잘라 본 글이 합쳐 {walk.budget:,}자를 넘어 다 보지 못한 것)"
+                        reason = _scan(*_shape(raw, masks, ps), depth, shell, walk, ps, strict)
+                        if reason:
+                            break
     walk.lines[key] = reason
     return reason
 
@@ -1120,6 +1324,9 @@ def _git_options(rest: list[str], spec: "_OptSpec") -> tuple[set[str], list[str]
         if a.startswith("--"):
             name, eq, _ = a[2:].partition("=")
             hits = [x for x in spec.longs if x == name] or [x for x in spec.longs if x.startswith(name)]
+            if not hits and name.startswith("no-"):       # --no-<옵션>(줄임 포함)은 앞서 센 옵션을 끈다(나중 옵션이 이긴다 · T-55 사실 2)
+                opts.difference_update([x for x in spec.longs if x.startswith(name[3:])])
+                continue
             opts.update(hits)
             if not eq and any(x in spec.long_val for x in hits) and i < len(rest):
                 i += 1
@@ -1133,6 +1340,8 @@ def _git_options(rest: list[str], spec: "_OptSpec") -> tuple[set[str], list[str]
                     i += 1
                 break
             if ch in spec.short_opt:                         # 붙인 값만 받는다(-n5 · -tdirect)
+                if re.fullmatch(r"\s*-(?:0[xX]0*1|0*1)", a[k + 1:]):   # -n-1 은 git 의 기본값이라 목록이 아니다(T-55 사실 2 · 3)
+                    opts.discard(spec.shorts.get(ch, ch))
                 break
     return opts, pos
 
@@ -1169,7 +1378,8 @@ TAG_SPEC = _OptSpec(
                         "merged", "no-merged", "points-at"}))
 BRANCH_SPEC = _OptSpec(
     shorts={"v": "verbose", "q": "quiet", "t": "track", "u": "set-upstream-to", "r": "remotes", "a": "all", "d": "delete",
-            "D": "delete", "m": "move", "M": "move", "c": "copy", "C": "copy", "l": "list", "f": "force", "i": "ignore-case"},
+            "D": "delete-force", "m": "move", "M": "move-force", "c": "copy", "C": "copy-force", "l": "list", "f": "force",
+            "i": "ignore-case"},
     short_val="u", short_opt="t",
     longs=frozenset({"verbose", "quiet", "track", "no-track", "set-upstream-to", "unset-upstream", "color", "remotes", "contains",
                      "no-contains", "abbrev", "all", "delete", "move", "omit-empty", "copy", "list", "show-current",
@@ -1186,8 +1396,9 @@ CONFIG_SPEC = _OptSpec(
     long_val=frozenset({"file", "blob", "type", "default", "comment"}), stop=True)
 TAG_LIST = {"list", "n", "contains", "no-contains", "merged", "no-merged", "points-at", "verify"}
 BRANCH_LIST = {"list", "show-current", "contains", "no-contains", "merged", "no-merged", "points-at", "all", "remotes"}
-BRANCH_WRITE_OPTS = {"delete", "move", "copy", "set-upstream-to", "unset-upstream", "edit-description", "force", "track",
-                     "no-track", "create-reflog"}
+# -D · -M · -C 는 긴 이름이 없어 --no-delete · --no-move · --no-copy 가 끄지 않는다(git 의 OPT_BIT 둘째 비트 · S12 검토)
+BRANCH_WRITE_OPTS = {"delete", "delete-force", "move", "move-force", "copy", "copy-force", "set-upstream-to", "unset-upstream",
+                     "edit-description", "force", "track", "no-track", "create-reflog"}
 CONFIG_READ_ACT = {"get", "get-all", "get-regexp", "get-urlmatch", "list", "get-color", "get-colorbool"}
 CONFIG_WRITE_ACT = {"replace-all", "add", "unset", "unset-all", "rename-section", "remove-section", "edit"}
 
@@ -1225,10 +1436,10 @@ def _scan(toks: list[str], origin: list[int], raw: list[str], bare: list[str], d
     제곱으로 는다(S10 재검토 — 32,000자 ``env -/git … ; git push`` 가 17초로 훅 시간을 넘겨 열렸다). 그래서 하위 명령 자리는
     자리마다 한 번만 걷고(``subs``) 한 번만 판정한다(``seen``). 셸 낱말 머리가 훑는 인자는 합쳐 ``MAX_HEAD_ARGS`` 까지다.
     cmd 는 이름 뒤 ``/`` 에서 스위치를 읽는다(``cmd/c git push`` · S10 재검토). ``npm exec`` · ``npm x`` 는 npx 다(S10 셋째 반증).
-    ``ps`` · ``strict`` 는 머리 판정(``_heads``)에 넘긴다. ``strict``(줄마다 판)면 0.4.0 의 셸 낱말만 다시 본다.
+    ``ps`` · ``strict`` 는 머리 판정(``_heads``)에 넘긴다. ``strict``(줄마다 판)면 후보 상한을 넘어도 거부하지 않는다(T-55 사실 1).
     """
     heads = _heads(toks, ps, strict)
-    words = LINE_SHELL_WORDS if strict else SHELL_WORDS
+    words = SHELL_WORDS
     subs: dict[tuple[int, bool], int] = {}    # (걷기 시작 자리, 판) → 하위 명령 자리(_git_sub)
     seen: set[int] = set()                    # 이미 판정한 하위 명령 자리(사유 없음)
     budget = MAX_HEAD_ARGS
@@ -1240,7 +1451,7 @@ def _scan(toks: list[str], origin: list[int], raw: list[str], bare: list[str], d
         glued = CMD_GLUED_RE.fullmatch(t) if at_head and name not in words and "/" in t else None
         if glued:
             name = "cmd"
-        if at_head and name == "npm" and not strict and toks[i + 1:i + 2] and toks[i + 1].lower() in ("exec", "x"):
+        if at_head and name == "npm" and _npm_exec(toks, i):
             name = "npx"
         if at_head and name in words:
             args: list[str] = [glued.group(2)] if glued else []
@@ -1252,7 +1463,7 @@ def _scan(toks: list[str], origin: list[int], raw: list[str], bare: list[str], d
             if budget < 0:
                 return f"명령(셸 낱말 머리 뒤 인자가 합쳐 {MAX_HEAD_ARGS:,}개를 넘어 다 보지 못한 것)"
             inners, too_many = _inner_commands(name, args)
-            if too_many:
+            if too_many and not strict:
                 return f"명령({name} 의 위치 인자 후보가 {PS_MAX_CANDIDATES}개를 넘어 펼쳐 보지 못한 것)"
             for inner in inners:
                 reason = git_write_reason(inner, depth + 1, SHELL_KIND[name], walk) if inner else None
@@ -1267,11 +1478,29 @@ def _scan(toks: list[str], origin: list[int], raw: list[str], bare: list[str], d
                 if j in seen:
                     continue
                 seen.add(j)
-                reason = _git_reason(toks, origin, bare, j)
+                reason = _git_reason(toks, origin, bare, j, ps)
                 if reason:
                     return reason
         i += 1           # 하위 명령 자리도 다시 본다 — 감싸는 명령의 «sudo -u git git push» 에서 둘째 git 이 머리다
     return None
+
+
+def _npm_exec(toks: list[str], i: int) -> bool:
+    """``toks[i]``(npm)의 명령이 exec(줄임 ``exe`` · 별칭 ``x``)인가(T-55 사실 7). 앞 옵션(``--yes`` · ``-y``)을 건너뛴다.
+    ``=`` 없는 옵션 뒤 낱말은 그 값일 수도 명령일 수도 있어(``--prefix . exec``) 다음 낱말도 본다(닫히는 쪽)."""
+    value = False
+    for t in toks[i + 1:]:
+        if t in BREAKS:
+            return False
+        if t.startswith("-"):
+            value = "=" not in t
+            continue
+        if t.lower() in ("x", "exe", "exec"):
+            return True
+        if not value:
+            return False
+        value = False
+    return False
 
 
 def _subst_sub(t: str) -> bool:
@@ -1345,7 +1574,7 @@ def _git_rest(toks: list[str], origin: list[int], bare: list[str], j: int, neste
     return rest, False
 
 
-def _git_reason(toks: list[str], origin: list[int], bare: list[str], j: int) -> Optional[str]:
+def _git_reason(toks: list[str], origin: list[int], bare: list[str], j: int, ps: bool = True) -> Optional[str]:
     """``toks[j]`` 를 git 의 하위 명령으로 보고 쓰기면 그 사유를, 아니면 None. ``j`` 가 -1 이면 옵션 값을 다 읽지 못했다.
 
     하위 명령 뒤 인자(``_git_rest``)는 리다이렉션 대상을 날 토큰만 건너뛴 판과 괄호 짝을 맞춘 판으로 모두 본다(tag · branch ·
@@ -1359,9 +1588,10 @@ def _git_reason(toks: list[str], origin: list[int], bare: list[str], j: int) -> 
     sub = toks[j]
     if sub[-4:].lower() == ".exe":
         sub = sub[:-4]   # Git for Windows 는 하위 명령 끝 .exe 를 떼고 돈다(git commit.exe · S10 셋째 반증). 대소문자는 가리지 않는다(닫히는 쪽)
-    if _subst_sub(sub):
+    brace = any("," in g or ".." in g for g in BRACE_GROUP_RE.findall(bare[origin[j]]))
+    if _subst_sub(sub) and (ps or sub != "{" or brace):   # bash 의 펼치지 않는 { 는 글자다(파이썬 f-글 "git {x}" · S12)
         return "git <치환으로 만든 하위 명령>"   # git $(echo push) · git `echo push` · PowerShell git (echo push)(T-22 ⑤)
-    if any("," in g or ".." in g for g in BRACE_GROUP_RE.findall(bare[origin[j]])):
+    if brace:
         return "git <중괄호 펼침으로 만든 하위 명령>"   # git pu{sh,} · git {commit,-m,x}(S10)
     if sub in GIT_WRITE:
         rest = _git_rest(toks, origin, bare, j, False)[0]

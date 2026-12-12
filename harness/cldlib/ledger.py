@@ -150,6 +150,7 @@ class Since:
     same_code: bool               # 두 커밋의 코드 pathspec 내용이 같은가(squash · rebase 도 같으면 검증된 코드다)
     commits: tuple[str, ...]      # 장부 head..HEAD(자손일 때만)
     code: tuple[str, ...]         # 그 가운데 코드 pathspec 을 바꾼 커밋
+    missing: tuple[str, ...] = ()  # code_paths 가운데 HEAD · 장부 head 어디에도 추적 파일이 없는 항목(T-25 ①)
 
 
 def since(cfg: Config, row: Row) -> Since:
@@ -167,4 +168,20 @@ def since(cfg: Config, row: Row) -> Since:
     desc = tree.is_ancestor(cfg.root, lh, now)
     return Since(row=row, head=lh, now=now, descendant=desc, same_code=tree.same_content(cfg.root, lh, now, spec),
                  commits=tuple(tree.rev_list(cfg.root, lh)) if desc else (),
-                 code=tuple(tree.rev_list(cfg.root, lh, paths=spec)) if desc else ())
+                 code=tuple(tree.rev_list(cfg.root, lh, paths=spec)) if desc else (), missing=missing_paths(cfg, (now, lh)))
+
+
+def missing_paths(cfg: Config, revs: tuple[str, ...]) -> tuple[str, ...]:
+    """``code_paths`` 의 글자 항목 가운데 ``revs`` 어디에도 맞는 추적 파일이 없는 것(T-25 ①).
+
+    glob 항목(``*`` · ``?`` · ``[`` 가 든 것)은 보지 않는다. ``git ls-tree`` 는 glob 을 글자로 맞추지만 코드 커밋을 세는
+    ``git rev-list`` 는 glob 으로 읽는다 — 보면 세고 있는 항목을 «세지 않았다» 고 알린다(S12 비평 INV-2).
+    """
+    return tuple(p for p in cfg.code_paths if not any(c in p for c in "*?[")
+                 and not any(tree.tracked_any(cfg.root, r, (p,)) for r in revs))
+
+
+def missing_note(missing: tuple[str, ...]) -> str:
+    """맞는 추적 파일이 없는 code_paths 항목 알림(ship check 4 ⚠ · status · doctor 가 같은 글을 쓴다)."""
+    return (f"code_paths 의 {list(missing)} 는 추적 파일에 맞지 않는다 — 그 경로의 커밋은 코드로 세지 않았다. "
+            "[hooks] code_paths 를 고친다(대소문자도 같게)")

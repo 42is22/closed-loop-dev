@@ -21,9 +21,7 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
-from pathlib import Path
 import shutil
 import sys
 
@@ -32,21 +30,6 @@ sys.path.insert(0, os.path.join(TOOL_ROOT, "harness"))
 
 from cldlib import __version__, config, copies, initcmd  # noqa: E402
 from cldlib.copies import merge_hooks  # noqa: E402,F401 — 훅 합치기는 하네스(init --upgrade-copies)와 함께 쓴다
-
-
-def _frontmatter(text: str) -> tuple[dict, str]:
-    """SKILL.md · 에이전트 파일의 머리(간단한 key: value 만)와 본문."""
-    if not text.startswith("---\n"):
-        return {}, text
-    end = text.find("\n---\n", 4)
-    if end < 0:
-        return {}, text
-    meta: dict = {}
-    for line in text[4:end].splitlines():
-        if ":" in line and not line.startswith(" "):
-            k, v = line.split(":", 1)
-            meta[k.strip()] = v.strip().strip('"')
-    return meta, text[end + 5:]
 
 
 def _copy_tree(src: str, dst: str, force: bool, dry: bool, out: list) -> None:
@@ -95,28 +78,16 @@ def upgrade_harness_if_older(target: str, out: list, dry: bool) -> None:
 
 
 def cursor_rules(target: str, values: dict, force: bool, dry: bool, out: list, rules: list[str]) -> None:
-    """규칙 · 스킬을 Cursor .mdc 로 옮긴다(규칙은 항상 적용, 스킬은 설명으로 요청 시)."""
-    dst_dir = os.path.join(target, ".cursor", "rules")
-    items: list[tuple[str, str, str, bool]] = []
-    for f in sorted(os.listdir(os.path.join(TOOL_ROOT, "rules"))):
-        if f.endswith(".md") and f[len("cld-"):-3] in rules:
-            meta, body = _frontmatter(Path(os.path.join(TOOL_ROOT, "rules", f)).read_text(encoding="utf-8"))
-            items.append((f[:-3], meta.get("description", f"closed-loop-dev 규칙 — {f[:-3]}"), initcmd._render(body, values), True))
-    for d in sorted(os.listdir(os.path.join(TOOL_ROOT, "skills"))):
-        p = os.path.join(TOOL_ROOT, "skills", d, "SKILL.md")
-        if os.path.isfile(p):
-            meta, body = _frontmatter(Path(p).read_text(encoding="utf-8"))
-            items.append((d, meta.get("description", d), body, False))
-    for name, desc, body, always in items:
-        dst = os.path.join(dst_dir, f"{name}.mdc")
+    """규칙 · 스킬을 Cursor .mdc 로 옮긴다(변환은 ``copies.cursor_sources`` — doctor · --upgrade-copies 와 같다)."""
+    for want, rel, _rule in copies.cursor_sources(values, rules):
+        dst = os.path.join(target, rel)
         if os.path.exists(dst) and not force:
             out.append((os.path.relpath(dst, target), "건너뜀(있다)"))
             continue
-        text = f"---\ndescription: {json.dumps(desc, ensure_ascii=False)}\nglobs:\nalwaysApply: {'true' if always else 'false'}\n---\n\n{body.lstrip()}"
         if not dry:
-            os.makedirs(dst_dir, exist_ok=True)
-            with open(dst, "w", encoding="utf-8", newline="\n") as f:
-                f.write(text)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, "wb") as f:
+                f.write(want)
         out.append((os.path.relpath(dst, target), "만듦"))
 
 
@@ -205,6 +176,9 @@ def main(argv: list[str]) -> int:
         print(f"  {what:<28} {dst}")
     print("(dry-run — 아무것도 쓰지 않았다)" if a.dry_run else
           "다음: .cld/config.toml 의 [[gates]] 를 채우고 `python .cld/harness/cld.py status`. 스킬은 새 세션에서 /cld-plan 등으로 부른다.")
+    if not a.no_hooks:      # T-21 — Claude Code 는 프로젝트 설정을 세션을 연 폴더의 .claude/ 에서만 읽는다(2.1.233 확인)
+        print(f"⚠ 훅(git 가드 · 세션 시작 문맥 · 멈춤 알림)은 이 폴더({target})에서 연 세션에만 실린다. "
+              "하위 폴더에서 연 세션에는 훅이 없고, 없다는 알림도 없다(README «한계 · 주의»).")
     return 0
 
 

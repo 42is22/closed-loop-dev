@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+from typing import Optional
 
 from . import __version__, checks, copies, doctor, evidence, ledger
 from . import config as cfgmod
@@ -259,7 +260,7 @@ def cmd_gates(a) -> int:
             raise cfgmod.ConfigError(f"풀린 트리에 {cfgmod.CONFIG_REL} 이 없다(rev={a.tree} = {full[:12]}) — --tree 는 커밋된 설정으로 돈다. "
                                      f"설정을 추적하지 않는 저장소면 --tree 없이 돈다: tree={tdir}")
         run_cfg = _load(tdir)
-        git_env = (("GIT_DIR", tree.git_dir(cfg.root)), ("GIT_WORK_TREE", run_cfg.root))
+        git_env = (("GIT_DIR", tree.git_dir(cfg.root)), ("GIT_WORK_TREE", run_cfg.root), ("CLD_TREE_REV", full))
     changed = tree.changed_paths(cfg.root, a.changed, full, a.overlay) if a.changed else None
     base_commit = None
     if a.changed:                                # 기점을 커밋 해시로 남긴다 — ship check 5 짝이 장부 head 와 대 본다(S8)
@@ -271,6 +272,13 @@ def cmd_gates(a) -> int:
     sel = gatesmod.select(run_cfg, a.only.split(",") if a.only else None, changed, a.changed)
     for w in sel.warnings:                       # 돌기 전에 — 긴 게이트를 다 돈 뒤에 알면 늦다
         print(f"⚠ {w}")
+    ng = [g.name for g, _ in sel.run if g.needs_git]
+    if full and ng and a.overlay:                # 덧씌운 트리는 커밋이 아니다 — git 이 읽는 내용에는 작업 트리 변경이 없다(S12 검토)
+        print(f"⚠ --overlay 의 CLD_TREE_REV({full[:12]})는 덧씌우기 전 HEAD 커밋이다 — needs_git 게이트 {', '.join(ng)} 가 git 으로 "
+              f"읽는 내용(HEAD · CLD_TREE_REV)에는 작업 트리 변경이 없다. 작업 트리 변경은 풀린 트리의 파일로 읽는다")
+    elif full and ng and full != state.head:     # 게이트 안의 HEAD · 인덱스 · ref 는 저장소의 것이다(T-27)
+        print(f"⚠ --tree {a.tree}({full[:12]})는 저장소 HEAD({str(state.head)[:12]})가 아니다 — needs_git 게이트 {', '.join(ng)} 가 "
+              f"읽는 HEAD 는 저장소 HEAD 다. 시험 rev 는 환경 변수 CLD_TREE_REV 로 읽는다")
     res = gatesmod.run(run_cfg, out, sel=sel, git_env=git_env, tree_rev=full, eol=a.eol, overlay=a.overlay, state=state,
                        source_root=cfg.root, changed_base=base_commit)
     for r in res:
@@ -286,8 +294,8 @@ def cmd_gates(a) -> int:
 
 
 def cmd_tree(a) -> int:
-    repo = cfgmod.find_root(".") or os.getcwd()
-    full = tree.extract(a.repo or repo, a.rev, a.out)
+    repo = a.repo or cfgmod.find_root(a.root) or os.path.abspath(a.root)   # --repo · 전역 --root(기본 «.») 순서(T-34)
+    full = tree.extract(repo, a.rev, a.out)
     print(f"ok {a.rev} = {full[:12]} → {a.out}")
     if a.subst:
         tree.subst(a.subst, a.out)
@@ -330,6 +338,23 @@ def cmd_verify(a) -> int:
     return 0
 
 
+def _committed_digest(cfg: cfgmod.Config, rev: str) -> Optional[str]:
+    """``rev`` 에 커밋된 설정의 게이트 정의 지문. ``verify record`` 힌트의 전제다 — HEAD 판이 지금 지문과 같고 ``--head`` 판이
+    다를 때만 범위를 HEAD 까지 넓혀 돈 증거(``--tree HEAD`` 는 HEAD 의 설정으로 돈다)가 지문 검사를 지나고, 넓혀야만 지난다.
+    바이트가 아니라 정의를 대 보므로 주석만 다른 미커밋 설정에서도 힌트를 내고(S12 반증 cli-A2), 주석만 커밋하고 정의는 작업
+    트리에서 고친 설정에서는 내지 않는다(cli2-1b). 대소문자만 다른 추적 철자는 ``tree.file_at_head`` 가 찾는다(cli2-2b).
+    설정은 ``config.parse``(``load`` 와 같은 규칙)로 읽는다 — 그 판으로 ``gates run --tree`` 를 돌 수 없는 설정(BOM · 다른 키의
+    꼴 오류 · 원소가 표가 아닌 gates · 깊은 중첩)은 None 이다(S12 셋째 반증 A-1 · B-1 · B-2). 없거나 읽지 못해도 None 이다."""
+    path = os.path.join(cfg.root, cfgmod.CONFIG_REL)
+    try:
+        raw = tree.file_at_head(path, rev)
+        if raw is None:
+            return None
+        return gatesmod.definition_digest(cfgmod.parse(raw, cfg.root, path).gates)
+    except (tree.TreeError, cfgmod.ConfigError, RecursionError, ValueError):   # RecursionError: tomllib 의 깊은 중첩 배열 ·
+        return None                                                            # ValueError: 4300 자리 넘는 정수(넷째 반증 A-edge2)
+
+
 def _verify_record(a, cfg: cfgmod.Config) -> int:
     """검증 장부에 한 줄을 붙인다. 증거는 ``head`` 커밋의 것이어야 한다(evidence.commit_problem)."""
     counts = {"--red": a.red, "--yellow": a.yellow, "--white": a.white, "--lenses": a.lenses}
@@ -355,9 +380,16 @@ def _verify_record(a, cfg: cfgmod.Config) -> int:
                   f"--base 는 {last[:12]}(또는 그 앞)로 준다(`verify scope` 의 기본 base)", file=sys.stderr)
             return 2
     s = evidence.load(a.gates)
-    why = evidence.commit_problem(s, head, root=cfg.root)
+    dg = gatesmod.definition_digest(cfg.gates)
+    why = evidence.commit_problem(s, head, root=cfg.root, digest=dg)
     if why:
-        print(f"기록하지 않았다 — {s.path}: {why}", file=sys.stderr)
+        hint = ""
+        if (s.gates_digest not in (None, dg) and head != tree.resolve(cfg.root, "HEAD")   # --tree <head> 는 그 커밋의 설정으로 돈다(S12 검토)
+                and _committed_digest(cfg, "HEAD") == dg      # HEAD 의 정의가 지금 정의와 다르면 넓혀도 풀리지 않는다(S12 반증)
+                and _committed_digest(cfg, head) != dg):      # --head 의 정의가 지금 정의와 같으면 그 커밋을 다시 돌면 된다(셋째 반증 A-2)
+            hint = (f" · --head({head[:12]})가 HEAD 가 아니다. 그 뒤 커밋이 게이트 정의를 바꿨으면 그 커밋의 증거는 지금 정의로 "
+                    f"만들 수 없다 — 범위를 HEAD 까지 넓혀 검증한다")
+        print(f"기록하지 않았다 — {s.path}: {why}{hint}", file=sys.stderr)
         return 1
     raw = raw0 or b""
     rid = ledger.next_id(rows)
@@ -416,8 +448,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-writing-rule", action="store_true", help="문체 규칙(cld-writing.md)을 깔지 않는다")
     s.add_argument("--upgrade-harness", action="store_true", help="하네스 사본만 갱신한다")
     s.add_argument("--upgrade-copies", action="store_true",
-                   help="스킬 · 에이전트 복사본 가운데 원본과 다른 것만 바꾸고(.cldbak) 훅 matcher · 옛 꼴 명령을 고친다. 도구의 cld.py 로 돈다")
-    s.add_argument("--force-rules", action="store_true", help="--upgrade-copies 때 규칙(.claude/rules/cld-*.md)도 바꾼다")
+                   help="스킬 · 에이전트 복사본 · Cursor 스킬 .mdc 가운데 원본과 다른 것만 바꾸고(.cldbak) 훅 matcher · 옛 꼴 명령을 고친다. 도구의 cld.py 로 돈다")
+    s.add_argument("--force-rules", action="store_true", help="--upgrade-copies 때 규칙(.claude/rules/cld-*.md · Cursor 변환의 규칙 .mdc)도 바꾼다")
     s.add_argument("--adopt", action="store_true", help="기존 문서에 붙는다(문서 틀을 만들지 않는다)")
     s.add_argument("--master-plan", default="")
     s.add_argument("--session-prompts", default="")
@@ -510,7 +542,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="검증 장부 마지막 head 에서 전부 돈 gates run --out 폴더 — --gates 가 --changed <그 head> 실행일 때 짝으로 준다")
     s.set_defaults(fn=cmd_ship)
 
-    s = sub.add_parser("doctor", help="설치 진단(읽기만) — 하네스 판 · 복사본 · 규칙 · 훅 · 문서 셋 · Python")
+    s = sub.add_parser("doctor", help="설치 진단(읽기만) — 하네스 판 · 복사본 · 규칙 · Cursor 변환 · 훅 · code_paths · 문서 셋 · Python")
     s.set_defaults(fn=cmd_doctor)
 
     s = sub.add_parser("hook", help="Claude Code 훅 진입점(stdin JSON)")

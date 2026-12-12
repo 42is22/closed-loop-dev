@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""복사본(스킬 · 에이전트 · 규칙 · 훅 설정 · 하네스 사본)의 대조와 갱신 — ``doctor`` · ``init --upgrade-copies`` · 복사 설치가 쓴다.
+"""복사본(스킬 · 에이전트 · 규칙 · Cursor 변환 · 훅 설정 · 하네스 사본)의 대조와 갱신 — ``doctor`` · ``init --upgrade-copies`` · 복사 설치가 쓴다.
 
 원본은 도구(플러그인 · 클론)의 ``skills/`` · ``agents/`` · ``rules/`` · ``hooks/hooks.json`` 이다. 대상 저장소의
 ``.cld/harness`` 사본으로 돌면 원본이 없다(``has_sources`` 가 거짓 · ``upgrade`` 는 SourceError).
 대조는 줄 끝(CRLF · LF)을 무시한다. 바꾸는 파일은 ``<파일>.cldbak`` 으로 백업한다(다른 내용의 백업이 이미 있으면 ``.cldbak.2`` …).
-규칙은 손으로 고친 흔적이 흔하므로 ``force_rules`` 일 때만 바꾼다.
+규칙은 손으로 고친 흔적이 흔하므로 ``force_rules`` 일 때만 바꾼다. Cursor 변환(``.cursor/rules/cld-*.mdc`` · ``install.py --cursor``)도
+같은 규율이다 — 스킬 ``.mdc`` 는 사본처럼, 규칙 ``.mdc`` 는 ``force_rules`` 일 때만(T-10 ②).
 """
 from __future__ import annotations
 
@@ -49,6 +50,7 @@ MATCHER_ALIASES = {"Task": "Agent"}
 # 가드를 연다. 꼬리가 exit 코드를 그대로 전한다. Git Bash 에서는 변수가 비어 «exit» 가 직전 상태(2)를 낸다
 GUARD_TAIL = "; exit $LASTEXITCODE"
 PRE_BASH_END = "hook pre-bash"
+CURSOR_DIR = ".cursor/rules"       # install.py --cursor 가 까는 자리(T-10 ②)
 VERSION_RE = re.compile(r"^__version__\s*=\s*[\"']([^\"']+)[\"']", re.M)
 
 
@@ -126,6 +128,53 @@ def rule_sources(cfg: Config) -> list[tuple[bytes, str]]:
     return out
 
 
+def frontmatter(text: str) -> tuple[dict, str]:
+    """SKILL.md · 규칙 파일의 머리(간단한 key: value 만)와 본문."""
+    if not text.startswith("---\n"):
+        return {}, text
+    end = text.find("\n---\n", 4)
+    if end < 0:
+        return {}, text
+    meta: dict = {}
+    for line in text[4:end].splitlines():
+        if ":" in line and not line.startswith(" "):
+            k, v = line.split(":", 1)
+            meta[k.strip()] = v.strip().strip('"')
+    return meta, text[end + 5:]
+
+
+def cursor_sources(values: dict, rules: list[str]) -> list[tuple[bytes, str, bool]]:
+    """(Cursor .mdc 글, 대상 저장소 기준 경로, 규칙인가) — 고른 규칙은 항상 적용, 스킬은 설명으로 요청 시.
+
+    ``install.py --cursor`` 와 ``doctor`` · ``--upgrade-copies`` 가 같이 쓴다(변환 한 곳).
+    """
+    _need_sources()
+    items: list[tuple[str, str, str, bool]] = []
+    for f in sorted(os.listdir(os.path.join(TOOL_ROOT, "rules"))):
+        if f.endswith(".md") and f[len("cld-"):-3] in rules:
+            meta, body = frontmatter(Path(os.path.join(TOOL_ROOT, "rules", f)).read_text(encoding="utf-8"))
+            items.append((f[:-3], meta.get("description", f"closed-loop-dev 규칙 — {f[:-3]}"), initcmd._render(body, values), True))
+    for d in sorted(os.listdir(os.path.join(TOOL_ROOT, "skills"))):
+        p = os.path.join(TOOL_ROOT, "skills", d, "SKILL.md")
+        if os.path.isfile(p):
+            meta, body = frontmatter(Path(p).read_text(encoding="utf-8"))
+            items.append((d, meta.get("description", d), body, False))
+    return [(f"---\ndescription: {json.dumps(desc, ensure_ascii=False)}\nglobs:\nalwaysApply: {'true' if always else 'false'}\n---\n\n"
+             f"{body.lstrip()}".encode("utf-8"), f"{CURSOR_DIR}/{name}.mdc", always) for name, desc, body, always in items]
+
+
+def _cursor_installed(cfg: Config) -> list[tuple[bytes, str, bool]]:
+    """깔린 Cursor 변환의 원본 — 규칙은 .mdc 가 깔린 것만, 스킬은 모두. cld .mdc 가 하나도 없으면(Cursor 변환 안 함) 빈 목록."""
+    rules = [r for r in initcmd.RULES if os.path.isfile(os.path.join(cfg.root, CURSOR_DIR, f"cld-{r}.mdc"))]
+    srcs = cursor_sources(rule_values(cfg), rules)
+    return srcs if any(os.path.isfile(os.path.join(cfg.root, rel)) for _w, rel, _r in srcs) else []
+
+
+def compare_cursor(cfg: Config) -> list[CopyDiff]:
+    """깔린 Cursor .mdc 를 지금 원본 · 설정 값으로 변환한 것과 대 본다."""
+    return [_diff(os.path.join(cfg.root, rel), want, rel) for want, rel, _r in _cursor_installed(cfg)]
+
+
 def compare_copies(target: str) -> list[CopyDiff]:
     """스킬 · 에이전트 복사본을 원본과 대 본다."""
     return [_diff(os.path.join(target, rel), Path(src).read_bytes(), rel) for src, rel in copy_sources()]
@@ -176,7 +225,8 @@ def check_settings(root: str) -> None:
 
 
 def upgrade(cfg: Config, force_rules: bool = False, dry: bool = False) -> list[tuple[str, str]]:
-    """스킬 · 에이전트 복사본 가운데 원본과 다른 것만 바꾸고(``.cldbak``), 훅 matcher 를 고친다. 규칙은 ``force_rules`` 일 때만.
+    """스킬 · 에이전트 복사본 · Cursor 스킬 ``.mdc`` 가운데 원본과 다른 것만 바꾸고(``.cldbak``), 훅 matcher 를 고친다.
+    규칙과 Cursor 규칙 ``.mdc`` 는 ``force_rules`` 일 때만 바꾼다.
 
     복사본이 하나도 없으면(플러그인 설치) 스킬 · 에이전트를 새로 깔지 않는다. 훅은 설정에 cld 훅이 있을 때만 다룬다.
 
@@ -206,6 +256,15 @@ def upgrade(cfg: Config, force_rules: bool = False, dry: bool = False) -> list[t
             out.append((rel, f"바꿈(줄 {d.line_delta:+d}{bak})"))
         else:
             out.append((rel, f"다름(줄 {d.line_delta:+d}) — 그대로 둠. 손으로 합치거나 --force-rules"))
+    for want, rel, is_rule in _cursor_installed(cfg):    # Cursor 변환(T-10 ②) — 스킬은 사본처럼, 규칙은 --force-rules 때만
+        d = _diff(os.path.join(cfg.root, rel), want, rel)
+        if d.state == "같음":
+            continue
+        if is_rule and not force_rules:
+            out.append((rel, f"다름(줄 {d.line_delta:+d}) — 그대로 둠. 손으로 합치거나 --force-rules"))
+            continue
+        bak = _replace(os.path.join(cfg.root, rel), want, dry)
+        out.append((rel, "만듦" if d.state == "없음" else f"바꿈(줄 {d.line_delta:+d}{bak})"))
     out.append((".claude/settings.json", merge_hooks(settings, dry, add_missing=False)))
     return out
 

@@ -12,7 +12,7 @@ disable-model-invocation: true
 ## 1. 먼저 확인할 것
 
 - 저장소 루트인가(`git rev-parse --show-toplevel`). 아니면 사용자에게 루트를 묻는다.
-- 이미 깔렸는가(`.cld/config.toml` 이 있는가). 있으면 새로 깔지 않는다 — 하네스만 갱신하려면 `--upgrade-harness`, 스킬 · 에이전트 복사본과 훅 matcher · 명령 꼴은 `--upgrade-copies`. 무엇이 낡았는지는 `doctor` 가 보인다. 셋 다 도구(플러그인 · 클론)의 `harness/cld.py` 로 돈다(대상의 `.cld/harness` 사본에는 원본이 없다).
+- 이미 깔렸는가(`.cld/config.toml` 이 있는가). 있으면 새로 깔지 않는다 — 하네스만 갱신하려면 `--upgrade-harness`, 스킬 · 에이전트 복사본 · Cursor 변환(`.cursor/rules/cld-*.mdc`)과 훅 matcher · 명령 꼴은 `--upgrade-copies`(규칙과 Cursor 규칙 `.mdc` 는 `--force-rules` 를 함께 줄 때만 바꾼다). 무엇이 낡았는지는 `doctor` 가 보인다. 셋 다 도구(플러그인 · 클론)의 `harness/cld.py` 로 돈다(대상의 `.cld/harness` 사본에는 원본이 없다).
 - 프로젝트 이름(문서 머리에 들어간다)과 파일 이름용 ASCII 이름(`--slug`). 인자로 받지 못했으면 한 번 묻는다.
 - 문체 규칙(`cld-writing.md`)을 깔지. 사용자 전역 규칙에 이미 문체 규칙이 있으면 `--no-writing-rule`.
 
@@ -48,3 +48,4 @@ disable-model-invocation: true
 4. `python .cld/harness/cld.py status` 로 상태를 보여 준다.
 5. 다음은 마스터 플랜을 채우는 일이다 — 스킬 `cld-plan`.
 6. 커밋은 사용자가 한다. 새 파일 목록과 명령(`git add docs tasks .claude/rules .cld CHANGELOG.md; git commit -F <메시지 파일>`)과 메시지 초안을 준다.
+7. 복사 설치면 사용자에게 알린다. 훅(git 가드 · 세션 시작 문맥 · 멈춤 알림)은 설치한 폴더에서 연 세션에만 실린다. 하위 폴더에서 연 세션에는 훅이 없다.

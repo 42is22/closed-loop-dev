@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import fnmatch
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,16 @@ VERDICT_HINT = re.compile(r"(통과|PASS|OK|FAIL|실패|불일치|일치|error|p
 REPLACE_TRIES = 5    # summary.json 바꿔 달기 시도(0.2초 간격)
 NO_WATCHES_WARN = "watches 를 단 게이트가 없어 전부 고른다 — 게이트에 watches 를 달아야 --changed 가 바뀐 파일로 좁힌다"   # S8 T-43 ②
 ONLY_SKIP_REASON = "--only 에 없음"
+# 지문에 넣는 칸 — 판정 · 돌리는 것에 닿는 칸. group(순서) · timeout(PASS 의 뜻이 같다) · watches(고르기)는 넣지 않는다(T-25 ③)
+DIGEST_FIELDS = ("name", "cmd", "cwd", "env", "expect", "reject", "count", "count_min", "count_eq", "needs_git")
+
+
+def definition_digest(gates: tuple[Gate, ...]) -> str:
+    """설정의 게이트 정의 전부(고른 것만이 아니다)의 sha256. 읽은 Gate 값으로 만든다 — 기본값 · 줄 끝 · TOML 철자는
+    지문을 바꾸지 않는다. 게이트 순서와 env 순서도 바꾸지 않는다(정렬). 단 이름 없는 게이트는 자리 번호 이름(gate1 · …)을 받아 순서가 지문에 든다(S12 비평 INV-3). 경로 칸(cwd)은 설정 글자 그대로다(루트와 무관)."""
+    rows = sorted(json.dumps({k: (sorted(g.env) if k == "env" else getattr(g, k)) for k in DIGEST_FIELDS},
+                             ensure_ascii=False, sort_keys=True) for g in gates)
+    return hashlib.sha256("\n".join(rows).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -147,7 +158,8 @@ GIT_LOCATING_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DI
 def _run_one(cfg: Config, g: Gate, out_dir: str, git_env: tuple[tuple[str, str], ...]) -> GateResult:
     log = os.path.join(out_dir, f"{g.name}.log")
     env = dict(os.environ)
-    if git_env:                         # --tree 때만 비어 있지 않다(GIT_DIR · GIT_WORK_TREE)
+    env.pop("CLD_TREE_REV", None)       # 부른 쪽(중첩 실행 · 셸)의 옛 값이 새지 않게 — --tree 의 needs_git 게이트만 받는다(S12 비평 INV-1)
+    if git_env:                         # --tree 때만 비어 있지 않다(GIT_DIR · GIT_WORK_TREE · CLD_TREE_REV)
         for k in GIT_LOCATING_ENV:
             env.pop(k, None)
         # 트리 위 폴더로 .git 을 찾아 올라가지 않게 한다(--out 이 어떤 git 작업 트리 안이어도 그 저장소를 잡지 않는다)
@@ -212,7 +224,7 @@ def run(cfg: Config, out_dir: str, only: Optional[list[str]] = None, *, sel: Opt
         out_dir: 로그 · summary 폴더.
         only: 이름 목록(``sel`` 이 없을 때만 쓴다).
         sel: ``select`` 의 결과. 없으면 ``select(cfg, only)``.
-        git_env: ``needs_git`` 게이트에 넣는 환경(``--tree`` 때 GIT_DIR · GIT_WORK_TREE). 비어 있지 않으면 모든 게이트의
+        git_env: ``needs_git`` 게이트에 넣는 환경(``--tree`` 때 GIT_DIR · GIT_WORK_TREE · CLD_TREE_REV). 비어 있지 않으면 모든 게이트의
             환경에서 호출자의 ``GIT_LOCATING_ENV`` 를 먼저 지운다.
         tree_rev · eol · overlay: ``--tree`` 로 푼 커밋 · 줄 끝 · 덧씌움(summary.json ``tree`` · ``eol`` · ``overlay``).
         state: 저장소 상태(summary.json ``head`` · ``dirty`` · ``dirty_digest`` · ``state_error``). 없으면 ``cfg.root`` 에서 읽는다.
@@ -242,6 +254,7 @@ def run(cfg: Config, out_dir: str, only: Optional[list[str]] = None, *, sel: Opt
         "finished": None,          # 끝나기 전에 멈추면 null 로 남는다(앞 실행의 summary.json 을 먼저 덮는다)
         "selected_by": sel.by,
         "changed_base": changed_base,
+        "gates_digest": definition_digest(cfg.gates),   # T-25 ③ — 이 실행을 부른 설정의 게이트 정의 전부
         "gates": [],
         "skipped": [{"name": g.name, "reason": why} for g, why in sel.skipped],
     }

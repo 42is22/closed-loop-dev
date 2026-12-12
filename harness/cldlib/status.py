@@ -250,6 +250,7 @@ def collect_repo(cfg: Config) -> str:
         return f"⚠ 검증 장부: {e}"
     where = f"직전 {s.row.id}({s.row.date} · ..{s.row.head})"
     basis = "" if cfg.code_paths else " — code_paths 가 비어 장부 밖 전부"
+    basis += f" · ⚠ {ledger.missing_note(s.missing)}" if s.missing else ""   # T-25 ①
     if not s.descendant:                          # ship check 4 와 같은 판정: 코드 내용이 같으면 미검증 코드는 없다
         if s.same_code:
             return f"검증: HEAD 는 {where} 의 자손이 아니지만 코드 내용이 같다(미검증 코드 0{basis})"

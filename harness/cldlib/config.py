@@ -73,7 +73,7 @@ class Gate:
     count_min: Optional[int] = None   # 뽑은 수의 하한(count 필요)
     count_eq: Optional[int] = None    # 뽑은 수가 이 값이어야 한다(count 필요)
     watches: tuple[str, ...] = ()     # glob(fnmatch · [verify.lenses] 와 같다) — `gates run --changed` 때 고르는 데 쓴다. 없으면 늘 돈다
-    needs_git: bool = False   # `gates run --tree` 때 GIT_DIR · GIT_WORK_TREE 를 넣는다
+    needs_git: bool = False   # `gates run --tree` 때 GIT_DIR · GIT_WORK_TREE · CLD_TREE_REV 를 넣는다
 
 
 @dataclass(frozen=True)
@@ -251,8 +251,27 @@ def load(start: str = ".") -> Config:
     path = os.path.join(root, CONFIG_REL)
     try:
         with open(_fs(path), "rb") as f:
-            d = tomllib.load(f)
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:   # UTF-8 이 아닌 파일(cp949 · UTF-16)은 UnicodeDecodeError 다
+            data = f.read()
+    except OSError as e:
+        raise ConfigError(f"설정을 읽지 못했다: path={path} error={e}") from None
+    return parse(data, root, path)
+
+
+def parse(data: bytes, root: str, path: str) -> Config:
+    """설정 파일 바이트를 ``load`` 와 같은 규칙으로 읽는다. 틀리면 ConfigError. 커밋된 설정(``verify record`` 힌트가 보는
+    HEAD 판)도 이 규칙으로 읽어야 그 판으로 ``gates run --tree`` 를 돌 수 있다(S12 셋째 반증).
+
+    Args:
+        data: 설정 파일 바이트.
+        root: 설정 루트(``.cld`` 의 부모).
+        path: 오류 문구에 쓸 설정 경로.
+
+    Returns:
+        읽은 설정.
+    """
+    try:
+        d = tomllib.loads(data.decode("utf-8"))   # tomllib.load 와 같다(BOM 은 TOMLDecodeError)
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:   # UTF-8 이 아닌 파일(cp949 · UTF-16)은 UnicodeDecodeError 다
         hint = " — 설정은 UTF-8 로 저장한다" if isinstance(e, UnicodeDecodeError) else ""
         raise ConfigError(f"설정을 읽지 못했다: path={path} error={e}{hint}") from None
     gates_raw = d.get("gates", [])

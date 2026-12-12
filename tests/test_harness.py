@@ -1104,8 +1104,11 @@ needs_git = false
         g = cfg.gates[0]
         self.assertTrue(g.reject and g.count and g.count_min is not None and g.watches)
         from cldlib import gates
-        self.assertEqual(gates.judge(g, 0, False, "Ran 3 tests in 0.1s\n\nOK\n")[0::2], (True, 3))
+        ok3 = "".join(f"test_{c} (m.T.test_{c}) ... ok\r\n" for c in "abc") + "\r\n" + "-" * 70 + "\r\nRan 3 tests in 0.1s\r\n\r\nOK\r\n"
+        self.assertEqual(gates.judge(g, 0, False, ok3)[0::2], (True, 3))      # S12 · T-41 ①: -v 의 통과 줄(CRLF 로그)
         self.assertTrue(gates.judge(g, 0, False, "Ran 0 tests in 0.0s\n\nOK\n")[1].startswith("금지 문구"))
+        skipped = "test_a (m.T.test_a) ... skipped 'x'\nRan 1 test in 0.0s\n\nOK (skipped=1)\n"
+        self.assertTrue(gates.judge(g, 0, False, skipped)[1].startswith("기대 문구 없음"))   # 모두 건너뜀 — 통과 줄이 없다
 
 
 def _git_repo(repo: str) -> list[str]:
@@ -1304,6 +1307,91 @@ class TestGatesGit(InitedRepo):
         self.assertEqual((st.head, st.dirty), (self.head, None))
         self.assertIn("시간 초과 2s", st.error or "")
 
+    def test_git_timeout_is_enforced_with_filter(self):
+        """T-26: stderr 를 쥔 smudge · clean 필터에서도 ``_git`` 의 상한이 걸린다(archive · overlay update-index · 작업 트리 diff)."""
+        from cldlib import tree
+        import time as _time
+        Path(self.tmp, "a.dat").write_bytes(b"a1\n")
+        Path(self.tmp, ".gitattributes").write_bytes(b"*.dat filter=hold\n")
+        subprocess.run(self.git + ["add", "-A"], check=True, timeout=60)
+        subprocess.run(self.git + ["commit", "-q", "-m", "dat"], check=True, timeout=60)   # 필터를 걸기 전 — 커밋은 느리지 않다
+        _time.sleep(1.1)
+        subprocess.run(self.git + ["status", "-s"], capture_output=True, check=True, timeout=60)   # racy 항목을 없앤다
+        with open(os.path.join(self.tmp, ".git", "config"), "a", encoding="utf-8") as f:
+            f.write('[filter "hold"]\n\tsmudge = sleep 6; cat\n\tclean = sleep 6; cat\n')     # 필터는 git 의 stderr 를 쥔다
+        from unittest import mock
+        wrap = r"C:\Program Files\Git\cmd"           # 감싸개 git 이면 진짜 git 이 손자다 — Git Bash PATH 에서도 taskkill /T 를 지킨다(S12 검토)
+        if os.name == "nt" and os.path.isfile(os.path.join(wrap, "git.exe")):
+            self.enterContext(mock.patch.dict(os.environ, {"PATH": wrap + os.pathsep + os.environ.get("PATH", "")}))
+        orig = tree._git
+        tree._git = lambda repo, *a, **k: orig(repo, *a, **{**k, "timeout": min(k.get("timeout", 120), 1)})
+        try:
+            Path(self.tmp, "n.dat").write_bytes(b"n\n")             # 추적 안 된 .dat — overlay 의 update-index 만 clean 을 부른다
+            cases = [("archive", lambda: tree.extract(self.tmp, "HEAD", os.path.join(self.out, "t1")), "rev=HEAD"),
+                     ("overlay", lambda: tree.extract(self.tmp, "HEAD", os.path.join(self.out, "t2"), overlay=True), "update-index"),
+                     ("changed", lambda: tree.changed_paths(self.tmp, "HEAD"), "git diff base=HEAD")]
+            for i, (name, fn, ctx) in enumerate(cases):
+                if name == "changed":
+                    os.remove(os.path.join(self.tmp, "n.dat"))
+                    Path(self.tmp, "a.dat").write_bytes(b"a2\n")      # 같은 크기 — 작업 트리 diff 가 clean 을 부른다
+                t0 = _time.monotonic()
+                with self.assertRaises(tree.TreeError) as cm:
+                    fn()
+                self.assertLess(_time.monotonic() - t0, 4, name)        # 0.4.0: 필터가 끝날 때까지(6 s) 막힌다
+                self.assertIn("시간 초과 1s", str(cm.exception), name)
+                self.assertIn(ctx, str(cm.exception), name)
+        finally:
+            tree._git = orig
+
+    def test_tree_rev_not_head_passes_cld_tree_rev_and_warns(self):
+        """T-27 ①: --tree <rev≠HEAD> 면 needs_git 게이트에 CLD_TREE_REV(풀린 커밋)를 넘기고 ⚠ 를 낸다. --tree HEAD 면 ⚠ 가 없다."""
+        with open(self.cfgp, "a", encoding="utf-8") as f:
+            f.write(_gate_toml("rev", "import os; print(os.environ.get('CLD_TREE_REV'))", "needs_git = true\n"))
+        subprocess.run(self.git + ["commit", "-qam", "rev gate"], check=True, timeout=60)
+        a = subprocess.run(self.git + ["rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        Path(self.tmp, "src", "a.py").write_bytes(b"x = 9\n")
+        subprocess.run(self.git + ["commit", "-qam", "next"], check=True, timeout=60)
+        r, js = self.gates("--tree", "HEAD~1", "--only", "rev,nogit")
+        self.assertEqual(js["tree"], a)
+        self.assertIn(a, Path(self.out, "o", "rev.log").read_text(encoding="utf-8"))
+        self.assertIn("⚠ --tree HEAD~1", r.stdout)
+        self.assertIn("rev", r.stdout.split("⚠ --tree HEAD~1", 1)[1].splitlines()[0])   # needs_git 게이트 이름만
+        self.assertNotIn("nogit", r.stdout.split("⚠ --tree HEAD~1", 1)[1].splitlines()[0])
+        r, _ = self.gates("--tree", "HEAD", "--only", "rev", sub="o2")
+        self.assertNotIn("⚠ --tree", r.stdout)
+        self.assertNotIn("⚠ --overlay", r.stdout)
+        r, _ = self.gates("--tree", "HEAD~1", "--only", "nogit", sub="o3")              # needs_git 게이트가 없으면 ⚠ 없음
+        self.assertNotIn("⚠ --tree", r.stdout)
+        Path(self.tmp, "src", "a.py").write_bytes(b"x = 10\n")                       # overlay: git 으로 읽는 내용은 덧씌우기 전 HEAD 다(S12 검토)
+        r, _ = self.gates("--tree", "HEAD", "--overlay", "--only", "rev", sub="o4")
+        self.assertIn("⚠ --overlay", r.stdout)
+        stale = {"CLD_TREE_REV": "deadbeef" * 5}                                        # S12 비평 INV-1: 부른 쪽의 옛 값은 새지 않는다
+        self.gates("--only", "rev", sub="o5", env=stale)                                 # --tree 가 아니다
+        self.assertIn("None", Path(self.out, "o5", "rev.log").read_text(encoding="utf-8"))
+        with open(self.cfgp, "a", encoding="utf-8") as f:                               # --tree 는 그 커밋의 설정을 읽는다
+            f.write(_gate_toml("rev2", "import os; print(os.environ.get('CLD_TREE_REV'))"))
+        subprocess.run(self.git + ["commit", "-qam", "rev2 gate"], check=True, timeout=60)
+        self.gates("--tree", "HEAD", "--only", "rev2", sub="o6", env=stale)              # needs_git 이 아닌 게이트
+        self.assertIn("None", Path(self.out, "o6", "rev2.log").read_text(encoding="utf-8"))
+        self.assertIn("rev", r.stdout.split("⚠ --overlay", 1)[1].splitlines()[0])
+        r, _ = self.gates("--tree", "HEAD", "--overlay", "--only", "nogit", sub="o5")
+        self.assertNotIn("⚠ --overlay", r.stdout)
+
+    def test_tree_uses_global_root(self):
+        """T-34: 다른 git 저장소 안에서 ``--root <저장소> tree`` 는 --root 의 저장소를 푼다(0.4.0: cwd 저장소를 exit 0 으로 풀었다)."""
+        y = os.path.join(self.out, "y")
+        os.makedirs(y)
+        yg = _git_repo(y)
+        Path(y, "only_y.txt").write_bytes(b"y\n")
+        subprocess.run(yg + ["add", "-A"], check=True, timeout=60)
+        subprocess.run(yg + ["commit", "-q", "-m", "y"], check=True, timeout=60)
+        out = os.path.join(self.out, "t34")
+        r = _run(["--root", self.tmp, "tree", "HEAD", "--out", out], y)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"= {self.head[:12]}", r.stdout)
+        self.assertTrue(Path(out, "src", "a.py").exists())
+        self.assertFalse(Path(out, "only_y.txt").exists())
+
     @unittest.skipUnless(os.name == "nt", "Windows 의 열린 파일 바꿔 달기 거부")
     def test_summary_json_locked_is_clean_error(self):
         from cldlib import gates
@@ -1406,6 +1494,18 @@ class TestSubdirConfigRoot(unittest.TestCase):
         Path(self.top, "outside.txt").write_bytes(b"o\n")
         Path(self.top, "new_outside.txt").write_bytes(b"n\n")                   # 밖의 추적 안 된 파일
         self.assertTrue(tree.repo_state(self.sub).dirty)
+
+    def test_diff_relative_config_is_ignored(self):
+        """S12 재검토: 저장소 설정 diff.relative=true 여도 바뀐 파일은 설정 루트 기준이다(``tree._diff_names`` 의 ``-c diff.relative=false``)."""
+        from cldlib import tree
+        with open(os.path.join(self.top, ".git", "config"), "a", encoding="utf-8") as f:
+            f.write("[diff]\n\trelative = true\n")
+        base = tree.resolve(self.sub, "HEAD")
+        Path(self.sub, "src", "a.py").write_bytes(b"x = 2\n")
+        self.assertEqual(tree.worktree_changes(self.sub), ["src/a.py"])
+        self.assertEqual(tree.changed_paths(self.sub, "HEAD"), ["src/a.py"])
+        subprocess.run(self.git + ["commit", "-q", "-am", "a"], check=True, timeout=60)
+        self.assertEqual(tree.changed_paths(self.sub, base, tree.resolve(self.sub, "HEAD")), ["src/a.py"])
 
 
 class TestAdopt(unittest.TestCase):
@@ -1996,6 +2096,28 @@ class TestS10StopPaths(unittest.TestCase):
         self.assertIn("코드 1개 파일", json.loads(self.stop(sub))["systemMessage"])
         self.commit()
         self.assertEqual(verify.scope(cfg, "HEAD~1", "HEAD").files, ("src/a.py",))
+
+    def test_subdir_case_differs_changed_paths(self):
+        """T-53: 디스크 Pkg · 색인 pkg 에서 changed_paths(--tree 꼴 · 작업 트리 꼴)와 지운 파일이 설정 루트 기준으로 맞는다."""
+        from cldlib import tree
+        sub = os.path.join(self.repo, "pkg")
+        os.makedirs(os.path.join(sub, "src"))
+        if not os.path.isdir(os.path.join(self.repo, "PKG")):
+            self.skipTest("대소문자를 가리는 파일 시스템이다")
+        initcmd.run(sub, "S", slug="s", date="2026-12-12")
+        Path(sub, "src", "a.py").write_text("x = 1\n", encoding="utf-8")
+        Path(sub, "src", "gone.py").write_text("g = 1\n", encoding="utf-8")
+        self.commit()
+        Path(sub, "src", "a.py").write_text("x = 2\n", encoding="utf-8")
+        self.commit()
+        os.rename(sub, os.path.join(self.repo, "tmpname"))
+        os.rename(os.path.join(self.repo, "tmpname"), os.path.join(self.repo, "Pkg"))   # 색인은 pkg/ · 디스크는 Pkg/
+        sub = os.path.join(self.repo, "Pkg")
+        self.assertEqual(tree.changed_paths(sub, "HEAD~1", tree.resolve(sub, "HEAD")), ["src/a.py"])   # 0.4.0: []
+        os.remove(os.path.join(sub, "src", "gone.py"))
+        Path(sub, "src", "new.py").write_text("n\n", encoding="utf-8")
+        self.assertEqual(tree.changed_paths(sub, "HEAD"), ["src/gone.py", "src/new.py"])   # 0.4.0: 추적 파일 전부 · gone 빠짐
+        self.assertEqual(tree._diff_names(sub, "HEAD", filt="D"), ["src/gone.py"])
 
 
 class TestDocsets(InitedRepo):
@@ -3898,6 +4020,19 @@ class TestS6GateExpectT28(InitedRepo):
             "클래스 skip": (head + "@unittest.skip('x')\nclass T(unittest.TestCase):\n" + two, False),
             "setUp SkipTest": (head + "class T(unittest.TestCase):\n    def setUp(self):\n        raise unittest.SkipTest('x')\n\n" + two, False),
             "모듈 SkipTest": (head + "raise unittest.SkipTest('x')\n", False),
+            # S12 · T-41 ①: 0.4.0 틀(비 -v 요약 줄)이 틀리던 묶음 — setUpClass SkipTest 는 Ran 에 없고 subTest 건너뜀은 하나씩 센다
+            "setUpClass SkipTest + 다른 클래스 통과": (head + "class S(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls):\n"
+                                                 "        raise unittest.SkipTest('x')\n\n    def test_s(self):\n        pass\n\n"
+                                                 "class T(unittest.TestCase):\n    def test_a(self):\n        pass\n", True),
+            "setUpClass SkipTest + 데코 skip 둘": (head + "class S(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls):\n"
+                                              "        raise unittest.SkipTest('x')\n\n    def test_s(self):\n        pass\n\n"
+                                              "class T(unittest.TestCase):\n" + two.replace("    def test_", "    @unittest.skip('y')\n    def test_"), False),
+            "subTest 모두 건너뜀": (head + "class T(unittest.TestCase):\n    def test_a(self):\n        for i in range(2):\n"
+                                "            with self.subTest(i=i):\n                self.skipTest('x')\n", False),
+            "통과 시험이 stderr 에 씀": (head + "import sys\n\nclass T(unittest.TestCase):\n    def test_a(self):\n"
+                                    "        sys.stderr.write('note\\n')\n", True),
+            "expectedFailure 와 통과": (head + "class T(unittest.TestCase):\n    @unittest.expectedFailure\n    def test_x(self):\n"
+                                     "        self.fail('x')\n\n    def test_a(self):\n        pass\n", True),
             "0 시험": (None, False),
             "시험이 찍은 Ran 글": (head + "class T(unittest.TestCase):\n    def test_a(self):\n        print('Ran 99 tests')\n"
                                   "        print('결과: Ran 98 tests in 1.0s')\n", True),
@@ -3912,12 +4047,12 @@ class TestS6GateExpectT28(InitedRepo):
                 log = os.path.join(d, "out.log")
                 with open(log, "wb") as f:                                            # gates._run_one 처럼 stdout + stderr 를 한 로그에
                     p = subprocess.run([sys.executable, *g.cmd[1:]], cwd=d, stdout=f, stderr=subprocess.STDOUT, timeout=120,
-                                       env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+                                       env=dict(os.environ, **dict(g.env)))      # 틀의 env(PYTHONIOENCODING · PYTHON_COLORS)
                 text = Path(log).read_bytes().decode("utf-8", errors="replace")
                 ok, note, n = gates.judge(g, p.returncode, False, text)
                 self.assertEqual(ok, want, (note, text))
-                if what.endswith("skip") or what.endswith("SkipTest"):
-                    self.assertTrue(note.startswith("금지 문구"), note)
+                if what.endswith("skip") or what.endswith("SkipTest") or not want and what != "0 시험":
+                    self.assertTrue(note.startswith("기대 문구 없음"), note)   # S12 · T-41 ①: 통과 줄이 없다(0.4.0 틀은 «금지 문구»)
                 if what == "시험이 찍은 Ran 글":
                     self.assertEqual(n, 1, text)                                     # 줄 머리의 unittest 요약만 센다
                     self.assertEqual(gates._count(r"Ran (\d+) tests?", text)[0], 98, text)   # 0.3.0 틀의 count 는 찍은 글을 셌다
@@ -4850,6 +4985,721 @@ class TestS11Severity(InitedRepo):
         for piece in re.split(r"(?<=\.)\s+|\n", text):                      # 평범한 명령 · 입력을 막아 치명이라는 문장 · 표 줄은 늘 대안을 함께 단다
             if re.search(r"평범한 (명령|입력)", piece) and "치명" in piece:
                 self.assertIn("대안", piece, piece)
+
+
+class TestS12Guard(unittest.TestCase):
+    """S12(분류 문서 6.2 🔴): 5f3a1d7 이 새로 막던 평범한 명령을 다시 통과시키고, T-55 🟡 1 · 5 · 6 · 7 · 퇴행 2 · 4 를 막는다.
+
+    꼴은 말뭉치 원문이 아니라 꼴을 본뜬 합성 명령이다. 말뭉치 수는 CHANGELOG · 인수인계에 있다.
+    """
+
+    _A, _B, _P, _BE, _PE = ("", "bash", "ps"), ("bash",), ("ps",), ("", "bash"), ("", "ps")
+    FRAME_B = "echo \"x\"\n# it's here\n{}\necho done # it's"           # 짝 없는 따옴표 — 줄마다 판(strict)으로 간다
+    FRAME_P = "Write-Output 'x'\n# it's here\n{}\nWrite-Output done # it's"
+    FRAME_E = "echo a # it's\n{}"                    # S12 검토: 쓰기 줄 주석과 합쳐 따옴표 수가 짝수 — 명령 전체 판이 둘째 줄을 가린다
+    FRAME_PE = "Write-Output a # it's\n{}"
+    # 6.2 (가) heredoc · python - 안의 git(…) 도우미 · (나) 파이썬 이름 script · su · ④ f-글의 { } — 5f3a1d7 이 막았다
+    ALLOW_62 = [
+        ("python - <<'EOF'\nimport subprocess\ndef git(*a):\n    return subprocess.run([\"git\", *a], capture_output=True, text=True).stdout\n"
+         "print(git(\"log\", \"-1\"))\nprint(git(\"status\", \"--short\"))\nEOF", _B),
+        ("python - <<'EOF'\ndef head():\n    return git(\"rev-parse\", \"HEAD\")\nEOF", _B),
+        ("python - <<'EOF'\nscript = []\nscript = script + ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i']\n"
+         "su = su + ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i']\nEOF", _B),
+        ("python -c \"\nimport json\nh = json.load(open('h.json'))\nprint('ver', h.get('ver'), 'watch', h.get('watch'), "
+         "'a', h.get('a'), 'b', h.get('b'), 'c', h.get('c'), 'd')\n\"", _A),
+        ("python - <<'EOF'\nsub = 'log'\nprint(f\"git {sub} -1\")\nEOF", _B),
+        ("cat > /tmp/probe.py <<'EOF'\n    'n = \"x\"\\ncmd = [\"p\", \"-c\", \"print(\\'OK\\')\"]\\n', encoding=\"utf-8\")\n"
+         "print(f\"ver={V} git {subprocess.run(['git','--version'],capture_output=True,text=True).stdout.strip()}\")\nEOF\n"
+         "python /tmp/probe.py \"$(pwd)/out\"", _B),
+    ]
+    # 6.2 를 고친 뒤에도 막는 꼴 — 띄운 괄호 · PowerShell 호출 · then( · 러너 옵션 · 중괄호 펼침(0.4.0 은 모두 통과)
+    DENY_62 = [
+        ("git (echo push)", _B, "git <치환으로 만든 하위 명령>"), ("git(\"push\")", _P, "git <치환으로 만든 하위 명령>"),
+        ("if true; then(git push); fi", _B, "git push"), ("watch -n 1 git push", _A, "git push"),
+        ("script -q -c 'git push' /dev/null", _A, "git push"), ("Invoke-Expression -ErrorAction Stop 'git push'", _A, "git push"),
+        ("watch -x a b c d e f g h i -c 'git push'", _A, "git push"),     # 러너의 -c 값은 후보 상한과 상관없이 본다(③)
+        ("su a b c d e f g h i -c 'git push'", _A, "git push"),
+        ("git {push,origin}", _B, "git <치환으로 만든 하위 명령>"), ("git pu{sh,}", _B, "git <중괄호 펼침으로 만든 하위 명령>"),
+    ]
+    # T-55 사실 1: 줄마다 판이 0.4.1 낱말(setsid · eval · su …)을 보지 않았다
+    T55_1 = ["setsid git push origin main", "eval 'git push'", "su -c 'git push'", "dash -c 'git push'", "flock /tmp/l git push",
+             "wsl git push", "winpty git push", "start git push", "coproc git push", ". git push", "watch 'git push'",
+             "npx -c 'git push'", "npm exec -c 'git push'", "uv run git push"]
+    # S12 검토: 쓰기 줄 끝 주석에도 아포스트로피가 있어 따옴표 수가 짝수 — 줄마다 판이 따옴표째 넘긴 러너 인자를 놓쳤다
+    T55_1Q = [("bash -c 'git push origin main' # don't", "git push"), ("sh -c \"git commit -m wip\" # don't", "git commit"),
+              ("pwsh -c 'git push' # don't", "git push"), ("\"/c/Program Files/Git/cmd/git\" push # don't", "git push")]
+    ALLOW_T55_1 = [("cat > /tmp/msg.txt <<'EOF'\nfeat: 요약\n\n- git tag v0.4.1 은 사용자가 단다\nEOF", _B),
+                   ("@'\nfeat: 요약\n\nThen git push the tag\n'@ | Set-Content n.md", _P),
+                   ("@'\nDo git commit later\nCall git push later\n'@ | Set-Content n.md", _P)]
+    # T-55 사실 2 · 3(퇴행): --no- 줄임 · -n 의 음수 값
+    DENY_T55_23 = ["git tag -fn-1 v9", "git tag -in-1 v9", "git tag --poi=HEAD --no-poi v9", "git branch --li --no-li evil",
+                   "git branch --sho --no-sho evil", "git branch -vl --no-l evil", "git tag -n-1 v9", "git tag -n-0x1 v9",
+                   "git tag --points-at HEAD --no-p v9", "git branch -l --no-list evil",
+                   # S12 검토: -D · -M · -C 는 --no-delete · --no-move · --no-copy 가 끄지 않는다(git 의 OPT_BIT 둘째 비트)
+                   "git branch -a -C main b --no-copy", "git branch -a -M main b --no-move", "git branch -r -D o/x --no-delete"]
+    ALLOW_T55_23 = ["git tag -l -n-1", "git tag -n-1", "git tag -n3 --no-color", "git branch --no-color", "git branch --no-merged main",
+                    "git branch --no-contains HEAD", "git branch --no-list", "git tag -n5", "git branch -a --no-abbrev",
+                    "git branch -a -c main b --no-copy", "git branch -a -d x --no-delete"]
+    # T-55 사실 4(퇴행) · 5 · 6(따옴표 문맥) · 7(npm 의 앞 옵션 · .cmd)
+    DENY_T55_4567 = [
+        ("Write-Host \"$('\"')\"; Write-Host `\"; git push; Write-Host `\"", _PE),
+        ("Write-Host \"$((1); '\"')\"; Write-Host `\"; git push; Write-Host `\"", _P),      # 치환 안 괄호 깊이(S12 비평 E1 · ps 판만
+        ("Write-Host \"$((Get-Date).Year; '\"')\"; Write-Host `\"; git push origin main; Write-Host `\"", _P),   # 이 퇴행을 본다)
+        ("& \"C:\\Program Files\\Git\\cmd\\git.exe\" push # don\u2019t", _PE),
+        ("& \"C:\\Program Files\\Git\\cmd\\git.exe\" push # don't", _PE), ("\"/c/Program Files/Git/cmd/git\" push # don't", _BE),
+        ("npm --yes exec -c 'git push'", _A), ("npm --prefix . exec -c 'git push'", _A), ("npm exe -c 'git push'", _A),
+        ("npx.cmd -c 'git push'", _A), ("npm.cmd exec -c 'git push'", _A),
+    ]
+    ALLOW_T55_4567 = [("& \"C:\\Program Files\\Git\\cmd\\git.exe\" status # don't", _PE), ("npm --yes exec -c 'git status'", _A)]
+    # S12 재검토(R1_guard-1 · -2): 폴백 토큰의 따옴표 짝은 «공백 뒤 #» 를 넘지 않고, 바깥 짝만 벗긴다(안쪽의 다른 따옴표는 남긴다)
+    DENY_FALLBACK = [
+        ("bash -c 'cd /c/repo && git push' # don't", "git push"), ("sh -c 'git add -A && git commit' # don't", "git commit"),
+        ("eval 'cd /c/repo && git push' # don't", "git push"), ("pwsh -c 'Set-Location C:/r; git push' # don't", "git push"),
+        (FRAME_B.format("bash -c 'cd /c/repo && git push' # it's"), "git push"),
+        ("bash -c 'git -C \"a b\" push' # don't", "git push"), (FRAME_E.format("bash -c 'git -C \"a b\" push' # don't"), "git push"),
+        ("sh -c 'git -C \"/c/a b\" commit -m wip' # don't", "git commit"),
+        ("powershell -Command \"git -C 'C:\\a b' push\" # don't", "git push"),
+        (FRAME_E.format("bash -c 'git -c \"user.name=a b\" commit -m x' # don't"), "git commit"),
+    ]
+    # 줄마다 판(strict)은 짝 없는 따옴표 토큰을 벗기지 않는다(R1_guard-3) · 같은 꼴의 읽기는 통과한다
+    ALLOW_FALLBACK = ["$x = 'git push\nmore text'", "x=\"git push the tag\ndone\"", "python -c 'print(1)\ngit push'",
+                      "echo a # it's\nbash -c 'git -C \"a b\" status' # don't", "bash -c 'cd /c/repo && git status' # don't"]
+
+    def test_s12_false_denials_pass_again(self):
+        for c, shells in self.ALLOW_62:
+            for sh in shells:
+                self.assertIsNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+        for c, shells, why in self.DENY_62:
+            for sh in shells:
+                self.assertEqual(hooks.git_write_reason(c, shell=sh), why, (sh, c))
+
+    def test_s12_t55_line_mode_words(self):
+        for x in self.T55_1:
+            for sh in self._A:
+                self.assertEqual(hooks.git_write_reason(self.FRAME_B.format(x), shell=sh), "git push", (sh, x))
+        for x in ("Start-Process git push", "Invoke-Expression 'git push'"):
+            for sh in self._PE:
+                self.assertEqual(hooks.git_write_reason(self.FRAME_P.format(x), shell=sh), "git push", (sh, x))
+        for x, why in self.T55_1Q:
+            for sh in self._A:
+                self.assertEqual(hooks.git_write_reason(self.FRAME_E.format(x), shell=sh), why, (sh, x))
+        for sh in self._PE:
+            x = "& \"C:\\Program Files\\Git\\cmd\\git.exe\" push # don't"
+            self.assertEqual(hooks.git_write_reason(self.FRAME_PE.format(x), shell=sh), "git push", (sh, x))
+        self.assertIsNone(hooks.git_write_reason(self.FRAME_E.format("bash -c 'git status' # don't"), shell="bash"))
+        for c, shells in self.ALLOW_T55_1:
+            for sh in shells:
+                self.assertIsNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+
+    def test_s12_t55_options_quotes_npm(self):
+        for c in self.DENY_T55_23:
+            for sh in self._A:
+                self.assertIsNotNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+        for c in self.ALLOW_T55_23:
+            for sh in self._A:
+                self.assertIsNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+        for c, shells in self.DENY_T55_4567:
+            for sh in shells:
+                self.assertEqual(hooks.git_write_reason(c, shell=sh), "git push", (sh, c))
+        for c, shells in self.ALLOW_T55_4567:
+            for sh in shells:
+                self.assertIsNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+
+    def test_s12_fallback_quote_pairs(self):
+        """S12 재검토: 러너 인자의 닫는 따옴표가 주석의 아포스트로피와 짝지어지지 않고, 인자 안의 다른 따옴표가 바깥 짝을 끊지 않는다."""
+        for c, why in self.DENY_FALLBACK:
+            for sh in self._A:
+                self.assertEqual(hooks.git_write_reason(c, shell=sh), why, (sh, c))
+        for c in self.ALLOW_FALLBACK:
+            for sh in self._A:
+                self.assertIsNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+
+    # S12 반증(guard-A1): « #» · 다른 공백이 든 값이 짝을 잃으면 그 닫는 따옴표가 뒤 따옴표와 어긋난 짝을 지어 git 을 숨겼다
+    DENY_MISALIGN = [
+        ("env GIT_AUTHOR_NAME='Bot #1' git commit -m 'auto' # don't", "git commit"),
+        ("env A=' #' git push 'origin' # don't", "git push"), ("timeout 60 env A='x #' git push 'origin' # it's", "git push"),
+        ("GIT_AUTHOR_NAME='Yamada\u3000Taro' git commit -m 'msg' # don't", "git commit"),
+        ("env A='a\u00a0b' git push 'origin' # don't", "git push"),
+        ("echo a | xargs -I ' #' git push 'origin' # don't", "git push"),
+        ("GIT_AUTHOR_NAME='Bot #1' git commit -m 'auto' # don't", "git commit"),
+    ]
+    # 짝 멈춤 자르기만으로는 윗줄 주석의 it's 뒤 공백 경로를 못 읽는다 — 두 자르기를 함께 본다(합집합)
+    DENY_BROKEN_THEN_PATH = ["echo x # it's\nWrite-Host \"$('`\"')\" | & 'C:\\Program Files\\Git\\cmd\\git.exe' push",
+                             "echo y # it's\n& 'C:\\Program Files\\Git\\cmd\\git.exe' commit -m wip # don't"]
+    ALLOW_MISALIGN = ["env A=' #' git status 'origin' # don't", "GIT_AUTHOR_NAME='Bot #1' git log -1 --format='%an' # don't",
+                      "env A='a\u00a0b' git diff 'x' # it's"]
+
+    def test_s12_fallback_misaligned_pairs(self):
+        """S12 반증: shlex 가 실패한 판은 짝 정규식 자르기와 짝 멈춤 자르기를 모두 보고 하나라도 쓰기면 거부한다."""
+        for c, why in self.DENY_MISALIGN:
+            for sh in self._A:
+                self.assertEqual(hooks.git_write_reason(c, shell=sh), why, (sh, c))
+        for c in self.DENY_BROKEN_THEN_PATH:
+            for sh in self._PE:
+                self.assertIsNotNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+        for c in self.ALLOW_MISALIGN:
+            for sh in self._A:
+                self.assertIsNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+
+    # S12 둘째 반증(guard2-F1): 치환 안에서 새로 열리는 따옴표를 짝 정규식이 바깥 짝으로 묶어 git 을 숨겼다(39d9a0d 는 막았다 ·
+    # 마지막 백틱 꼴은 0.4.0 · 39d9a0d 도 통과했다)
+    DENY_SUBST_PAIRS = [
+        ("MSG=\"$(echo \"it's\")\" git push 'origin' # don't", _A, "git push"),
+        ("A=\"${B:-\"it's\"}\" git commit -m 'x'", _A, "git commit"),             # ${…} 는 비우지 않는다 — 공백 자르기가 잡는다
+        ("env MSG=\"$(echo \"it's\")\" git tag 'v1' # it's done", _A, "git tag(만들기 · 지우기)"),
+        ("MSG=\"$(echo \"it's\")\" git push 'origin'\ncat <<'EOF'\ndon't\nEOF", _A, "git push"),
+        ("Write-Host “$(echo “it’s”)” (git push ‘x’) # don’t", _A, "git push"),
+        ("A=\"`echo \"it's\"`\" git push 'o' # don't", _BE, "git push"),
+    ]
+    ALLOW_SUBST_PAIRS = ["MSG=\"$(echo \"it's\")\" git status 'origin' # don't", "A=\"${B:-\"it's\"}\" git log -1 'x'",
+                         "Write-Host “$(echo “it’s”)” (git status ‘x’) # don’t"]
+
+    def test_s12_fallback_substitution_quotes(self):
+        """S12 둘째 반증: 치환 몸을 비운 판의 폴백은 비운 글을 자르고, 비우지 않은 판의 폴백은 공백 자르기도 본다."""
+        for c, shells, why in self.DENY_SUBST_PAIRS:
+            for sh in shells:
+                self.assertEqual(hooks.git_write_reason(c, shell=sh), why, (sh, c))
+        for c in self.ALLOW_SUBST_PAIRS:
+            for sh in self._A:
+                self.assertIsNone(hooks.git_write_reason(c, shell=sh), (sh, c))
+
+    DENY_NESTED_BODIES = [                                     # 같은 몸이 따로 있고 다른 몸 안에도 든다 · 앞 넷은 E3 가 새로 열었다
+        ("echo \"$(printf \"it's\")\" $(date +%F); A=\"$(echo \"it's $(date +%F)\")\" git commit -m 'wip'", "git commit"),
+        ("echo \"$(printf \"it's\")\"; echo $(pwd); A=\"$(echo \"it's $(pwd)\")\" git push origin 'main'", "git push"),
+        ("echo \"$(printf \"it's\")\"; git -C \"$(dirname \"$(pwd)\")\" log; git -C \"$(echo \"it's\" \"$(dirname \"$(pwd)\")\")\" push 'origin'",
+         "git push"),
+        ("Write-Host \"$(Write-Output \"it's\")\" $(Get-Location); git -C \"$(Write-Output \"it's $(Get-Location)\")\" push 'origin'",
+         "git push"),
+        ("echo \"Don't: $(cat VERSION)\" ; echo \"$(echo \"it's $(cat VERSION)\")\" ; "        # 39d9a0d 부터 열렸다
+         "GIT_AUTHOR_NAME=\"$(echo \"Bot's $(cat VERSION)\")\" git commit -m 'release'", "git commit"),
+        ("echo " + "$(true) " * 64 + "\"$(printf \"it's\")\"; A=\"$(echo \"it's\")\" git push origin 'main'", "git push"),   # 같은 몸 64 개
+    ]
+
+    def test_s12_blank_nested_bodies(self):
+        """S12 셋째 반증 guard3-A1: 치환 몸은 ``_spans`` 가 낸 자리로 비운다. 나온 차례로 글을 맞춰 비우면 짧은 몸을 품은 긴 몸이 홀
+        따옴표째 남아 git 을 한 토큰에 숨겼다(넷은 0.4.0 이 막던 꼴 · ``git -C "$(…)"`` 꼴 둘은 0.4.0 도 통과). 같은 모양의 읽기(commit · push 자리에 log · status)는 지나간다."""
+        for c, why in self.DENY_NESTED_BODIES:
+            read = c.replace(" commit -m ", " log -1 ").replace(" push origin ", " status ").replace(" push 'origin'", " status 'origin'")
+            for sh in self._A:
+                self.assertEqual(hooks.git_write_reason(c, shell=sh), why, (sh, c))
+                self.assertIsNone(hooks.git_write_reason(read, shell=sh), (sh, read))
+
+    DENY_COMMENT_PAIRS = [                                     # (꼴, 셸, 사유, 쓰기 → 읽기)
+        # guard4-A1: 긴 몸부터 비운 글은 shlex 가 성공하고, 주석 속 ' 둘이 줄을 건너 짝을 지어 git 을 숨겼다(lf 판이 열었다)
+        ("V=$(cat VERSION) # don't bump\nMSG=\"$(printf \"Release %s (it's done)\" \"$(cat VERSION)\")\"; "
+         "git tag -a \"v$V\" -m \"$MSG\" # that's it", ("bash", ""), "git tag(만들기 · 지우기)", (" tag -a \"v$V\" -m \"$MSG\"", " tag -l \"v$V\"")),
+        ("$d = $(Get-Date -Format yyyy) # today's year\n$msg = \"$(Write-Output \"Release $(Get-Date -Format yyyy) (it's done)\")\"; "
+         "git commit -m $msg # don't amend", ("ps", ""), "git commit", (" commit -m ", " log -1 ")),
+        ("Write-Host $(Get-Location) # don't forget\n$A = \"$(Write-Output \"it's $(Get-Location)\")\"; git push # it's fine",
+         ("ps", ""), "git push", (" push #", " status #")),
+        ("echo $(date +%F)  # don't forget\nA=\"$(echo \"it's $(date +%F)\")\"; git push # it's fine",
+         ("bash", ""), "git push", (" push #", " status #")),
+        # guard4-A3: 39d9a0d 부터 — S10 이 줄마다 판에서 비운 판을 뺐다
+        ("cd repo # don't touch main\nMSG=\"$(printf \"it's done\")\"; git commit -am \"$MSG\" # that's it",
+         ("bash", ""), "git commit", (" commit -am ", " log -1 --grep ")),
+        ("Set-Location . # don't touch main\n$msg = \"$(Write-Output \"it's done\")\"; git commit -am $msg # that's it",
+         ("ps", ""), "git commit", (" commit -am ", " log -1 --grep ")),
+        ("echo hi  # don't forget\nA=\"$(echo \"it's\")\"; git push # it's fine", ("bash", ""), "git push", (" push #", " status #")),
+        # guard4-A2(P1ov): 작은따옴표 글 속 같은 글자를 글 맞추기로 비웠다
+        ("echo '$(echo xxxxxxxxxx '\"$(echo ')' \"it's\")\"; git push; echo $(echo xxxxxxxxxx '\"$(echo ') # \"",
+         ("bash", "ps", ""), "git push", (" push;", " status;")),
+        # T-55 ⑩(N7): 서로 다른 몸 64 개 상한 뒤의 몸이 남았다
+        ("echo " + " ".join(f"$(echo long_{i:03d})" for i in range(70)) + " \"$(printf \"it's\")\"; A=\"$(echo \"it's\")\" git push origin 'main'",
+         ("bash", ""), "git push", (" push origin ", " status ")),
+    ]
+
+    def test_s12_blank_by_position_and_per_line(self):
+        """S12 넷째 반증 guard4 · 사용자 결정 2026-12-12: 치환 몸은 자리로 비우고(상한 없음), 줄마다 판도 비운 판을 본다(0.4.0 처럼).
+        줄마다 판이 비운 판을 보지 않으면 주석 속 아포스트로피가 줄을 건너 짝을 지어 git 을 숨긴다. 같은 모양의 읽기는 지나간다."""
+        for c, shells, why, (w, r) in self.DENY_COMMENT_PAIRS:
+            self.assertEqual(c.count(w), 1, c)
+            read = c.replace(w, r)
+            for sh in shells:
+                self.assertEqual(hooks.git_write_reason(c, shell=sh), why, (sh, c[:80]))
+                self.assertIsNone(hooks.git_write_reason(read, shell=sh), (sh, read[:80]))
+        self.assertEqual(hooks._blank_substitutions("a '$(x)' $(x) \"$(y $(z))\" `w`", False), "a '$(x)' $(_) \"$(_)\" `_`")
+        # 다섯째 반증 E1: 비울 몸 · 지울 주석이 없으면(PowerShell 의 백틱 · 작은따옴표 안) 비운 판은 같은 글을 다시 자르지 않는다
+        self.assertEqual(hooks._cut("Write-Host `$x it's `\"a`\"", True, True, True, True, True), ([], [], None))
+        self.assertEqual(hooks._cut("echo '$(x)' it's", True, False, True, True, False), ([], [], None))
+        self.assertNotEqual(hooks._cut("echo $(x) it's", True, False, True, True, False)[0], [])
+
+    DENY_COMMENT_COPIES = [                                    # (꼴, 셸, 쓰기 → 읽기) — 사유는 모두 git push
+        # guard5-A1: 주석 속 치환 사본 · 아포스트로피가 비운 글의 짝을 어긋내 폴백으로 보내고, 폴백이 줄을 건너 여러 줄 따옴표 값을
+        # 이어 git 과 하위 명령을 갈랐다(자리로 비우기가 열었다 · 39d9a0d 는 막았다)
+        ("echo \"`echo \"$(echo \"it's\")\"`\"\ngit -c \"x.y=1\n\" push\nV=\"\" # see $(echo \"$(echo \"it's\")\")",
+         ("bash", ""), (" push\n", " log\n")),
+        ("NOTE=`printf %s \"$(echo \"it's\")\"`\ngit -c \"user.name=bot\n\" push origin main\n# same as $(printf %s \"$(echo \"it's\")\")",
+         ("bash", "ps", ""), (" push origin", " log origin")),
+        ("V=$(printf '\"') # see \"@(printf '\"')\"\ngit -c \"x.y=1\n\" push", ("bash", "ps", ""), ("\" push", "\" status")),
+        ("V=\"a $(echo \"don't\") b\"\ngit -c \"x.y=1\n\" push # was \"$(echo \"don't\")\"", ("bash", ""), (" push #", " status #")),
+        # 같은 줄 — 따옴표 안 ; · | 값을 폴백이 구분자로 띄워 git -c 와 하위 명령을 갈랐다
+        ("$x = \"$(Write-Output \"it's\")\"; git -c 'a.b=x;y' push origin # was \"$(Write-Output \"it's\")\"",
+         ("ps", ""), (" push origin", " log origin")),
+        ("$x = \"$(Write-Output \"it's\")\"; git -c 'core.pager=less|cat' push # was \"$(Write-Output \"it's\")\"",
+         ("ps", ""), (" push #", " status #")),
+        # 0.4.0 · 39d9a0d 도 통과했다 — 비운 판이 주석을 지워 shlex 로 자른다
+        ("V=\"$(printf \"it's\")\" # was \"$(printf \"it's\")\"\nenv MSG='a;b' git push origin # don't",
+         ("bash", ""), (" push origin", " status origin")),
+    ]
+
+    def test_s12_blank_view_drops_comments(self):
+        """S12 다섯째 반증 guard5-A1 · 사용자 결정 2026-12-12: 치환 몸을 비운 판은 주석(낱말 머리 ``#`` · ``<# … #>``)도 지운다.
+        주석 속 치환 사본은 자리로 비우지 않으므로 홀 따옴표째 남아 폴백을 부르고, 폴백은 줄을 건너 따옴표 값을 이었다.
+        비우지 않은 판은 원래 글과 그 폴백을 그대로 본다. 같은 모양의 읽기는 지나간다."""
+        for c, shells, (w, r) in self.DENY_COMMENT_COPIES:
+            self.assertEqual(c.count(w), 1, c)
+            read = c.replace(w, r)
+            for sh in shells:
+                self.assertEqual(hooks.git_write_reason(c, shell=sh), "git push", (sh, c[:80]))
+                self.assertIsNone(hooks.git_write_reason(read, shell=sh), (sh, read[:80]))
+        self.assertEqual(hooks._blank_substitutions("a $(x) # $(y) it's\nb", False, True), "a $(_) \nb")
+        self.assertEqual(hooks._blank_substitutions("a $(x) # $(y) it's\nb", False), "a $(_) # $(y) it's\nb")
+        self.assertEqual(hooks._blank_substitutions("a <# it's #> $(x)", True, True), "a  $(_)")
+        # 비우지 않은 판의 둘째 판은 주석을 남긴다 — 원래 글 폴백을 본다(사용자 결정 csb · 버린 안 cs 는 아래 쓰기를 놓친다 ·
+        # 여섯째 반증 INV6-4 · E6-3)
+        pin = "git -c 'x.y=1\n' push\nY=\"$(echo \"'\")\"\necho hi # don't\ncat <<\\EOF\nit's\nEOF"
+        for sh in ("bash", ""):
+            self.assertEqual(hooks.git_write_reason(pin, shell=sh), "git push", sh)
+        self.assertIsNotNone(hooks._cut("V=$(printf '\"') # it's\ngit log", True, False, True, False, False)[2])
+        # 비운 판의 폴백도 주석을 지운 글을 자른다 — 주석 속 git 낱말로 거부하지 않는다
+        self.assertIsNone(hooks.git_write_reason("V=$(printf x) # see \"$(echo '\"')\" git push\necho it's", shell="bash"))
+
+    def test_s12_fallback_cuts_share_work(self):
+        """S12 둘째 반증(guard2-F3): 폴백의 다른 자르기가 앞 자르기와 같은 토큰을 내면 작업량에 다시 세지 않는다.
+
+        코드 울타리 · 축약(doesn't)이 든 마크다운을 PowerShell here-string 으로 쓰는 긴 명령을 39d9a0d 만큼(약 24,000자) 읽는다.
+        합집합이 자르기마다 작업량을 세던 판은 약 12,400자에서 상한을 넘어 거부했다.
+        """
+        def section(k: int) -> str:
+            return "\n".join([f"## Step {k}", "", f"This step doesn't change the build output; run the script below (k={k}).", "",
+                              "```bash", f"OUT=\"${{OUT_DIR:-build}}/step{k}\"",
+                              f"cd \"$(pwd)/tools\" && ./run.sh --step {k} --out \"$OUT\"", "```", "", "```python",
+                              f"PAT_{k} = re.compile(r\"^step-{k}-\\d+$\")", "```", "", ""])
+        # 절 수가 홀수라야 doesn't 의 따옴표가 짝을 잃어 폴백으로 간다(짝수면 shlex 가 잘라 이 시험이 공허하다)
+        cmd = "@'\n" + "".join(section(k) for k in range(55)) + "'@ | Set-Content -Path docs/steps.md -Encoding utf8"
+        self.assertGreater(len(cmd), 12500)
+        self.assertIsNotNone(hooks._cut(cmd, True, True, True, False, False)[2])     # 폴백으로 갔다
+        self.assertIsNone(hooks.git_write_reason(cmd, shell="ps"))
+
+
+@unittest.skipUnless(shutil.which("git"), "git 이 없다")
+class TestS12TreeGit(unittest.TestCase):
+    def test_git_no_prompt_and_no_inherited_stdin(self):
+        """T-26 ③: ``tree._git`` 은 자격 증명 프롬프트를 끄고(GIT_TERMINAL_PROMPT=0), 입력이 없으면 stdin 을 물려주지 않는다(DEVNULL)."""
+        from unittest import mock
+        from cldlib import tree
+        tmp = tempfile.mkdtemp(prefix="cld_s12_")
+        try:
+            _git_repo(tmp)
+            with mock.patch("subprocess.Popen", wraps=subprocess.Popen) as m:
+                tree._git(tmp, "rev-parse", "--git-dir")
+                self.assertEqual(len(tree._git(tmp, "hash-object", "--stdin", stdin=b"x\n").strip()), 40)
+            calls = [c for c in m.call_args_list if c.args and list(c.args[0][:1]) == ["git"]]
+            self.assertEqual(len(calls), 2, m.call_args_list)
+            for c in calls:
+                self.assertEqual((c.kwargs.get("env") or {}).get("GIT_TERMINAL_PROMPT"), "0", c)
+            self.assertIs(calls[0].kwargs.get("stdin"), subprocess.DEVNULL)
+            self.assertNotIn(calls[1].kwargs.get("stdin"), (None, subprocess.DEVNULL, subprocess.PIPE))   # 임시 파일
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_file_at_rev_spelling_blob_only(self):
+        """S12 다섯째 반증 B-casefold-dir: 커밋 판의 철자는 파일 항목에서만 ``lower`` 로 찾는다. 대소문자만 다른 폴더의 트리 목록이나
+        파일 시스템이 다른 파일로 보는 이름(``straße`` · ``strasse``)을 본문으로 내지 않는다. 대소문자만 다른 파일은 찾는다(대조)."""
+        from cldlib import tree
+        tmp = tempfile.mkdtemp(prefix="cld_s12_")
+        try:
+            git = _git_repo(tmp)
+            os.makedirs(os.path.join(tmp, "changelog.md"))
+            _w(os.path.join(tmp, "changelog.md", "x"), "x\n")
+            _w(os.path.join(tmp, "straße.md"), "sz\n")
+            _w(os.path.join(tmp, "Notes.md"), "n\n")
+            subprocess.run(git + ["add", "-A"], check=True, timeout=60)
+            subprocess.run(git + ["commit", "-qm", "a"], check=True, timeout=60)
+            self.assertIsNone(tree.file_at_head(os.path.join(tmp, "CHANGELOG.md")))
+            self.assertIsNone(tree.file_at_head(os.path.join(tmp, "strasse.md")))
+            self.assertEqual(tree.file_at_head(os.path.join(tmp, "notes.md")), b"n\n")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+@unittest.skipUnless(shutil.which("git"), "git 이 없다")
+class TestS12Ship(_ShipRepo):
+    """S12: code_paths 일부 누락(T-25 ①) · 게이트 정의 지문(T-25 ③) · 앞 v 판 머리(T-24 ③)."""
+
+    def ship(self, version: str = "0.1.0", g: str | None = None, base: str | None = None) -> tuple[dict[int, list[str]], str]:
+        r = _run(["ship", "check", version, *(["--gates", g] if g else []), *(["--base-gates", base] if base else [])], self.tmp)
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        return _marks(r.stdout), r.stdout
+
+    def test_code_paths_partly_missing_warns(self):
+        """T-25 ①: 한 항목이라도 추적 파일에 맞지 않으면 ship check 4 · status · doctor 가 ⚠ 로 알린다(0.4.0 은 ✓ 만 냈다)."""
+        self.edit(self.cfgp, 'code_paths = ["src"]', 'code_paths = ["src", "LIB"]')
+        c2 = self.commit("cfg")
+        self.assertEqual(self.record(self.gates(), c2, self.c1).returncode, 0)
+        self.commit("ledger")
+        m, out = self.ship()
+        self.assertEqual(m[4], ["✓", "⚠"], out)
+        self.assertIn("code_paths 의 ['LIB'] 는 추적 파일에 맞지 않는다", out)
+        self.assertIn("⚠ code_paths 의 ['LIB']", _run(["status"], self.tmp).stdout)
+        self.assertIn("| code_paths | ⚠ | code_paths 의 ['LIB']", _run(["doctor"], self.tmp).stdout)
+        self.edit(self.cfgp, 'code_paths = ["src", "LIB"]', 'code_paths = ["src"]')        # 대조: 모두 맞으면 ⚠ 가 없다
+        self.commit("cfg2")
+        m, out = self.ship()
+        self.assertEqual(m[4], ["✓"], out)
+        self.assertNotIn("⚠ code_paths", _run(["status"], self.tmp).stdout)
+        self.assertIn("| code_paths | ✓", _run(["doctor"], self.tmp).stdout)
+        self.edit(self.cfgp, 'code_paths = ["src"]', 'code_paths = ["src", "src/*.py", "LIB"]')   # S12 비평 INV-2: glob 항목은
+        self.commit("cfg3")                                                                        # ls-tree 로 맞추지 않는다
+        m, out = self.ship()
+        self.assertEqual(m[4], ["✓", "⚠"], out)
+        self.assertIn("code_paths 의 ['LIB'] 는 추적 파일에 맞지 않는다", out)
+        self.assertIn("| code_paths | ⚠ | code_paths 의 ['LIB']", _run(["doctor"], self.tmp).stdout)
+        self.edit(self.cfgp, '"src/*.py", "LIB"]', '"src/*.py"]')
+        self.commit("cfg4")
+        self.assertIn("| code_paths | ✓ | 글자 항목 1 개 모두 HEAD 의 추적 파일에 맞는다 · glob 항목 ['src/*.py'] 는 보지 않는다",
+                      _run(["doctor"], self.tmp).stdout)
+        self.assertEqual(self.ship()[0][4], ["✓"])
+
+    def test_code_paths_none_tracked_doctor_not_ok(self):
+        """S12 넷째 반증 D-doctor: 어느 항목도 HEAD 의 추적 파일에 맞지 않으면(glob 만 · 틀린 이름) doctor 는 ✓ 가 아니라 ⚠ 다.
+        ship check 4 가 그 설정에서 ✗ 로 멈추기 때문이다. git 이 받지 않는 pathspec 매직은 ℹ 다."""
+        self.assertEqual(self.record(self.gates(), self.c1, self.c1).returncode, 0)
+        self.commit("ledger")
+        cur = '["src"]'
+        for paths in ('["src/*.py"]', '["sr?"]', '["LIB"]'):
+            self.edit(self.cfgp, f"code_paths = {cur}", f"code_paths = {paths}")
+            cur = paths
+            self.commit("cfg " + paths)
+            self.assertIn(f"| code_paths | ⚠ | code_paths {json.loads(paths)} 가 HEAD 의 추적 파일에 하나도 맞지 않는다",
+                          _run(["doctor"], self.tmp).stdout, paths)
+            m, out = self.ship()
+            self.assertEqual(m[4][0], "✗", out)
+        self.edit(self.cfgp, f"code_paths = {cur}", 'code_paths = [":(glob)src/**"]')
+        self.commit("cfg magic")
+        self.assertIn("| code_paths | ℹ | HEAD 와 대 보지 못했다", _run(["doctor"], self.tmp).stdout)
+        self.edit(self.cfgp, 'code_paths = [":(glob)src/**"]', 'code_paths = ["src\\u0000x"]')   # 다섯째 반증 A-nul: NUL 이 든 항목도
+        r = _run(["doctor"], self.tmp)                                                              # rc 0 · ℹ(«설정을 읽으면 exit 0»)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("| code_paths | ℹ | HEAD 와 대 보지 못했다", r.stdout)
+        self.edit(self.cfgp, 'code_paths = ["src\\u0000x"]', 'code_paths = ["src"]')   # 대조: 맞으면 ✓
+        self.commit("cfg back")
+        self.assertIn("| code_paths | ✓ | 1 항목 모두", _run(["doctor"], self.tmp).stdout)
+
+    def test_gate_definition_digest_unit(self):
+        """T-25 ③: 지문은 판정 · 돌리는 칸만 본다 — 순서 · env 순서 · group · timeout · watches 는 바꾸지 않는다."""
+        import dataclasses
+        from cldlib import gates as gm
+        g = dataclasses.replace(self.cfg().gates[-1], env=(("A", "1"), ("B", "2")))
+        other = dataclasses.replace(g, name="other")
+        d0 = gm.definition_digest((g, other))
+        self.assertEqual(gm.definition_digest((other, g)), d0)
+        self.assertEqual(gm.definition_digest((dataclasses.replace(g, env=(("B", "2"), ("A", "1")), group=9, timeout=5,
+                                                                   watches=("x/**",)), other)), d0)
+        for k, v in (("cmd", g.cmd + ("-x",)), ("expect", "PASS"), ("reject", "FAIL"), ("count", r"(\d+)"), ("count_min", 1),
+                     ("count_eq", 2), ("needs_git", not g.needs_git), ("env", (("A", "2"), ("B", "2"))), ("cwd", "src")):
+            self.assertNotEqual(gm.definition_digest((dataclasses.replace(g, **{k: v}), other)), d0, k)
+        self.assertNotEqual(gm.definition_digest((g,)), d0)                                 # 게이트 하나를 빼도 바뀐다
+
+    def test_gate_definition_digest_checks(self):
+        """T-25 ③: 증거의 지문이 지금 설정과 다르면 check 5 · ship check 5 · verify record 가 받지 않는다.
+        지문 없는 옛 증거 · 추적하지 않는 설정은 받되 ship check 5 에 ℹ 를 붙인다(분류 문서 4 절 결정 · check · verify record 는 알리지 않는다)."""
+        from cldlib import gates as gm
+        self.append(self.cl, "\n## [0.1.0] - 2026-12-07\n\n- 첫 판\n")
+        self.commit("0.1.0")
+        g = self.gates()
+        js = json.loads(Path(g, "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(js["gates_digest"], gm.definition_digest(self.cfg().gates))
+        self.assertEqual(self.ship(g=g)[0][5], ["✓"])
+        self.edit(self.cfgp, "print('PASS')", "print('PASS', 1)")                       # 게이트 정의를 바꾼다(커밋 전)
+        m, out = self.ship(g=g)
+        self.assertEqual(m[5], ["✗"], out)
+        self.assertIn("게이트 정의가 지금 설정과 다르다", out)
+        chk = _run(["check", "--gates", g], self.tmp)
+        self.assertIn("게이트 정의가 지금 설정과 다르다", chk.stdout)
+        r = self.record(g)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("게이트 정의가 지금 설정과 다르다", r.stderr)
+        self.edit(self.cfgp, "print('PASS', 1)", "print('PASS')")
+        old = os.path.join(self.out, "old")                                               # 0.4.0 증거 꼴 — 지문 칸이 없다
+        shutil.copytree(g, old)
+        del js["gates_digest"]
+        Path(old, "summary.json").write_text(json.dumps(js, ensure_ascii=False), encoding="utf-8")
+        m, out = self.ship(g=old)
+        self.assertEqual(m[5], ["✓", "ℹ"], out)
+        self.assertIn("게이트 정의 지문이 없는 증거다", out)
+        with open(os.path.join(self.tmp, ".gitignore"), "a", encoding="utf-8") as f:     # 설정을 추적하지 않는 저장소
+            f.write("\n.cld/config.toml\n")
+        subprocess.run(self.git + ["rm", "-q", "--cached", ".cld/config.toml"], check=True, timeout=60)
+        self.commit("untrack config")
+        m, out = self.ship(g=self.gates())
+        self.assertEqual(m[5], ["✓", "ℹ"], out)
+        self.assertIn("설정이 커밋에 묶이지 않는다", out)
+
+    def test_gate_definition_digest_pair(self):
+        """T-25 ③: 짝 증거의 장부 head 실행이 지금 게이트 정의와 다르면 ✗ 다(장부 뒤 설정을 바꾼 커밋)."""
+        self.append(self.cfgp, _gate_toml("src", "print('PASS src')", 'watches = ["src/**"]\n'))
+        self.append(self.cl, "\n## [0.1.0] - 2026-12-07\n\n- 첫 판\n")
+        h = self.commit("0.1.0")
+        full = self.gates()
+        self.assertEqual(self.record(full, h, self.c1).returncode, 0)
+        self.commit("ledger V-01")
+        m, out = self.ship(g=self.gates("--changed", h), base=full)
+        self.assertEqual(m[5], ["✓"], out)                                                # 대조: 정의가 같으면 짝이 선다
+        self.edit(self.cfgp, "print('PASS')", "print('PASS', 2)")
+        self.commit("gate def")
+        m, out = self.ship(g=self.gates("--changed", h), base=full)
+        self.assertEqual(m[5], ["✗"], out)
+        self.assertIn("게이트 정의가 지금 설정과 다르다", out)
+
+    def test_record_past_head_digest_hint(self):
+        """T-25 ③ · S12 검토: --head 가 HEAD 가 아니고 그 뒤에 게이트 정의가 바뀌었으면 verify record 는 거부하고 범위를 넓히라고 알린다."""
+        self.append(self.cl, "\n- h\n")
+        h = self.commit("h")
+        g = self.gates("--tree", h)
+        self.edit(self.cfgp, "print('PASS')", "print('PASS', 4)")
+        self.commit("gate def")
+        r = self.record(g, h, self.c1)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("게이트 정의가 지금 설정과 다르다", r.stderr)
+        self.assertIn("범위를 HEAD 까지 넓혀 검증한다", r.stderr)
+        r = self.record(self.gates(), "HEAD", self.c1)                                     # 대조: HEAD 까지 넓히면 기록한다
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_record_digest_hint_needs_committed_change(self):
+        """S12 재검토: 힌트는 --head 뒤 커밋이 정의를 바꾼 때만 낸다 — 작업 트리 설정만 고쳤거나 --head 가 HEAD 면 내지 않는다(거부는 같다)."""
+        self.append(self.cl, "\n- h\n")
+        h = self.commit("h")
+        g = self.gates("--tree", h)
+        self.append(self.cl, "\n- k\n")
+        self.commit("k")
+        self.edit(self.cfgp, "print('PASS')", "print('PASS', 5)")                        # 커밋하지 않는다
+        r = self.record(g, h, self.c1)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("게이트 정의가 지금 설정과 다르다", r.stderr)
+        self.assertNotIn("범위를 HEAD 까지 넓혀", r.stderr)
+        h2 = self.commit("gate def")                                                       # 정의를 커밋했고 --head 가 HEAD 다
+        r = self.record(g, h2, self.c1)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("게이트 정의가 지금 설정과 다르다", r.stderr)
+        self.assertNotIn("범위를 HEAD 까지 넓혀", r.stderr)
+        r = self.record(g, h, self.c1)                                                     # 대조: --head 뒤 커밋이 바꿨으면 낸다
+        self.assertIn("범위를 HEAD 까지 넓혀 검증한다", r.stderr)
+        self.append(self.cfgp, "\n# 주석만 고친다(커밋하지 않는다)\n")                     # S12 반증 cli-A2: 그래도 낸다
+        r = self.record(g, h, self.c1)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("범위를 HEAD 까지 넓혀 검증한다", r.stderr)
+        self.commit("comment")                                                             # 반증 cli2-1b: 주석만 커밋하고
+        self.edit(self.cfgp, "print('PASS', 5)", "print('PASS', 6)")                       # 정의는 작업 트리에서만 고치면 내지 않는다
+        r = self.record(g, h, self.c1)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("범위를 HEAD 까지 넓혀", r.stderr)
+
+    def test_record_digest_hint_case_spelled_config(self):
+        """S12 반증 cli2-2b: 설정의 추적 철자가 대소문자만 달라도(.cld/Config.toml) HEAD 판 정의를 찾아 힌트를 낸다."""
+        subprocess.run(self.git + ["mv", "-f", ".cld/config.toml", ".cld/Config.toml"], check=True, timeout=60)
+        if not os.path.exists(self.cfgp):
+            self.skipTest("대소문자를 가리는 파일 시스템")
+        self.commit("case")
+        self.append(self.cl, "\n- h\n")
+        h = self.commit("h")
+        g = self.gates("--tree", h)
+        self.edit(self.cfgp, "print('PASS')", "print('PASS', 5)")
+        self.commit("gate def")
+        r = self.record(g, h, self.c1)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("범위를 HEAD 까지 넓혀 검증한다", r.stderr)
+
+    def test_record_digest_hint_committed_config_unreadable(self):
+        """S12 셋째 반증 A-1 · B-1: HEAD 의 설정이 load 를 지나지 못하면(BOM · 틀린 키 · 표가 아닌 게이트) 힌트를 내지 않는다.
+        힌트대로 `gates run --tree HEAD` 를 돌 수 없기 때문이다. 트레이스백 없이 거부 사유만 낸다."""
+        self.append(self.cl, "\n- h\n")
+        h = self.commit("h")
+        g = self.gates("--tree", h)
+        good = Path(self.cfgp).read_text(encoding="utf-8").replace("print('PASS')", "print('PASS', 7)")
+        for bad in ("\ufeff" + good, good.replace("git_write = true", 'git_write = "yes"', 1),
+                    'gates = ["python -m unittest"]\n' + good[:good.index("\n[[gates]]")] + "\n"):
+            _w(self.cfgp, bad)
+            self.commit("bad cfg")
+            _w(self.cfgp, good)                                                            # 작업 트리는 읽히고 정의만 바뀌었다
+            r = self.record(g, h, self.c1)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("게이트 정의가 지금 설정과 다르다", r.stderr)
+            self.assertNotIn("범위를 HEAD 까지 넓혀", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+        self.commit("good cfg")                                                            # 대조: HEAD 설정이 읽히면 낸다
+        self.assertIn("범위를 HEAD 까지 넓혀 검증한다", self.record(g, h, self.c1).stderr)
+
+    def test_record_digest_hint_head_config_unreadable_value(self):
+        """S12 넷째 반증 A-edge2: --head 커밋의 설정이 tomllib 에서 ValueError(4300 자리 넘는 정수)를 내도 트레이스백 · rc 2 없이
+        거부 사유만 낸다."""
+        self.append(self.cl, "\n- h\n")
+        h0 = self.commit("h0")
+        g = self.gates("--tree", h0)
+        good = Path(self.cfgp).read_text(encoding="utf-8")
+        _w(self.cfgp, good.replace("[[gates]]", "[[gates]]\ncount_min = " + "9" * 5000, 1))
+        h = self.commit("huge int")
+        _w(self.cfgp, good.replace("print('PASS')", "print('PASS', 9)"))
+        self.commit("gate def")
+        r = self.record(g, h, self.c1)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("게이트 정의가 지금 설정과 다르다", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_record_digest_hint_head_config_other_spelling(self):
+        """S12 넷째 반증 A-edge1: --head 커밋의 설정 철자가 지금 색인과 대소문자만 달라도 그 커밋의 트리에서 철자를 찾는다.
+        그 정의가 지금 정의와 같으면 힌트를 내지 않는다(A-2 와 같은 경우)."""
+        g = self.gates("--tree", self.c1)                                                  # 옛 정의로 돈 증거
+        subprocess.run(self.git + ["mv", "-f", ".cld/config.toml", ".cld/Config.toml"], check=True, timeout=60)
+        if not os.path.exists(self.cfgp):
+            self.skipTest("대소문자를 가리는 파일 시스템")
+        self.edit(self.cfgp, "print('PASS')", "print('PASS', 8)")
+        self.commit("gate def · Config")
+        self.append(self.cl, "\n- h\n")
+        h = self.commit("h")
+        subprocess.run(self.git + ["mv", "-f", ".cld/Config.toml", ".cld/config.toml"], check=True, timeout=60)
+        self.commit("config 철자 되돌림")
+        r = self.record(g, h, self.c1)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("게이트 정의가 지금 설정과 다르다", r.stderr)
+        self.assertNotIn("범위를 HEAD 까지 넓혀", r.stderr)
+
+    def test_record_digest_hint_head_definition_current(self):
+        """S12 셋째 반증 A-2: --head 커밋의 정의가 지금 정의와 같으면 힌트를 내지 않는다. 범위를 넓힐 것이 아니라 그 커밋에서 다시
+        돌면 된다(옛 정의로 돈 증거를 준 경우)."""
+        g = self.gates("--tree", self.c1)                                                  # 옛 정의로 돈 증거
+        self.edit(self.cfgp, "print('PASS')", "print('PASS', 8)")
+        self.commit("gate def")
+        self.append(self.cl, "\n- h\n")
+        h = self.commit("h")
+        self.append(self.cl, "\n- k\n")
+        self.commit("k")
+        r = self.record(g, h, self.c1)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("게이트 정의가 지금 설정과 다르다", r.stderr)
+        self.assertNotIn("범위를 HEAD 까지 넓혀", r.stderr)
+        r = self.record(self.gates("--tree", h), h, self.c1)                              # 대조: --head 커밋에서 다시 돌면 기록한다
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_gate_definition_digest_pair_head_side(self):
+        """T-25 ③: 짝의 HEAD 쪽(--changed 실행)도 지금 게이트 정의와 대 본다(S12 검토 — 장부 head 쪽만 단언하던 빈틈)."""
+        self.append(self.cl, "\n## [0.1.0] - 2026-12-07\n\n- 첫 판\n")
+        with open(os.path.join(self.tmp, ".gitignore"), "a", encoding="utf-8") as f:     # 설정을 추적하지 않는다 — 고쳐도 트리가 깨끗하다
+            f.write("\n.cld/config.toml\n")
+        subprocess.run(self.git + ["rm", "-q", "--cached", ".cld/config.toml"], check=True, timeout=60)
+        h = self.commit("0.1.0")
+        full = self.gates()
+        self.assertEqual(self.record(full, h, self.c1).returncode, 0)
+        self.commit("ledger V-01")
+        m, out = self.ship(g=self.gates("--changed", h), base=full)
+        self.assertEqual(m[5][0], "✓", out)                                              # 대조: 정의가 같으면 짝이 선다
+        self.edit(self.cfgp, "print('PASS')", "print('PASS', 3)")                       # HEAD 쪽 실행만 다른 정의로 돈다
+        g3 = self.gates("--changed", h)
+        self.edit(self.cfgp, "print('PASS', 3)", "print('PASS')")
+        m, out = self.ship(g=g3, base=full)
+        self.assertEqual(m[5][0], "✗", out)
+        self.assertIn("HEAD 의 증거(--gates): 게이트 정의가 지금 설정과 다르다", out)
+
+    def test_version_heading_with_v(self):
+        """T-24 ③: CHANGELOG «## [v0.1.0]» · 인자 «v0.1.0» · 판 파일 «v0.1.0» 을 같은 판으로 받는다. 태그 명령에 vv 가 없다."""
+        self.append(self.cl, "\n## [v0.1.0] - 2026-12-07\n\n- 첫 판\n")
+        self.commit("v heading")
+        for arg in ("0.1.0", "v0.1.0"):
+            m, out = self.ship(arg)
+            self.assertEqual((m[1], m[2]), (["✓"], ["✓"]), (arg, out))
+            self.assertIn('git tag -a v0.1.0 -m "<한 줄 요약>"', out)
+            self.assertNotIn("vv0.1.0", out)
+            self.assertIn("## [v0.1.0] 절이 있다", out)                                  # 문구는 맞은 머리 그대로(S12 검토)
+        m, out = self.ship("0.1.1")                                                       # 대조: 다른 판은 ✗
+        self.assertEqual((m[1], m[2]), (["✗"], ["✗"]), out)
+        _w(os.path.join(self.tmp, "VERSION"), "v0.1.0\n")
+        self.assertEqual(self.ship()[0][1], ["✓"])
+        m, out = self.ship("v0.1.0")
+        self.assertEqual(m[1], ["✓"])
+        self.assertIn("VERSION = v0.1.0", out)
+
+
+class TestS12Cursor(unittest.TestCase):
+    """S12 검토: Cursor .mdc 바이트 꼴(T-10 ② — doctor · --upgrade-copies 가 이 꼴로 깔린 .mdc 와 대 본다)."""
+
+    def test_cursor_mdc_bytes(self):
+        """머리 넷 · 빈 줄 하나 · 앞 빈 줄을 뗀 본문. 꼴이 바뀌면 이미 깔린 저장소의 .mdc 가 모두 «다름» 이 된다."""
+        from cldlib import copies
+        got = {rel: w for w, rel, _r in copies.cursor_sources({}, ["git"])}
+        for rel, src, always in ((".cursor/rules/cld-git.mdc", os.path.join(ROOT, "rules", "cld-git.md"), "true"),
+                                 (".cursor/rules/cld-severity.mdc", os.path.join(ROOT, "skills", "cld-severity", "SKILL.md"), "false")):
+            head, body = Path(src).read_text(encoding="utf-8").split("\n---\n", 1)
+            desc = next(l.split(":", 1)[1].strip().strip('"') for l in head.splitlines() if l.startswith("description:"))
+            want = f"---\ndescription: {json.dumps(desc, ensure_ascii=False)}\nglobs:\nalwaysApply: {always}\n---\n\n{body.lstrip()}"
+            self.assertEqual(got[rel], want.encode("utf-8"), rel)
+
+
+class TestS12Install(InitedRepo):
+    """S12: 사본 하네스의 바이트코드(T-49) · Cursor 변환의 doctor · 갱신(T-10 ②) · 훅이 실리는 폴더 알림(T-21)."""
+
+    def test_copied_harness_writes_no_bytecode(self):
+        """T-49: 사본 하네스(.cld/harness/cld.py)로 돈 명령은 __pycache__ 를 남기지 않는다(작업 트리 · 게이트 증거를 더럽히지 않는다)."""
+        h = os.path.join(self.tmp, ".cld", "harness")
+        env = {k: v for k, v in _env(PYTHONIOENCODING="utf-8").items() if k.upper() != "PYTHONDONTWRITEBYTECODE"}
+        pyc = lambda: [d for d, _s, _f in os.walk(h) if os.path.basename(d) == "__pycache__"]   # noqa: E731
+        self.assertEqual(pyc(), [])
+        ev = json.dumps({"cwd": self.tmp, "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "git push"}})
+        for args, stdin in ((["status"], ""), (["hook", "pre-bash"], ev), (["doctor"], "")):
+            r = subprocess.run([sys.executable, os.path.join(h, "cld.py"), *args], cwd=self.tmp, input=stdin, capture_output=True,
+                               text=True, encoding="utf-8", env=env, timeout=120)
+            self.assertIn(r.returncode, (0, 1), (args, r.stderr))
+        self.assertEqual(pyc(), [])
+        subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import cldlib.cli", h], env=env,
+                       capture_output=True, check=True, timeout=120)
+        self.assertNotEqual(pyc(), [])                                                    # 대조: 직접 import 하면 쓴다(공허하지 않다)
+
+    def test_cursor_doctor_and_upgrade(self):
+        """T-10 ②: doctor 가 Cursor 변환을 대 보고, --upgrade-copies 가 스킬 .mdc 는 고치고 규칙 .mdc 는 --force-rules 때만 고친다.
+        0.4.0 은 둘 다 보지 않아 새 스킬(cld-severity)의 .mdc 가 갱신으로 생기지 않았다."""
+        plain = tempfile.mkdtemp(prefix="cld_s12_")
+        tmp = tempfile.mkdtemp(prefix="cld_s12_")
+        try:
+            self.assertEqual(_install(plain).returncode, 0)
+            self.assertIn("| Cursor | ℹ | Cursor 변환 없음", _run(["doctor"], plain).stdout)   # 깔지 않았으면 ℹ
+            self.assertEqual(_install(tmp, "--cursor").returncode, 0)
+            self.assertIn("| Cursor | ✓", _run(["doctor"], tmp).stdout)
+            skill, rule = Path(tmp, ".cursor", "rules", f"{SEVERITY}.mdc"), Path(tmp, ".cursor", "rules", "cld-process.mdc")
+            skill.unlink()                                                                # 0.4.0 Cursor 설치 꼴: 새 스킬 .mdc 가 없다
+            _w(str(rule), rule.read_text(encoding="utf-8") + "\n손 수정\n")
+            d = _run(["doctor"], tmp).stdout
+            self.assertIn("| Cursor | ⚠", d)
+            self.assertIn(f"없음 .cursor/rules/{SEVERITY}.mdc", d)
+            self.assertRegex(d, r"다름\(줄 \+\d+\) \.cursor/rules/cld-process\.mdc")
+            r = _run(["init", "--target", tmp, "--upgrade-copies"], tmp)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(skill.is_file())
+            self.assertIn("손 수정", rule.read_text(encoding="utf-8"))                       # 규칙 .mdc 는 그대로 둔다
+            self.assertIn("--force-rules", r.stdout)
+            r = _run(["init", "--target", tmp, "--upgrade-copies", "--force-rules"], tmp)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("손 수정", rule.read_text(encoding="utf-8"))
+            self.assertTrue(Path(str(rule) + ".cldbak").is_file())
+            self.assertIn("| Cursor | ✓", _run(["doctor"], tmp).stdout)
+        finally:
+            shutil.rmtree(plain, ignore_errors=True)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_install_notes_hooks_only_in_target(self):
+        """T-21: 복사 설치는 훅이 설치한 폴더에서 연 세션에만 실린다고 알린다(--no-hooks 면 알리지 않는다)."""
+        a, b = tempfile.mkdtemp(prefix="cld_s12_"), tempfile.mkdtemp(prefix="cld_s12_")
+        try:
+            r = _install(a)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(f"이 폴더({a})에서 연 세션에만 실린다", r.stdout)
+            self.assertIn("하위 폴더에서 연 세션에는 훅이 없고", r.stdout)
+            r = _install(b, "--no-hooks")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("에서 연 세션에만 실린다", r.stdout)
+        finally:
+            shutil.rmtree(a, ignore_errors=True)
+            shutil.rmtree(b, ignore_errors=True)
+        self.assertIn("하위 폴더에서 연 세션에는 훅이 없고", Path(ROOT, "README.md").read_text(encoding="utf-8"))
+        self.assertIn("설치한 폴더에서 연 세션에만 실린다", Path(ROOT, "skills", "cld-init", "SKILL.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
