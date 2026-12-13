@@ -721,6 +721,31 @@ class TestHooks(InitedRepo):
         out = json.loads(_run(["hook", "pre-bash"], self.tmp, json.dumps(ev)).stdout)
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
 
+    def test_multiline_deny_names_cause_and_alternative(self):
+        """V6(사용자 결정 2026-12-13): 여러 줄 명령을 git 가드가 거부하면 원인(글 줄)과 대안(Write 도구)을 적는다.
+
+        T-55 사실 12(PowerShell here-string 으로 python 에 먹인 git(…) 도우미 줄)와 V6 FD-1(글 줄 안 붙여 쓴 괄호)이
+        그 꼴이다. 한 줄 명령과 guard.extra_deny 의 거부에는 붙이지 않는다.
+        """
+        script = "import subprocess\ndef git(*a):\n    return subprocess.check_output(['git', *a], text=True)\nprint(git('log', '-1'))\n"
+        cases = [("PowerShell", "@'\n" + script + "'@ | python -", True),
+                 ("PowerShell", "@'\r" + script.replace("\n", "\r") + "'@ | python -", True),     # 줄마다 판은 홀 CR 로도 나눈다
+                 ("Bash", "cat > note.md <<'EOF'\n태그는 사용자가 단다(git tag -a v1).\nEOF", True),
+                 ("Bash", "git push origin main", False)]
+        for tool, cmd, hint in cases:
+            ev = {"cwd": self.tmp, "tool_name": tool, "tool_input": {"command": cmd}}
+            out = json.loads(_run(["hook", "pre-bash"], self.tmp, json.dumps(ev)).stdout)["hookSpecificOutput"]
+            self.assertEqual(out["permissionDecision"], "deny", cmd)
+            for part in ("글 줄을 명령으로 읽었을 수 있다", "Write 도구", "git 쓰기는 파일로 옮겨 돌리지 않는다"):   # 원인 · 대안 · 우회 금지
+                (self.assertIn if hint else self.assertNotIn)(part, out["permissionDecisionReason"], cmd)
+        cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        good = Path(cfgp).read_text(encoding="utf-8")
+        Path(cfgp).write_text(good.replace("extra_deny = []", "extra_deny = ['\\bpip\\s+install\\b']", 1), encoding="utf-8")
+        ev = {"cwd": self.tmp, "tool_name": "Bash", "tool_input": {"command": "echo a\npip install x"}}
+        out = json.loads(_run(["hook", "pre-bash"], self.tmp, json.dumps(ev)).stdout)["hookSpecificOutput"]
+        self.assertIn("guard.extra_deny", out["permissionDecisionReason"])
+        self.assertNotIn("Write 도구", out["permissionDecisionReason"])
+
     def test_reason_without_git_rule(self):
         os.remove(os.path.join(self.tmp, ".claude", "rules", "cld-git.md"))
         ev = {"cwd": self.tmp, "tool_name": "Bash", "tool_input": {"command": "git commit -m x"}}

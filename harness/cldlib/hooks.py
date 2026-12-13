@@ -1685,10 +1685,12 @@ def pre_bash() -> int:
     git_on = cfg.guard_git if cfg is not None else cfgmod.GUARD_GIT_DEFAULT
     extra = cfg.guard_extra_deny if cfg is not None else ()
     shell = {"Bash": "bash", "PowerShell": "ps"}.get(tool, "")   # 모르면 두 셸을 다 본다
+    git_reason = None
     if worktree:
         reason = f"git worktree 만들기({tool} 도구{'' if tool == 'EnterWorktree' else f' · isolation={iso}'})" if git_on else None
     else:
-        reason = (git_write_reason(cmd, shell=shell) if git_on else None) or _deny_extra(extra, cmd)
+        git_reason = git_write_reason(cmd, shell=shell) if git_on else None
+        reason = git_reason or _deny_extra(extra, cmd)
     if reason:
         rule = (".claude/rules/cld-git.md" if os.path.isfile(os.path.join(root, ".claude", "rules", "cld-git.md"))
                 else "closed-loop-dev git 가드 · 설정 guard.git_write")
@@ -1697,6 +1699,12 @@ def pre_bash() -> int:
         if worktree:
             text += (" 격리된 사본이 필요하면 `python .cld/harness/cld.py tree <rev> --out <스크래치>` 로 만든 사본에서 돈다"
                      "(에이전트는 읽기 전용으로 띄운다).")
+        elif git_reason and ("\n" in cmd or "\r" in cmd):
+            # V6(사용자 결정 2026-12-13): 줄마다 판(줄은 \n · \r 로 나눈다)은 heredoc · here-string 본문의 글 줄도 명령으로
+            # 읽어 닫히는 쪽으로 틀린다(T-55 사실 12 · 16 · 19). 화면만 보고 대안을 찾게 원인과 대안을 적는다(스킬 cld-severity 1 절)
+            text += (" 여러 줄 명령이면 heredoc · here-string · 여러 줄 따옴표 인자의 글 줄을 명령으로 읽었을 수 있다. git 쓰기가 아닌 글"
+                     "(문서 · 메시지 초안 · git 을 읽기만 하는 분석 스크립트)은 Write 도구로 파일에 쓰고, 스크립트는 그 파일로"
+                     " 돌린다(`python a.py`). git 쓰기는 파일로 옮겨 돌리지 않는다.")
         if err:
             text += f" 설정 오류: {err}"
         _emit({"hookSpecificOutput": {
