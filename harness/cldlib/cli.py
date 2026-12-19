@@ -119,7 +119,8 @@ def cmd_init(a) -> int:
 
 def cmd_status(a) -> int:
     cfg = _load(a.root)
-    print(status.render_all(cfg, status.collect_all(cfg, a.docset), short=a.short, repo=status.collect_repo(cfg)))
+    print(status.render_all(cfg, status.collect_all(cfg, a.docset), short=a.short, repo=status.collect_repo(cfg),
+                            place=status.collect_place(cfg)))
     return 0
 
 

@@ -1734,14 +1734,19 @@ def session_start() -> int:
         repo: Optional[str] = statusmod.collect_repo(cfg)
     except Exception as e:  # noqa: BLE001 — 훅은 세션을 막지 않는다. 사유는 그 줄에 남긴다
         repo = f"⚠ 검증 장부 줄을 읽지 못했다: {type(e).__name__}: {e}"
+    try:                    # 위치 줄도 따로 읽는다 — 까닭은 장부 줄과 같다
+        place: Optional[str] = statusmod.collect_place(cfg)
+    except Exception as e:  # noqa: BLE001 — 훅은 세션을 막지 않는다. 사유는 그 줄에 남긴다
+        place = f"⚠ 위치 줄을 읽지 못했다: {type(e).__name__}: {e}"
     try:                    # 장부 줄은 짧은 꼴의 맨 끝 줄이다(render_all) — 따로 붙여 자를 때도 남긴다(T-29)
-        text = statusmod.render_all(cfg, statusmod.collect_all(cfg), short=True)
+        text = statusmod.render_all(cfg, statusmod.collect_all(cfg), short=True, place=place)
     except Exception as e:  # noqa: BLE001 — 훅은 세션을 막지 않는다. 사유는 문맥으로 남긴다
         text = f"[closed-loop-dev] 상태를 읽지 못했다: {type(e).__name__}: {e}"
     ledger_line = f"\n  {repo}" if repo else ""
     tail = ("\n  폐루프: 마스터 세션(일정 · 프롬프트 · 결정) → 디벨롭 세션(프롬프트로 연다 · 한 Phase) → 독립 검증 세션(필요할 때만 · 출하 직전 필수)"
             " → 마스터 세션. 분석 세션(마스터가 열 때만 · 질문 하나)은 확인하지 않은 사실을 재서 리포트로 마스터 세션에 돌려준다."
-            " 프롬프트(cld-head) 없이 연 세션은 마스터 세션이다(스킬 cld-master). 규칙: .claude/rules/cld-*.md")
+            " 프롬프트(cld-head)나 작업 배정(다른 에이전트 · 도구가 준 지시)으로 시작한 세션은 마스터 세션이 아니다. 받은 범위만 한다."
+            " 둘 다 없이 주 작업 폴더에서 연 세션이 마스터 세션이다(스킬 cld-master). 규칙: .claude/rules/cld-*.md")
     if len(text) + len(ledger_line) + len(tail) > CONTEXT_MAX:
         cut = "\n  … 잘렸다 — 전체는 `python .cld/harness/cld.py status`"
         if len(ledger_line) > CONTEXT_MAX // 4:          # 장부 줄이 상한을 다 먹지 않게(실제 줄은 백여 자)

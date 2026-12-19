@@ -24,7 +24,7 @@ flowchart LR
 | 단계 | 스킬 | 하네스 | 누가 |
 |---|---|---|---|
 | 틀 깔기 | `cld-init` | `cld.py init` | 한 번 |
-| 일정 · 진행 관리 | `cld-master` | `cld.py status` · `ship check` | 마스터 세션(프롬프트 없이 연 세션 · 오래 간다) |
+| 일정 · 진행 관리 | `cld-master` | `cld.py status` · `ship check` | 마스터 세션(프롬프트 · 작업 배정 없이 연 세션 · 오래 간다) |
 | 계획 · Phase 나누기 | `cld-plan` | `cld.py status` | 마스터 세션 |
 | 세션 프롬프트 | `cld-prompt` | `cld.py prompt build <id>` | 마스터 세션 |
 | 구현 | `cld-implement` | `cld.py gates plan` · `gates run --changed HEAD` · `handover new` · `handover check` · `check` | 디벨롭 세션 |
@@ -255,7 +255,7 @@ Python 3.11+ 표준 라이브러리만 쓴다. 대상 저장소에서 `python .c
 | 명령 | 하는 일 |
 |---|---|
 | `--set <셋>` (명령 앞) | 문서 셋을 고른다. `status` · `prompt` · `handover` · `check` 가 쓴다. 없으면 기본 셋(`[docs]`) — `status` 는 활성 셋 전부 |
-| `status [--short]` | 셋마다 Phase 표(완료 · 다음) · 긴 꼴은 문서 자리(결정 기록 포함) · 인수인계 맨 위 항목과 그 판정 줄 · 다음 Phase 의 프롬프트 절 유무 · 못 읽는 머리 · 일정 표의 목표일 지남(⚠) · 바깥 대기 표의 처리 전 건수와 가장 오래된 요청. 셋 묶음 뒤에 검증 장부 한 줄(«직전 V-NN 뒤 커밋 N개(코드 M개)» · 장부가 없으면 ℹ) |
+| `status [--short]` | 위치(브랜치 · 딸린 워크트리면 주 작업 폴더) · 셋마다 Phase 표(완료 · 다음) · 긴 꼴은 문서 자리(결정 기록 포함) · 인수인계 맨 위 항목과 그 판정 줄 · 다음 Phase 의 프롬프트 절 유무 · 못 읽는 머리 · 일정 표의 목표일 지남(⚠) · 바깥 대기 표의 처리 전 건수와 가장 오래된 요청. 셋 묶음 뒤에 검증 장부 한 줄(«직전 V-NN 뒤 커밋 N개(코드 M개)» · 장부가 없으면 ℹ) |
 | `prompt build <id> [--mode 🔴\|🟡\|🟢] [--out f]` | 머리 + 공통 블록 + Phase 블록(+ 🔴 · 🟡 면 다중 에이전트 블록). 머리 열 줄 초과 · 🟢/🟡 의 울트라코드 낱말 · 블록 누락을 막는다. 머리 첫 줄의 모드 이모지가 고른 모드와 다르면 첫 줄을 고른 모드로 맞추고 알린다. 기본 셋이 아니면 기본 머리에 셋 안내 줄을 넣는다. 조립본이 `total_warn_lines` 를 넘거나 그 셋의 세 문서에 커밋 안 된 변경이 있으면(문서가 든 git 저장소 기준) stderr 로 경고한다 |
 | `handover new --phase <id> --title <t>` · `handover check [--phase id]` | 맨 위에 네 칸 틀 · 네 칸 유무 · 순서 · 빈 칸 · 자리표시 · 판정 줄(`require_verdict`) · 필수 줄(`required_lines`) · 줄 수 · 글자 수 · 머리 길이 · 못 읽는 머리. 커밋 단계는 `--phase "P4 C2"` |
 | `check [--phase id] [--gates d]` | 끝내기 점검(읽기만) — 아래 «끝내기 · 출하 점검». ✗ 가 있으면 exit 1 |

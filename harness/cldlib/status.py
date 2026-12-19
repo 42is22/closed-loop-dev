@@ -258,6 +258,20 @@ def collect_repo(cfg: Config) -> str:
     return f"검증: {where} 뒤 커밋 {len(s.commits)}개(코드 {len(s.code)}개{basis})"
 
 
+def collect_place(cfg: Config) -> str:
+    """설정 루트의 위치 한 줄 — 브랜치 · 딸린 워크트리인가. git 저장소가 아니면 빈 문자열(옛 출력). git 오류는 ⚠ 로 적는다."""
+    try:
+        p = tree.place(cfg.root)
+    except tree.TreeError as e:
+        return f"⚠ 위치: 브랜치를 읽지 못했다 — {e}"
+    if p is None:
+        return ""
+    line = "위치: " + (f"브랜치 {p.branch}" if p.branch else "브랜치 없음(분리된 HEAD)")
+    if p.main:
+        line += f" · 딸린 워크트리(주 작업 폴더 {p.main}) — 지시 없이 열렸으면 역할을 사용자에게 묻는다"
+    return line
+
+
 def _phase_section_ids(doc_text: str) -> tuple[set[str], set[str]]:
     """(```cld-body 를 가진 절(Phase 절)의 id, 울타리가 닫히지 않아 가르지 못한 절의 id)."""
     lines = mdtext.split_lines(doc_text)
@@ -354,9 +368,14 @@ def _issues_line(cfg: Config) -> list[str]:
     return [f"  ℹ 이슈 접수: {cfg.issues_repo} — 열린 이슈는 여기서 세지 않는다(스킬 cld-issue)"]
 
 
-def render(cfg: Config, st: Status, short: bool = False, repo: Optional[str] = None) -> str:
-    """한 셋의 상태. ``repo`` 는 ``collect_repo`` 의 저장소 단위 줄(없으면 내지 않는다)."""
-    out = [f"[closed-loop-dev] {cfg.project} — 폐루프 상태", *_body(cfg, st, short), *_issues_line(cfg)]
+def _head(cfg: Config, place: Optional[str]) -> list[str]:
+    """머리 줄과 위치 줄. 위치 줄을 맨 앞에 두어 세션 시작 문맥을 잘라도 남게 한다."""
+    return [f"[closed-loop-dev] {cfg.project} — 폐루프 상태", *([f"  {place}"] if place else [])]
+
+
+def render(cfg: Config, st: Status, short: bool = False, repo: Optional[str] = None, place: Optional[str] = None) -> str:
+    """한 셋의 상태. ``repo`` 는 ``collect_repo`` 의 저장소 단위 줄, ``place`` 는 ``collect_place`` 의 위치 줄(없으면 내지 않는다)."""
+    out = [*_head(cfg, place), *_body(cfg, st, short), *_issues_line(cfg)]
     if repo:
         out.append(f"  {repo}")
     if not short:
@@ -364,11 +383,12 @@ def render(cfg: Config, st: Status, short: bool = False, repo: Optional[str] = N
     return "\n".join(out)
 
 
-def render_all(cfg: Config, pairs: list[tuple[Config, Status]], short: bool = False, repo: Optional[str] = None) -> str:
+def render_all(cfg: Config, pairs: list[tuple[Config, Status]], short: bool = False, repo: Optional[str] = None,
+               place: Optional[str] = None) -> str:
     """셋 묶음을 잇는다. 설정에 셋이 하나뿐이면 ``render`` 와 같다(옛 출력). ``repo`` 는 셋 묶음 뒤에 한 번 낸다."""
     if len(cfg.docsets) <= 1 and len(pairs) == 1:
-        return render(pairs[0][0], pairs[0][1], short, repo)
-    out = [f"[closed-loop-dev] {cfg.project} — 폐루프 상태"]
+        return render(pairs[0][0], pairs[0][1], short, repo, place)
+    out = _head(cfg, place)
     if not pairs:
         out.append("  ⚠ 활성 문서 셋이 없다 — 셋을 보려면 `cld.py --set <이름> status`. 있는 셋: "
                    + ", ".join(d.name for d in cfg.docsets))

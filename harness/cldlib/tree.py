@@ -146,6 +146,34 @@ def git_dir(repo: str) -> str:
     return _git(repo, "rev-parse", "--absolute-git-dir").decode("utf-8", "surrogateescape").strip()
 
 
+@dataclass(frozen=True)
+class Place:
+    """저장소 폴더가 놓인 자리."""
+
+    branch: str                  # 브랜치 이름. 비면 분리된 HEAD 다
+    main: Optional[str]          # 딸린 워크트리면 주 작업 폴더(bare 면 공용 git 폴더). 주 작업 폴더 자신이면 None
+
+
+def place(repo: str) -> Optional[Place]:
+    """브랜치와 딸린 워크트리인지를 읽는다. git 저장소가 아니면 None, 그 밖의 실패는 TreeError 다.
+
+    주 저장소가 사라진 워크트리의 오류(``not a git repository: <경로>``)는 «저장소가 아님» 과 다르므로 TreeError 로 둔다.
+    세션 시작 훅이 부르므로 시간 상한을 짧게 둔다.
+    """
+    env = dict(os.environ, LC_ALL="C")       # 오류 문구로 가르므로 번역을 끈다
+    try:
+        out = _git(repo, "rev-parse", "--git-dir", "--git-common-dir", env=env, timeout=5)
+    except TreeError as e:
+        if "not a git repository (or any" in str(e):
+            return None
+        raise
+    own, common = (os.path.realpath(os.path.join(repo, p)) for p in out.decode("utf-8", "surrogateescape").splitlines())
+    branch = _git(repo, "branch", "--show-current", env=env, timeout=5).decode("utf-8", "replace").strip()
+    if os.path.normcase(own) == os.path.normcase(common):
+        return Place(branch, None)
+    return Place(branch, os.path.dirname(common) if os.path.basename(common) == ".git" else common)
+
+
 DIFF_TIMEOUT = 600   # 초 — repo_state 의 git diff HEAD
 
 

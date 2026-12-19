@@ -5800,5 +5800,68 @@ class TestIssues(InitedRepo):
         self.assertEqual(decide("gh issue view 3 -R acme/app"), "통과")
 
 
+@unittest.skipUnless(shutil.which("git"), "git 이 없다")
+class TestPlace(_S4Repo):
+    """위치 줄(브랜치 · 딸린 워크트리)과 마스터 세션 판별 문구."""
+
+    def _ctx(self, cwd: str) -> str:
+        r = _run(["hook", "session-start"], cwd, json.dumps({"cwd": cwd}))
+        return json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+
+    def _place(self, text: str) -> list[str]:
+        return [l.strip() for l in text.splitlines() if "위치:" in l]
+
+    def test_main_folder_and_detached(self):
+        subprocess.run(self.git + ["checkout", "-q", "-b", "feat/가-1"], check=True, timeout=60)
+        for text in (_run(["status"], self.tmp).stdout, _run(["status", "--short"], self.tmp).stdout, self._ctx(self.tmp)):
+            self.assertEqual(self._place(text), ["위치: 브랜치 feat/가-1"])
+        subprocess.run(self.git + ["checkout", "-q", "--detach"], check=True, timeout=60)
+        self.assertEqual(self._place(_run(["status"], self.tmp).stdout), ["위치: 브랜치 없음(분리된 HEAD)"])
+
+    def test_linked_worktree_names_main_folder(self):
+        wt = os.path.join(self.out, "wt")
+        subprocess.run(self.git + ["worktree", "add", "-q", "-b", "fix/2-x", wt], check=True, capture_output=True, timeout=60)
+        for text in (_run(["status"], wt).stdout, self._ctx(wt)):
+            line = self._place(text)
+            self.assertEqual(len(line), 1, text)
+            self.assertTrue(line[0].startswith("위치: 브랜치 fix/2-x · 딸린 워크트리(주 작업 폴더 "), line)
+            main = re.search(r"주 작업 폴더 (.+?)\)", line[0]).group(1)
+            self.assertTrue(os.path.samefile(main, self.tmp), main)
+            self.assertIn("역할을 사용자에게 묻는다", line[0])
+        self.assertNotIn("딸린 워크트리(", self._place(_run(["status"], self.tmp).stdout)[0])     # 주 작업 폴더는 그대로다
+
+    def test_place_survives_context_cap_and_comes_first(self):
+        many = "".join(TestDocsets.SECOND.replace("second", f"s{i:03d}") for i in range(150))
+        _w(self.cfgp, Path(self.cfgp).read_text(encoding="utf-8") + many)
+        ctx = self._ctx(self.tmp)
+        self.assertIn("잘렸다", ctx)
+        self.assertLessEqual(len(ctx), hooks.CONTEXT_MAX)
+        self.assertIn("위치: 브랜치 ", ctx.splitlines()[1])
+
+    def test_not_git_and_broken_worktree(self):
+        plain = tempfile.mkdtemp(prefix="cld_place_")
+        try:
+            initcmd.run(plain, "Demo", slug="demo", date="2026-09-30")
+            env = {"GIT_CEILING_DIRECTORIES": os.path.dirname(plain)}
+            self.assertEqual(self._place(_run(["status"], plain, extra_env=env).stdout), [])           # git 저장소가 아니면 줄이 없다(옛 출력)
+            _w(os.path.join(plain, ".git"), "gitdir: " + os.path.join(plain, "none").replace("\\", "/") + "\n")
+            r = _run(["status"], plain, extra_env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(self._place(r.stdout)[0].startswith("⚠ 위치: 브랜치를 읽지 못했다"), r.stdout)     # 주 저장소가 사라진 워크트리는 알린다
+        finally:
+            shutil.rmtree(plain, ignore_errors=True)
+
+    def test_master_rule_agrees_everywhere(self):
+        """옛 문장(«프롬프트 없이 연 세션은 마스터 세션이다»)은 배정받은 워커도 마스터로 안내했다."""
+        ctx = self._ctx(self.tmp)
+        rule = Path(ROOT, "rules", "cld-process.md").read_text(encoding="utf-8")
+        skill = Path(ROOT, "skills", "cld-master", "SKILL.md").read_text(encoding="utf-8")
+        for text in (ctx, rule, skill):
+            self.assertIn("작업 배정", text)
+        self.assertIn("마스터 세션이 아니다", ctx)
+        self.assertNotIn("(cld-head) 없이 연 세션은 마스터 세션이다", ctx)
+        self.assertNotIn("로 시작하지 않은 세션은 마스터 세션이다", rule)
+
+
 if __name__ == "__main__":
     unittest.main()
