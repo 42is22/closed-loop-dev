@@ -219,6 +219,25 @@ python "<새 closed-loop-dev>/harness/cld.py" init --target <저장소> --upgrad
 5. 틀이 새로 쓰는 문장을 손으로 옮긴다. 세션 프롬프트는 Phase 머리의 멈춤 줄(🔴 발견 · 계획 밖 설계 · 판정 기준 변경일 때만 멈춘다)과 다중 에이전트 블록의 고리 상한 두 줄이다. 인수인계는 «쓰는 법» 의 이월 목록 줄이다(미확정도 번호로 적고 과제로 넘긴다).
 6. 하네스 사본의 `__pycache__` 를 지운다. 0.4.0 까지의 사본 명령이 만든 `.cld/harness/cldlib/__pycache__/` 는 갱신이 지우지 않는다. `__pycache__/` 를 무시하지 않는 저장소에서는 그 pyc 가 작업 트리를 더럽혀 `verify record` · `ship check` 3 · 5 가 ✗ 다. 손으로 지운다. 이미 커밋했으면 `git rm -r --cached .cld/harness/cldlib/__pycache__` 로 추적에서 빼고 커밋한다. 0.4.0 `cld-init` 의 커밋 명령(`git add … .cld …`)은 그 pyc 를 함께 올린다. `__pycache__/` 를 무시하는 저장소는 할 일이 없다.
 
+### 0.4.1 에서 0.5.0 으로 옮기기
+
+0.5.0 은 기능을 더한 판이다. 새 설정 키는 `[issues] repo` 하나이고 선택이다. 0.4.1 의 설정과 문서는 그대로 읽힌다. git 가드의 판정과 훅 설정(`hooks/hooks.json`)은 바뀌지 않았다.
+
+| 바뀐 것 | 무엇 | 옮기는 순서 |
+|---|---|---|
+| 스킬 `cld-issue` · 설정 `[issues] repo` | GitHub 이슈를 접수함으로 읽고 거른다. 설정이 없으면 꺼져 있다 | 1 · 3 |
+| `status` · 세션 시작 안내 | «위치» 줄(브랜치 · 딸린 워크트리면 주 작업 폴더) | 1 |
+| 규칙 `cld-process` · `cld-git` | 마스터 세션 판별 넷 · 마스터 세션 할 일 13 · 이슈의 SSOT 행 · 원격을 바꾸는 `gh` 명령 금지 | 2 |
+| 틀 | 과제 인덱스의 «이슈 접수» 절 · 과제 서식의 «이슈» 줄 | 3 |
+| `install.py --codex` · `doctor` 의 Codex 행 | `.agents/skills/cld-*` 안내 파일과 `AGENTS.md` 의 «cld 스킬» 절 | 4 |
+
+옮기는 순서다.
+
+1. 하네스와 사본을 올린다. 새 판 도구로 `doctor` 를 돈 뒤 `init --target <저장소> --upgrade-harness --upgrade-copies` 를 돈다. 복사 설치는 이때 `.claude/skills/cld-issue/` 가 더해진다. 플러그인 설치는 플러그인을 올린 뒤 하네스 사본도 올린다(`--upgrade-harness`).
+2. 규칙은 `doctor` 의 «다름» 목록을 보고 손으로 합친다. 손으로 고친 흔적이 없으면 `--force-rules` 로 바꾼다. 저장소의 다른 문서에 «프롬프트(`cld-head`) 없이 연 세션은 마스터 세션이다» 를 옮겨 적었으면 그 문장도 고친다. 작업 배정을 받은 세션은 마스터 세션이 아니다(`cld-process` «세션 종류»).
+3. 이슈를 받으려면 설정에 `[issues] repo = "<owner>/<name>"` 을 적고, 과제 인덱스에 «이슈 접수» 절을 손으로 더한다(틀은 `templates/tasks-README.md`). `gh auth status` 로 로그인을 확인한다. 쓰지 않으면 할 일이 없다.
+4. Codex 처럼 `.agents/skills` 와 `AGENTS.md` 를 읽는 도구를 함께 쓰면 복사 설치 저장소에서 `install.py --target <저장소> --codex` 를 돈다. `.agents/skills/cld-*` 를 손으로 만들어 둔 저장소는 1 이 그 파일을 원본 꼴로 바꾼다(`.cldbak`). 손으로 쓴 «cld 스킬» 절은 앞뒤를 표식으로 감싸고 `--upgrade-copies` 를 돌면 그 자리에서 틀로 바뀐다. 플러그인 설치 저장소에서는 쓰지 않는다. `install.py` 는 스킬 사본과 훅도 함께 깔아 플러그인과 겹친다.
+
 ### C. 기존 문서가 있는 저장소(도입)
 
 이미 계획 · 세션 프롬프트 · 인수인계 문서가 있으면 새 문서를 만들지 않고 붙인다(병렬 문서를 만들지 않는다).
