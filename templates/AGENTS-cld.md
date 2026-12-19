@@ -11,6 +11,7 @@ cld 는 이 저장소가 쓰는 폐루프 개발 도구 closed-loop-dev 의 줄�
 | 돌아온 결과와 사용자 결정을 문서에 반영하기 | `cld-close` |
 | GitHub 이슈를 읽고 거르기 | `cld-issue` |
 | 세션 프롬프트로 시작한 디벨롭(구현) 세션 | `cld-implement` |
+| 머지 충돌 풀기 · 머지 결과 점검 | `cld-merge` |
 | 분석 프롬프트(`A<번호>` 절)로 시작한 세션 | `cld-analyze` |
 | 독립 검증 · 출하 전 검증 | `cld-verify` |
 | 인수인계 쓰기 · 검사 | `cld-handover` |
@@ -23,7 +24,7 @@ Claude Code 는 규칙과 훅을 자동으로 받는다. 다른 에이전트는 
 
 - 시작할 때 `python .cld/harness/cld.py status` 로 상태를 본다. 이어서 `.claude/rules/cld-*.md` 를 읽는다.
 - 스킬 · 규칙 · 문서는 BOM 없는 UTF-8 이다. Windows PowerShell 5.1 의 `Get-Content` 는 그냥 읽으면 한글이 깨진다. `Get-Content -Encoding UTF8` 로 읽는다.
-- cld 의 git 가드 훅은 Claude Code 용이다. 훅이 막아 주지 않는다고 보고, 규칙이 금지한 git 명령은 스스로 실행하지 않는다.
+- cld 의 git 가드 훅은 Claude Code 용이다. 훅이 막아 주지 않는다고 보고, 규칙이 금지한 git 명령은 스스로 실행하지 않는다. 요청받지 않은 커밋도 하지 않는다. 누가 커밋하고 푸시하는지는 규칙 `cld-git` 이 정한다.
 - 스킬이 부르는 서브에이전트 `cld-reviewer` · `cld-refuter` 의 지시문은 `.claude/agents/` 에 있다. 같은 이름의 서브에이전트가 없으면 그 파일을 읽어 지시문으로 쓴다.
 - 스킬에 나오는 Claude Code 도구 이름은 자기 도구의 같은 기능으로 바꿔 읽는다. 같은 기능이 없으면 그 단계를 하지 못했다고 적는다.
 

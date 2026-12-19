@@ -299,9 +299,14 @@ def _replace(dst: str, data: bytes, dry: bool) -> str:
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     bak = backup(dst)
     tmp = dst + ".cldtmp"
-    with open(tmp, "wb") as f:
-        f.write(data)
-    os.replace(tmp, dst)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, dst)
+    except OSError:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
     return f" · 백업 {os.path.basename(bak)}" if bak else ""
 
 

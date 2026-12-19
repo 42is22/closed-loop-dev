@@ -92,14 +92,25 @@ def _paths(out: bytes) -> list[str]:
     return [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
 
 
+def _prefix(repo: str) -> tuple[str, bool]:
+    """(git 최상위 기준 설정 루트의 자리 — 최상위면 빈 문자열, ``core.ignorecase``)."""
+    prefix = _git(repo, "rev-parse", "--show-prefix", timeout=60).decode("utf-8", "surrogateescape").rstrip("\n")
+    return prefix, _git(repo, "config", "--bool", "--default", "false", "--get", "core.ignorecase", timeout=60).strip() == b"true"
+
+
+def _named(repo: str, out: bytes) -> list[str]:
+    """``_rel`` 과 같되 설정 루트 밖의 경로를 버리지 않고 ``:/<최상위 기준 경로>`` 로 낸다."""
+    prefix, ic = _prefix(repo)
+    return [cfgmod.strip_git_prefix(p, prefix, ic) or ":/" + p for p in _paths(out)]
+
+
 def _rel(repo: str, out: bytes) -> list[str]:
     """git 최상위 기준 ``-z`` 경로 목록을 설정 루트 기준으로 바꾼다(그 아래만). 접두는 ``cfgmod.strip_git_prefix`` 로 뗀다.
 
     ``--relative`` · 하위 폴더의 ``ls-files`` 는 접두(``--show-prefix`` · 디스크 꼴)로 색인 경로를 가른다. 디스크와 색인의
     대소문자가 다르면 바뀐 파일이 비고 추적 파일이 «추적 안 됨» 으로 나온다(T-53 · S10 의 ``hooks._changed`` · ``verify.scope`` 와 같은 뿌리).
     """
-    prefix = _git(repo, "rev-parse", "--show-prefix", timeout=60).decode("utf-8", "surrogateescape").rstrip("\n")
-    ic = _git(repo, "config", "--bool", "--default", "false", "--get", "core.ignorecase", timeout=60).strip() == b"true"
+    prefix, ic = _prefix(repo)
     return [r for p in _paths(out) for r in [cfgmod.strip_git_prefix(p, prefix, ic)] if r]
 
 
@@ -141,6 +152,19 @@ def changed_paths(repo: str, base: str, rev: Optional[str] = None, overlay: bool
     return sorted(set(out))
 
 
+def changed_in(repo: str, base: str, paths: tuple[str, ...]) -> list[str]:
+    """``base`` 와 다른 파일 가운데 ``paths``(설정 루트 기준 pathspec)에 맞는 것. 맞추는 일은 git 이 한다(``ship check`` 4 와 같은 뜻).
+
+    ``changed_paths`` 보다 넓게 본다. ``paths`` 가 가리키면 설정 루트 밖의 파일(``../lib``)도 들고, 작업 트리에서는 되돌렸지만
+    색인에 올려 둔 변경도 든다(그대로 커밋하면 들어간다).
+    """
+    diff = ("-c", "diff.relative=false", "diff", "--name-only", "--no-renames", "-z")
+    out = b"".join((_git(repo, *diff, base, "--", *paths, ctx=f"git diff base={base}"),
+                    _git(repo, *diff, "--cached", base, "--", *paths, ctx=f"git diff --cached base={base}"),
+                    _git(repo, "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", *paths)))
+    return sorted(set(_named(repo, out)))
+
+
 def git_dir(repo: str) -> str:
     """저장소의 git 폴더 절대 경로(worktree 면 그 worktree 의 폴더)."""
     return _git(repo, "rev-parse", "--absolute-git-dir").decode("utf-8", "surrogateescape").strip()
@@ -172,6 +196,59 @@ def place(repo: str) -> Optional[Place]:
     if os.path.normcase(own) == os.path.normcase(common):
         return Place(branch, None)
     return Place(branch, os.path.dirname(common) if os.path.basename(common) == ".git" else common)
+
+
+@dataclass(frozen=True)
+class Seat:
+    """설정 루트가 저장소의 어디인가. 같은 저장소의 다른 워크트리를 가려낸다(게이트 증거 · A-02)."""
+
+    common: str                  # git 공통 폴더의 절대 경로(워크트리끼리 같다)
+    prefix: str                  # git 최상위 기준 자리(``--show-prefix`` · 최상위면 빈 문자열 · 아니면 «sub/»)
+
+
+def seat(repo: str) -> Optional[Seat]:
+    """``repo`` 의 자리. 읽지 못하면(git 저장소가 아님 · git 없음) None."""
+    try:
+        out = _git(repo, "rev-parse", "--git-common-dir", "--show-prefix", timeout=60).decode("utf-8", "surrogateescape")
+    except TreeError:
+        return None
+    common, prefix = (out.split("\n") + [""])[:2]
+    return Seat(os.path.realpath(os.path.join(repo, common)), prefix)
+
+
+def incomplete(repo: str) -> bool:
+    """작업 트리 지문이 보지 못하는 것이 이 폴더에 있는가: 받지 않은 하위 모듈 · sparse-checkout 이 뺀 파일 · 변경을 숨긴 파일
+    (``assume-unchanged``). git 이 읽지 못하면 있다고 본다."""
+    try:
+        rows = _git(repo, "ls-files", "-s", "-v", "-z", "--", ":/", timeout=60).decode("utf-8", "surrogateescape").split("\0")
+    except TreeError:
+        return True
+    # «<표시> <mode> <해시> <단계>\t<repo 기준 경로>» · S 는 뺀 파일 · 소문자는 변경을 숨긴 파일 · 160000 은 하위 모듈이다
+    return any(r[:1] == "S" or r[:1].islower() or (r[2:8] == "160000" and not os.path.exists(os.path.join(repo, r.partition("\t")[2], ".git")))
+               for r in rows)
+
+
+def same_dir(a: str, b: str) -> bool:
+    """같은 폴더인가 — 철자가 아니라 실체로(8.3 짧은 이름 · 정션 · 심볼릭 링크로 불러도 같다)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:                      # 한쪽이 없다(지운 사본 트리 등) — 실경로 철자로 대 본다
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def same_repo(a: str, b: str) -> bool:
+    """두 폴더가 같은 git 저장소(공통 폴더)의 작업 폴더인가."""
+    one, two = seat(a), seat(b)
+    return one is not None and two is not None and same_dir(one.common, two.common)
+
+
+def same_worktree(a: str, b: str) -> bool:
+    """두 폴더가 같은 작업 트리(최상위 폴더) 안인가. 같은 저장소의 다른 워크트리면 거짓이다. 어느 쪽이든 git 작업 트리가 아니면 거짓."""
+    try:
+        one, two = (_git(d, "rev-parse", "--show-toplevel", timeout=60).decode("utf-8", "surrogateescape").rstrip("\n") for d in (a, b))
+    except TreeError:
+        return False
+    return same_dir(one, two)
 
 
 DIFF_TIMEOUT = 600   # 초 — repo_state 의 git diff HEAD
@@ -312,10 +389,21 @@ def tracked_any(repo: str, rev: str, paths: tuple[str, ...]) -> bool:
     return bool(out.strip(b"\0"))
 
 
+def tracked_match(repo: str, path: str) -> bool:
+    """추적 파일 가운데 pathspec ``path``(설정 루트 기준 · glob 포함)에 맞는 것이 있는가. glob 을 읽는 점이 ``tracked_any`` 와 다르다."""
+    return bool(_git(repo, "ls-files", "-z", "--", path, timeout=120).strip(b"\0"))
+
+
 def rev_list(repo: str, base: str, head: str = "HEAD", paths: tuple[str, ...] = ()) -> list[str]:
     """``base..head`` 커밋 해시(최신이 먼저). ``paths`` 를 주면 그 경로(설정 루트 기준 pathspec)를 바꾼 커밋만."""
     extra = ("--", *paths) if paths else ()
     return _git(repo, "rev-list", f"{base}..{head}", *extra, ctx=f"git rev-list {base}..{head}", timeout=120).decode("ascii").split()
+
+
+def parents_after(repo: str, base: str) -> dict[str, list[str]]:
+    """``base`` 뒤 HEAD 까지의 커밋마다 부모 해시(첫 부모가 먼저)."""
+    out = _git(repo, "rev-list", "--parents", f"{base}..HEAD", "--", ctx=f"git rev-list {base}..HEAD", timeout=120).decode("ascii")
+    return {commit: ps for commit, *ps in map(str.split, out.splitlines())}
 
 
 def subject(repo: str, rev: str) -> str:
@@ -375,6 +463,97 @@ def same_content(repo: str, a: str, b: str, paths: tuple[str, ...]) -> bool:
     if r.returncode not in (0, 1):
         raise TreeError(f"git 실패: git diff --quiet {a[:12]} {b[:12]} error={r.stderr.decode('utf-8', 'replace').strip()[:200]}")
     return r.returncode == 0
+
+
+def merge_heads(repo: str) -> tuple[str, ...]:
+    """풀고 있는 머지가 들여오는 커밋(``MERGE_HEAD`` 의 줄). 머지 중이 아니면 빈 튜플."""
+    at = _git(repo, "rev-parse", "--git-path", "MERGE_HEAD", timeout=60).decode("utf-8", "surrogateescape").rstrip("\n")
+    try:
+        with open(os.path.join(repo, at), encoding="ascii") as f:
+            return tuple(f.read().split())
+    except FileNotFoundError:
+        return ()
+
+
+def parents(repo: str, rev: str) -> list[str]:
+    """커밋의 부모 해시(첫 부모가 먼저)."""
+    return _git(repo, "rev-list", "--parents", "-n", "1", rev, "--", ctx=f"git rev-list rev={rev}", timeout=60).decode("ascii").split()[1:]
+
+
+def last_merge(repo: str) -> Optional[str]:
+    """HEAD 의 첫 부모 이력에서 가장 최근 머지 커밋. 없으면 None."""
+    return next(iter(_git(repo, "rev-list", "--merges", "--first-parent", "-n", "1", "HEAD", "--", timeout=120).decode("ascii").split()), None)
+
+
+# 머지가 아닌 일이 남기는 파일 — 이때의 HEAD 는 풀고 있는 일의 결과가 아니다
+OTHER_WORK = (("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert"),
+              ("SQUASH_MSG", "squash 머지"))
+
+
+def other_work(repo: str) -> Optional[str]:
+    """끝내지 않은 rebase · cherry-pick · revert · squash 머지의 이름. 없으면 None."""
+    args = [a for name, _what in OTHER_WORK for a in ("--git-path", name)]
+    at = _git(repo, "rev-parse", *args, timeout=60).decode("utf-8", "surrogateescape").splitlines()
+    return next((what for path, (_name, what) in zip(at, OTHER_WORK) if os.path.exists(os.path.join(repo, path))), None)
+
+
+def merge_bases(repo: str, a: str, *others: str) -> list[str]:
+    """``a`` 와 ``others`` 를 모두 합친 것의 가장 가까운 공통 조상. 이력이 이어지지 않으면 빈 목록, 여럿이면(엇갈린 머지) 모두."""
+    try:
+        r = subprocess.run(["git", "-C", repo, "merge-base", "--all", a, *others], capture_output=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise TreeError(f"git 을 부르지 못했다: {e}") from None
+    if r.returncode not in (0, 1) or (r.returncode == 1 and r.stderr.strip()):
+        raise TreeError(f"git 실패: git merge-base --all {' '.join(x[:12] for x in (a, *others))} "
+                        f"error={r.stderr.decode('utf-8', 'replace').strip()[:200]}")
+    return r.stdout.decode("ascii").split()
+
+
+def empty_tree(repo: str) -> str:
+    """빈 트리의 id(해시 종류는 저장소를 따른다). 공통 조상이 없는 머지의 기점으로 쓴다."""
+    return _git(repo, "hash-object", "-t", "tree", "--stdin", stdin=b"", timeout=60).decode("ascii").strip()
+
+
+def diff_paths(repo: str, a: str, b: Optional[str] = None) -> list[str]:
+    """두 커밋(``b`` 가 없으면 ``a`` 와 작업 트리의 추적 파일)이 다른 경로. 설정 루트 기준이고 그 아래만이다."""
+    return sorted(set(_diff_names(repo, a, *((b,) if b else ()))))
+
+
+def unmerged(repo: str) -> list[str]:
+    """git 이 아직 충돌로 보는 파일(설정 루트 기준). 설정 루트 밖의 파일은 ``:/<최상위 기준 경로>`` 로 낸다."""
+    out = _git(repo, "ls-files", "-u", "-z", "--full-name", "--", ":/", timeout=60)
+    tops = sorted({row.partition("\t")[2] for row in _paths(out)})
+    return _named(repo, "\0".join(tops).encode("utf-8", "surrogateescape"))
+
+
+def unstaged(repo: str) -> tuple[list[str], list[str]]:
+    """(색인과 작업 트리가 다른 추적 파일, 추적 안 된 파일). 둘 다 그대로 커밋하면 들어가지 않는다. 설정 루트 기준이고 그 아래만이다."""
+    return _diff_names(repo), _untracked(repo)
+
+
+def shallow(repo: str) -> bool:
+    """이력을 일부만 받은 클론인가. 부모나 공통 조상이 없다고 나와도 믿을 수 없다."""
+    return _git(repo, "rev-parse", "--is-shallow-repository", timeout=60).strip() == b"true"
+
+
+def blob(repo: str, rev: str, rel: str) -> Optional[bytes]:
+    """``rev`` 의 파일 내용(``rel`` 은 설정 루트 기준). 그 판에 그 파일이 없으면 None."""
+    try:
+        r = subprocess.run(["git", "-C", repo, "cat-file", "blob", f"{rev}:./{rel}"], capture_output=True, timeout=120)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        raise TreeError(f"git 을 부르지 못했다: {e}") from None
+    return r.stdout if r.returncode == 0 else None
+
+
+def tree_files(repo: str, rev: str) -> list[str]:
+    """``rev`` 의 추적 파일 경로(설정 루트 기준 · 그 아래만)."""
+    return _paths(_git(repo, "ls-tree", "-r", "--name-only", "-z", rev, "--", ".", ctx=f"git ls-tree {rev[:12]}", timeout=120))
+
+
+def worktree_files(repo: str) -> list[str]:
+    """작업 트리에 있는 추적 파일과 추적 안 된 파일(``.gitignore`` 제외) — 설정 루트 기준 · 그 아래만."""
+    out = _paths(_git(repo, "ls-files", "-c", "-o", "--exclude-standard", "-z", "--", ".", timeout=120))
+    return sorted({p for p in out if os.path.lexists(os.path.join(repo, p))})
 
 
 def _overlay_tree(repo: str, full: str) -> str:

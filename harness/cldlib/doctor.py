@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""설치 진단 — 읽기만 한다. 하네스 판 · 복사본 · 규칙 · Cursor 변환 · Codex 안내 파일 · 훅 · code_paths · 문서 셋 · Python 을 표로 낸다.
+"""설치 진단 — 읽기만 한다. 하네스 판 · 복사본 · 규칙 · Cursor 변환 · Codex 안내 파일 · 훅 · pre-push 훅 · code_paths · 문서 셋 · Python 을 표로 낸다.
 
 설정을 읽으면 경고가 있어도 exit 0 이다. 설정이 없거나 깨졌으면 다른 명령처럼 exit 2 로 멈춘다.
 
@@ -12,7 +12,7 @@ import os
 import sys
 from dataclasses import dataclass
 
-from . import __version__, copies, handover, ledger, tree
+from . import __version__, copies, githook, handover, ledger, tree
 from .config import Config
 
 OK, WARN, INFO = "✓", "⚠", "ℹ"
@@ -75,6 +75,22 @@ def _docs_rows(cfg: Config) -> list[Row]:
     return rows
 
 
+def _githook_row(cfg: Config) -> Row:
+    """로컬 pre-push 훅(0.6.0). 에이전트의 푸시를 연 저장소에 우리 훅이 없으면 ⚠, 열지 않은 저장소면 ℹ 다."""
+    name = "pre-push"
+    try:
+        st = githook.state(cfg.root)
+        unknown = githook.unknown_default(cfg.root) if st.state == "깔림" else ""
+    except tree.TreeError as e:
+        return Row(name, INFO, f"git 저장소의 훅 자리를 읽지 못했다: {e}")
+    if st.state == "깔림":
+        return Row(name, WARN if unknown else OK, unknown or f"기본 브랜치로 가는 푸시를 막는다({st.path})")
+    what = {"없음": "훅 없음 — `githook install`", "다름": f"옛 판이거나 고친 훅이다({st.path}) — `githook install`(백업을 남긴다). 직접 합친 훅이면 돌지 말고 README 의 합치는 법으로 나눈다",
+            "남의 훅": f"다른 훅이 있다({st.path}) — cld 는 건드리지 않는다. 기본 브랜치 푸시를 막는지 직접 본다",
+            "hooksPath": f"core.hooksPath = {st.path} — cld 는 건드리지 않는다. 기본 브랜치 푸시를 막는지 직접 본다"}[st.state]
+    return Row(name, WARN if cfg.guard_push_branches or st.state == "다름" else INFO, what)
+
+
 def _code_paths_row(cfg: Config) -> Row:
     """code_paths 항목마다 HEAD 에 맞는 추적 파일이 있나(T-25 ① · Stop 훅 · status · ship check 4 가 같은 경로를 쓴다)."""
     if not cfg.code_paths:
@@ -118,6 +134,7 @@ def run(cfg: Config) -> list[Row]:
         rows += [Row("복사본", INFO, hint), Row("규칙", INFO, hint), Row("Cursor", INFO, hint), Row("Codex", INFO, hint)]
     ok, detail = copies.hook_state(cfg.root)
     rows.append(Row("훅", OK if ok else WARN, detail))
+    rows.append(_githook_row(cfg))
     rows.append(_code_paths_row(cfg))
     rows += _docs_rows(cfg)
     v = sys.version_info
