@@ -36,6 +36,7 @@ KNOWN_KEYS: dict[str, tuple[str, ...]] = {
     "hooks": ("session_start", "stop_reminder", "code_paths"),
     "verify": ("heavy_processes", "required_lenses", "lenses", "ledger", "evidence_dir", "criteria_paths"),
     "ship": ("version_file",),
+    "issues": ("repo",),
 }
 TOP_KEYS = (*KNOWN_KEYS, "docsets", "gates")
 SET_NAME_RE = re.compile(r"\w[\w.-]*")   # 셋 이름: 글자 · 숫자 · _ 로 시작하고 . · - 를 섞는 낱말(한글 가능 · 빈칸 · | · 앞 - 를 막는다)
@@ -45,6 +46,8 @@ DEFAULT_REQUIRED_LENSES = (
     "출력 값 밖 — 창 · 자원 · 예외 경로",
     "환경 · 툴체인 변화 — 잠금 파일 · 빌드 스크립트 · 인터프리터 판",
 )
+# [issues] repo 의 꼴: gh 의 -R 인자와 같다(<owner>/<name> · GitHub Enterprise 면 앞에 <host>/)
+ISSUES_REPO_RE = re.compile(r"(?:[\w.-]+/)?[\w.-]+/[\w.-]+", re.ASCII)
 DEFAULT_LEDGER = "docs/cld-verify-ledger.md"     # [verify] ledger 기본값(저장소에 하나 — 검증 범위는 커밋이고 커밋은 셋을 가리지 않는다)
 # [verify] criteria_paths 기본값: `check` 가 «판정 기준을 건드렸다» 로 보는 경로(fnmatch — * 는 / 도 넘는다)
 DEFAULT_CRITERIA_PATHS = ("tests/**", "**/test_*.py", "test_*.py", "baseline/**")   # «test_*.py» — **/ 는 / 가 있어야 맞는다
@@ -135,6 +138,7 @@ class Config:
     criteria_paths: tuple[str, ...] = DEFAULT_CRITERIA_PATHS     # check 6 — 판정 기준 경로
     ship_version_file: str = "VERSION"                           # ship check 1 — 판 파일
     decisions: str = ""                                          # 0.3.0 — set_name 셋의 결정 기록 문서(비면 마스터 플랜 안의 «결정 기록» 절)
+    issues_repo: str = ""                                        # 이슈 접수 저장소(스킬 cld-issue). 비면 쓰지 않는다. 하네스는 보이기만 한다
 
     def path(self, rel: str) -> str:
         """저장소 루트 기준 상대 경로를 절대 경로로. 절대 경로(저장소 밖 문서)는 그대로 둔다."""
@@ -305,6 +309,9 @@ def parse(data: bytes, root: str, path: str) -> Config:
         may_empty = key in ("verify.evidence_dir", "docs.decisions")
         if not isinstance(v, str) or (not may_empty and not v.strip()):
             raise ConfigError(f"{key} 는 {'' if may_empty else '비지 않은 '}문자열(경로)이어야 한다: value={v!r} path={path}")
+    issues_repo = _get(d, "issues.repo", "")
+    if not isinstance(issues_repo, str) or (issues_repo and not ISSUES_REPO_RE.fullmatch(issues_repo)):   # 주소 · 빈칸이면 gh 가 엉뚱한 곳을 본다
+        raise ConfigError(f"issues.repo 는 '<owner>/<name>' 꼴 문자열이어야 한다(주소가 아니다): value={issues_repo!r} path={path}")
     for key in ("prompt.total_warn_lines", "handover.max_section_chars", "handover.max_head_chars"):
         v = _get(d, key, 1)
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
@@ -455,4 +462,5 @@ def _build(d: dict, root: str, gates_raw: list, lenses_raw: dict, extra_deny: li
         criteria_paths=tuple(lists["verify.criteria_paths"]),
         ship_version_file=str(_get(d, "ship.version_file", "VERSION")),
         decisions=str(_get(d, "docs.decisions", "")),
+        issues_repo=_get(d, "issues.repo", ""),
     )

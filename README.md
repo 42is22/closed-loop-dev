@@ -32,6 +32,7 @@ flowchart LR
 | 독립 검증 | `cld-verify` | `cld.py verify scope` · `tree` · `gates run` · `patch` · `verify record` | 검증 세션(필요할 때 · 출하 직전 필수) |
 | 분석 | `cld-analyze` | `cld.py tree`(실행자 사본) · `verify scope`(실행자 규칙 문장) · `handover new` · `handover check` | 분석 세션(마스터 세션이 열 때만) |
 | 루프 닫기 | `cld-close` | `cld.py prompt build`(조립 확인) | 마스터 세션 |
+| 이슈 접수 | `cld-issue` | `cld.py status`(접수 저장소 표시) | 마스터 세션(설정 `[issues] repo` 가 있을 때만) |
 | 심각도 판정 | `cld-severity` | `cld.py verify scope`(에이전트 규칙 문장에 행렬 요약) | 발견에 등급을 다는 세션 · 검토 · 반증 에이전트 |
 
 마스터 세션의 주 역할은 마스터 플랜의 일정(§2.2 일정 표 · §2.3 바깥 대기 표)을 지키는 것이다. 모든 디벨롭 · 검증 · 분석 세션은 마스터 세션이 준 프롬프트로 열고, 마스터 세션은 개발과 측정을 하지 않는다. 할 일 목록은 규칙 `cld-process` 의 «마스터 세션이 하는 일» 이다.
@@ -58,6 +59,16 @@ flowchart LR
 - 재발 분석(ⓑ)의 리포트는 효과 확인 전까지 «갱신중» 이다. 효과 확인을 맡은 디벨롭 세션이 결과를 적고 «종결» 로 닫는다. 마스터 세션이 그 세션 프롬프트에 싣는다.
 - 🔴 을 찾으면 고치지 않고 멈춰 사용자에게 알린다. 고침은 마스터 세션이 바로 내는 디벨롭 세션이 한다.
 - 곁 파일 넷(`report-template.md` · `measurement.md` · `recurrence.md` · `executor-brief.md`)은 스킬 폴더에 있다. Cursor 복사 설치(`--cursor`)는 `SKILL.md` 만 `.mdc` 로 옮긴다. 곁 파일은 `.claude/skills/cld-analyze/` 에서 읽는다.
+
+## GitHub 이슈 접수 — 바깥에서 온 일을 받을 때
+
+현장 펀치 · 버그 제보처럼 바깥에서 온 일은 GitHub 이슈로 받을 수 있다. 선택 기능이다. 설정에 `[issues] repo = "<owner>/<name>"` 을 적으면 켜지고, 적지 않으면 아무것도 달라지지 않는다. `gh` 명령과 로그인이 필요하다.
+
+- 이슈는 접수함이다. 과제 문서를 대신하지 않는다. 제보 원문 · 대화 · 담당 · 열림과 닫힘은 이슈에, 확인된 사실 · 트리거 · 판정은 과제 문서에 둔다.
+- 마스터 세션이 스킬 `cld-issue` 로 열린 이슈를 읽고 등급과 간 곳을 정한다. 결과는 과제 인덱스의 «이슈 접수» 표에 적는다. 작은 펀치는 과제 문서를 만들지 않고 이슈로만 끝낸다.
+- GitHub 에 쓰는 일(이슈 만들기 · 답글 · 라벨 · 닫기)은 초안을 보이고 사용자 확인을 받은 뒤에만 한다.
+- 커밋 메시지 끝의 `Closes #N` · `Refs #N` 이 커밋과 이슈를 잇는다(규칙 `cld-git`). 커밋과 푸시는 그대로 사용자가 한다.
+- 이미 깐 저장소는 스킬을 올리고(`--upgrade-copies`), 과제 인덱스에 «이슈 접수» 절을 손으로 더한다. 규칙 `cld-process` · `cld-git` 은 `doctor` 의 «다름» 을 보고 합친다.
 
 ## 왜 이렇게 하나 — 원칙 여섯
 
@@ -398,6 +409,7 @@ pytest 는 `count = '(\d+) passed'` · `count_min = 1` 이면 된다. 모두 건
 | `[hooks]` | `session_start` · `stop_reminder` · `code_paths`(문자열 목록) | 훅 켜고 끄기 · «코드» 경로(`status` · `ship check` 의 코드 커밋도 이 경로) |
 | `[verify]` | `heavy_processes`(문자열 목록) · `required_lenses` · `[verify.lenses]`(glob = 관점) · `ledger`(`docs/cld-verify-ledger.md`) · `evidence_dir`(`""`) · `criteria_paths`(`["tests/**", "**/test_*.py", "test_*.py", "baseline/**"]`) | 에이전트 금지 프로세스 · 늘 내는 필수 관점(기본 셋 · `[]` 면 끈다) · 관점 제안(필수 + glob 적중, 적중이 없으면 필수 + 기본 넷 · 이름 겹침은 필수 관점과 뒤 관점 사이에서만 지운다) · 검증 장부(비지 않은 경로) · `verify scope` 의 기본 `--out` 폴더 · `check` 6 의 판정 기준 경로(fnmatch — `**/x` 는 `/` 가 하나 이상 있어야 맞는다) |
 | `[ship]` | `version_file`(`VERSION`) | `ship check` 1 의 판 파일 |
+| `[issues]` | `repo`(`""` · `<owner>/<name>` 꼴 · GitHub Enterprise 면 앞에 `<host>/`) | 이슈 접수 저장소(스킬 `cld-issue`). 비면 쓰지 않는다. 꼴이 틀리면 설정 오류다 |
 | `[[gates]]` | `name` · `cmd`(인자 목록) · `group` · `expect`(정규식) · `timeout` · `cwd` · `env` · `reject` · `count` · `count_min` · `count_eq` · `watches` · `needs_git` | 게이트(«게이트» 절) |
 
 목록 키(`code_paths` · `heavy_processes` · `extra_deny` · `required_lenses` · `watches` · `criteria_paths` · `required_lines`)에 문자열 하나를 주면 설정 오류다. 0.2.2 까지는 `code_paths = "src"` 가 글자(`s` · `r` · `c`)로 쪼개져 받아들여졌다. 위 표에 없는 키 · 표와 표 자리의 표가 아닌 값(`[[hooks]]` · `guard = false`)은 읽지 않는다. 하네스 명령은 그것을 stderr 에 ℹ 로 알리고, 훅은 알리지 않는다. 오타 키(`[[gates]] rejct`)도 그렇게 드러난다. `[docsets.<이름>]` 의 모르는 키와 `[docs]` 아래의 하위 표는 ℹ 가 아니라 설정 오류다(S2).
@@ -438,6 +450,7 @@ pytest 는 `count = '(\d+) passed'` · `count_min = 1` 이면 된다. 모두 건
 - git worktree 를 만드는 도구도 거부한다(0.4.1 · PreToolUse 매처 `Bash|PowerShell|EnterWorktree|Agent`). `EnterWorktree` 와, `isolation` 이 `worktree` · `remote` 인 Agent 호출이다(remote 는 원격 환경을 못 쓰면 worktree 로 떨어진다). 격리가 아닌 Agent 호출은 설정을 읽기 전에 끝난다. 거부 사유는 `cld.py tree` 사본을 안내한다. 도구 호출만 본다. 하위 에이전트 정의 파일의 `isolation: worktree`, 워크플로의 `agent({isolation: 'worktree'})`(Agent 도구를 거치지 않는다), `claude --worktree`, 백그라운드 세션의 worktree 격리는 훅 입력에 드러나지 않아 지나간다(Claude Code 2.1.233 확인). 규칙(`cld-git.md`)이 이것들을 막는다.
 - `.cld/config.toml` 이 깨지면 하네스 명령은 멈추고(exit 2), git 가드는 기본 규칙(`git_write = true` · `extra_deny` 없음)으로 돈다. 세션 시작 훅이 그 오류를 모델 문맥과 사용자 화면(systemMessage)에 알린다. 세션 도중 깨지거나 `cd` 로 들어간 저장소의 설정이 깨졌으면 멈출 때 훅이 세션마다 한 번 사용자 화면에 알린다(0.4.1 · 0.4.0 까지는 모델 문맥뿐이었다). UTF-8 이 아닌 파일(Windows PowerShell 5.1 의 `Set-Content` · `Out-File` 기본값) · BOM 이 붙은 UTF-8(5.1 의 `-Encoding UTF8`)과 `git_write` 의 참 · 거짓이 아닌 값(`""` · `0`) · 목록 키의 문자열 · 꼴이 틀린 게이트 칸도 깨진 설정이다. 게이트의 `expect` 도 0.3.1 부터 읽을 때 꼴을 본다(문자열이 아닌 값(목록 · 수 등) · 틀린 정규식은 설정 오류). 0.3.0 까지는 목록 `expect` 가 글자 클래스 정규식이 되어 그 글자(빈칸 · 따옴표 등) 하나만 있어도 통과했고, 틀린 정규식은 트레이스백(exit 1)이었다. 깨진 설정에서는 `extra_deny` 가 돌지 않는다.
 - 문서 셋이 여럿이면 세션 시작 훅은 활성 셋을 모두 보이고 4,000자에서 자른다. 잘리면 뒤쪽 셋이 빠진다. 검증 장부 줄과 꼬리 안내는 남긴다. 멈출 때 훅은 활성 셋의 인수인계 가운데 하나라도 바뀌었으면 알리지 않는다. 추적 중인 인수인계는 git status 목록으로 본다. 추적하지 않는 인수인계(`.gitignore` 된 것 · 아직 add 하지 않은 것)와 저장소 밖 인수인계는 mtime 으로 본다(바뀐 코드 파일 가운데 가장 이른 mtime 보다 뒤면 고쳤다). 그래서 인수인계를 코드보다 먼저 고친 세션과 코드를 지우기만 한 세션에도 알린다. 0.4.0 은 무시된 인수인계를 고쳐도 알렸고, add 하지 않은 인수인계는 고치지 않아도 알리지 않았다. 설정 루트가 git 최상위의 하위 폴더면 바뀐 파일은 설정 루트 기준이고 그 밖의 파일은 뺀다(0.4.1 · 0.4.0 은 최상위 기준이라 `code_paths` 에 맞지 않아 알리지 않았다). `core.ignorecase` 면 그 폴더의 디스크 대소문자가 색인과 달라도 맞춘다(`verify scope` 도 같다 · S10 검토). `gates --changed` · `gates plan` 도 0.4.1 부터 같다(T-53). 다만 `--tree` · `--overlay` · `cld.py tree` 는 그 폴더의 디스크 대소문자가 색인과 다르면 `git archive` 가 빈 트리를 내어 exit 2 다(«not a gzip file» · 원인을 가리키지 않는다).
+- 하네스는 GitHub 에 접속하지 않는다. `status` 의 «이슈 접수» 줄은 설정 값만 보이고 열린 이슈 수를 모른다. git 가드는 `gh` 명령을 보지 않는다. `gh pr merge` 는 푸시 없이 기본 브랜치를 바꾸므로 규칙 `cld-git` 이 금지한다. 더 막으려면 `[guard] extra_deny` 에 정규식을 적는다.
 - 훅은 `python` 을 부른다. PATH 에 Python 3.11+ 가 없으면 가드가 열린다. 훅 셸마다 보이는 것이 다르다. Git Bash 는 exit 127(막지 않는 오류 · 오류 표시)이다. PowerShell 은 PreToolUse 꼬리(`; exit $LASTEXITCODE`) 때문에 exit 0 이 되어 오류 표시도 없다(받아들인 한계 · 사용자 결정 2026-12-11). PowerShell 7.7 과 Windows PowerShell 5.1 이 같다(S10 실측). 세션 시작 · 멈춤 훅은 두 셸 모두 막지 않는 오류로 보인다. Windows 에서 훅은 Git Bash 가 있으면 Git Bash 로, 없으면 PowerShell 로 돈다. Claude Code 는 Git Bash 를 PATH 가 아니라 정한 자리(`CLAUDE_CODE_GIT_BASH_PATH` · `C:\Program Files\Git\bin\bash.exe` · `(x86)` · PATH 의 git 기준 `..\..\bin\bash.exe`)에서 찾고, PowerShell 은 pwsh 7 을 먼저 찾는다(Claude Code 2.1.229 ~ 2.1.233 에서 확인).
 - 복사 설치에서 하네스 사본(`.cld/harness`)이 없으면 PreToolUse 훅은 두 셸 모두 exit 2(막는 오류)다(0.4.1). 셸 도구 · worktree 도구와 모든 Agent 호출(격리하지 않은 것도)이 막히고, 사유(파일을 못 연다)가 보인다. 격리하지 않은 Agent 호출을 일찍 끝내는 판정은 하네스가 열려야 돌기 때문이다. 0.4.0 까지 PowerShell 훅 셸은 그 exit 2 를 1(막지 않는 오류)로 바꿔 가드가 조용히 열렸다. PreToolUse 명령의 꼬리가 exit 코드를 그대로 전한다. 세션 시작 · 멈춤 훅에는 꼬리가 없다(막지 않는 오류로 보인다). `doctor` 의 하네스 판 행이 사본 없음을 알린다.
 - 훅 명령의 경로는 중괄호 꼴(`${CLAUDE_PLUGIN_ROOT}` · `${CLAUDE_PROJECT_DIR}`)이다. Claude Code 는 PowerShell 훅에서 이 꼴을 `${env:…}` 로 바꿔 준다. 0.2.2 까지의 복사 설치는 맨 `$CLAUDE_PROJECT_DIR` 을 썼다. PowerShell 은 맨 꼴을 빈 값으로 읽는다. 그래서 Git Bash 가 없는 Windows 에서는 SessionStart · PreToolUse · Stop 훅이 막지 않는 오류로 조용히 실패하고 가드가 열렸다(0.1.0 부터 · V2 🔴). `--upgrade-copies` 나 `scripts/install.py` 를 다시 돌면 cld 훅 명령을 중괄호 꼴로 고친다. 0.4.1 부터는 PreToolUse 명령 끝에 꼬리 `; exit $LASTEXITCODE` 를 붙이고, 갱신이 맨 꼴과 꼬리를 함께 고친다. 맨 꼴에 꼬리만 붙으면 PowerShell 에서 모든 셸 도구가 막힌다. `doctor` 의 훅 행은 맨 꼴 · 꼬리 없는 cld 명령을 옛 꼴로 알린다.

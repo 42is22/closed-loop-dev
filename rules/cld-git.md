@@ -10,6 +10,7 @@ alwaysApply: true
 - 작업 트리 · 이력을 바꾸는 명령도 실행하지 않는다 — `reset` · `clean` · `restore` · `checkout` · `switch` · `stash` · `rebase` · `merge` · `cherry-pick` · `revert` · `pull` · `am` · `apply` · `worktree` · `filter-branch` · `gc` · `prune` · `update-ref` · `branch` 만들기 · 지우기 · 이름 바꾸기 · `tag` 지우기 · `remote` 바꾸기 · `config` 쓰기.
   특히 `git clean -fdx` 는 `.gitignore` 된 산출물 · 데이터까지 지운다(git 으로 복구 불가).
 - git worktree 를 만드는 도구도 쓰지 않는다. `EnterWorktree` 도구와 `isolation` 이 `worktree` · `remote` 인 Agent 도구 호출이다. 격리된 사본이 필요하면 `python .cld/harness/cld.py tree <rev> --out <스크래치>` 로 만들고, 에이전트는 읽기 전용으로 띄운다.
+- 원격의 브랜치 · PR · 릴리스를 바꾸는 `gh` 명령도 실행하지 않는다 — `gh pr create` · `gh pr merge` · `gh issue develop` · `gh release` · `gh api` 의 쓰기. `gh pr merge` 는 푸시 없이 기본 브랜치를 바꾼다. 가드는 `gh` 를 보지 않으므로 걸리지 않는다. 이슈 쓰기는 스킬 `cld-issue` 5 절을 따른다(사용자 확인 뒤).
 - 에이전트가 하는 것은 여기까지다: 변경 파일 목록 · `git status` / `git --no-pager diff` 요약 · **Conventional Commits 커밋 메시지 초안**(파일로 쓰고 경로를 준다) · 실행할 명령.
   명령 예: `git add -u; git add <새 파일>; git commit -F "<메시지 파일>"`.
 - **읽기 전용 git 은 자유롭게 쓴다** — `status` · `diff` · `log` · `show` · `blame` · `reflog` · `branch`(목록) · `tag`(목록) · `fetch` · `archive`(검증용 깨끗한 트리).
@@ -26,6 +27,7 @@ alwaysApply: true
 
 - 형식: `<type>(<scope>): <subject>` — type ∈ feat · fix · docs · refactor · perf · test · chore · ci.
 - 본문에는 무엇이 바뀌었나 · 게이트 결과 한 줄 · 외부 인지 필요 여부를 적는다. 끝에 협업 표기가 규약이면 따른다.
+- 이슈에서 온 일이면 본문 끝에 번호를 적는다. 이 커밋으로 이슈의 완료 조건이 모두 차면 `Closes #N`, 현장 확인 · 출하 같은 조건이 남으면 `Refs #N` 이다. GitHub 은 `Closes` 가 든 커밋이 기본 브랜치에 올라가면 이슈를 닫는다. 이슈 저장소가 다르면 `<owner>/<name>#N` 꼴로 적는다.
 
 ## 버전
 

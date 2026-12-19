@@ -347,9 +347,16 @@ def _body(cfg: Config, st: Status, short: bool) -> list[str]:
 HARNESS_LINE = "  하네스: python .cld/harness/cld.py [--set <셋>] <status|prompt|handover|check|ship|gates|patch|tree|verify|doctor>"
 
 
+def _issues_line(cfg: Config) -> list[str]:
+    """이슈 접수 저장소 줄. 설정에 없으면 빈 목록(옛 출력). GitHub 에 접속하지 않으므로 이슈 수는 모른다고 적는다."""
+    if not cfg.issues_repo:
+        return []
+    return [f"  ℹ 이슈 접수: {cfg.issues_repo} — 열린 이슈는 여기서 세지 않는다(스킬 cld-issue)"]
+
+
 def render(cfg: Config, st: Status, short: bool = False, repo: Optional[str] = None) -> str:
     """한 셋의 상태. ``repo`` 는 ``collect_repo`` 의 저장소 단위 줄(없으면 내지 않는다)."""
-    out = [f"[closed-loop-dev] {cfg.project} — 폐루프 상태", *_body(cfg, st, short)]
+    out = [f"[closed-loop-dev] {cfg.project} — 폐루프 상태", *_body(cfg, st, short), *_issues_line(cfg)]
     if repo:
         out.append(f"  {repo}")
     if not short:
@@ -371,6 +378,7 @@ def render_all(cfg: Config, pairs: list[tuple[Config, Status]], short: bool = Fa
         tag += "" if ds.active else " (비활성)"
         out.append(f"  ■ 문서 셋 {ds.name}{tag}")
         out += ["  " + line for line in _body(view, st, short)]
+    out += _issues_line(cfg)
     if repo:
         out.append(f"  {repo}")
     if not short:

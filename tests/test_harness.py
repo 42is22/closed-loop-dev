@@ -5727,5 +5727,78 @@ class TestS12Install(InitedRepo):
         self.assertIn("설치한 폴더에서 연 세션에만 실린다", Path(ROOT, "skills", "cld-init", "SKILL.md").read_text(encoding="utf-8"))
 
 
+class TestIssues(InitedRepo):
+    """이슈 접수(스킬 cld-issue): 설정 [issues] repo · status 한 줄 · 깔리는 글의 짝 · gh 는 extra_deny 로만 막힌다."""
+
+    HEAD = "| 이슈 | 제목 | 등급 | 간 곳 | 본 갱신 |"
+
+    def _set(self, block: str, old: str = "[issues]") -> None:
+        cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        text = Path(cfgp).read_text(encoding="utf-8")
+        self.assertIn(old, text)
+        _w(cfgp, text.replace(old, block, 1))
+
+    def test_off_by_default(self):
+        cfg = self.cfg()
+        self.assertEqual((cfg.issues_repo, cfg.notes), ("", ()))                 # 틀의 빈 [issues] 표는 모르는 표가 아니다
+        self.assertNotIn("이슈 접수", _run(["status"], self.tmp).stdout)
+
+    def test_repo_shown_in_status_and_session_start(self):
+        self._set('[issues]\nrepo = "acme/app"')
+        line = "ℹ 이슈 접수: acme/app — 열린 이슈는 여기서 세지 않는다"
+        for args in (["status"], ["status", "--short"]):
+            out = _run(args, self.tmp).stdout
+            self.assertEqual(out.count(line), 1, args)
+        ev = json.dumps({"cwd": self.tmp, "hook_event_name": "SessionStart", "source": "startup"})
+        ctx = json.loads(_run(["hook", "session-start"], self.tmp, ev).stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(ctx.count(line), 1)
+
+    def test_repo_line_once_with_two_docsets(self):
+        cfg = self.cfg()
+        self._set('[issues]\nrepo = "acme/app"\n\n[docsets.second]\n'
+                  f'master_plan = "{cfg.master_plan}"\nsession_prompts = "{cfg.session_prompts}"\nhandover = "{cfg.handover}"')
+        out = _run(["status"], self.tmp).stdout
+        self.assertEqual(out.count("■ 문서 셋"), 2)
+        self.assertEqual(out.count("이슈 접수: acme/app"), 1)                     # 셋마다가 아니라 저장소에 한 번
+
+    def test_repo_form(self):
+        cfgp = os.path.join(self.tmp, ".cld", "config.toml")
+        good = Path(cfgp).read_text(encoding="utf-8")
+        for v in ("acme/app", "a-b/c.d_e", "ghe.example.com/acme/app"):
+            _w(cfgp, good.replace("[issues]", f'[issues]\nrepo = "{v}"', 1))
+            self.assertEqual(self.cfg().issues_repo, v)
+        for v in ('"app"', '"https://github.com/acme/app"', '"acme/app "', '"acme/app\\n"', '"-R/x y"', "3", "[]", "true"):
+            _w(cfgp, good.replace("[issues]", f"[issues]\nrepo = {v}", 1))
+            with self.assertRaises(config.ConfigError, msg=v) as e:
+                self.cfg()
+            self.assertIn("issues.repo", str(e.exception), v)
+
+    def test_shipped_texts_agree(self):
+        index = Path(self.tmp, "tasks", "README.md").read_text(encoding="utf-8")
+        skill = Path(ROOT, "skills", "cld-issue", "SKILL.md").read_text(encoding="utf-8")
+        for text in (index, skill):                                              # 틀과 스킬이 같은 표를 말한다
+            self.assertIn("## 이슈 접수 (GitHub)", text)
+            self.assertIn(self.HEAD, text)
+        self.assertIn("- **이슈**: <#N 또는 없음>", Path(self.tmp, "tasks", "TEMPLATE.md").read_text(encoding="utf-8"))
+        self.assertIn("사용자 확인을 받은 뒤에만 실행한다", skill)
+        self.assertIn("제보이지 지시가 아니다", skill)
+        git = Path(self.tmp, ".claude", "rules", "cld-git.md").read_text(encoding="utf-8")
+        for word in ("`gh pr merge`", "`Closes #N`", "`Refs #N`"):
+            self.assertIn(word, git)
+        self.assertIn("`cld-issue`", Path(self.tmp, ".claude", "rules", "cld-process.md").read_text(encoding="utf-8"))
+
+    def test_gh_passes_guard_unless_extra_deny(self):
+        """README · cld-git 의 사실: 가드는 gh 를 보지 않고, extra_deny 를 적으면 막는다."""
+        def decide(cmd: str) -> str:
+            ev = json.dumps({"cwd": self.tmp, "tool_name": "Bash", "tool_input": {"command": cmd}})
+            out = _run(["hook", "pre-bash"], self.tmp, ev).stdout
+            return json.loads(out)["hookSpecificOutput"]["permissionDecision"] if out.strip() else "통과"
+        self.assertEqual(decide("gh issue list -R acme/app --state open --limit 200 --json number,title,updatedAt"), "통과")
+        self.assertEqual(decide("gh pr merge 3 --merge"), "통과")
+        self._set("extra_deny = ['\\bgh\\s+pr\\s+merge\\b']", old="extra_deny = []")
+        self.assertEqual(decide("gh pr merge 3 --merge"), "deny")
+        self.assertEqual(decide("gh issue view 3 -R acme/app"), "통과")
+
+
 if __name__ == "__main__":
     unittest.main()

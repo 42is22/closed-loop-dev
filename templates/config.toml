@@ -63,6 +63,9 @@ heavy_processes = []           # 검증 에이전트가 띄우면 안 되는 것
 [ship]                         # `cld.py ship check <판>`(출하 점검)
 # version_file = "VERSION"     # 판 파일(없으면 그 항목은 ℹ)
 
+[issues]                       # GitHub 이슈 접수(스킬 cld-issue) — repo 가 없으면 쓰지 않는다
+# repo = "<owner>/<name>"      # 이슈를 읽고 쓸 저장소. 하네스는 이 값을 status 에 보이기만 하고 GitHub 에 접속하지 않는다
+
 # 게이트 — 같은 group 은 동시에, group 은 오름차순. cmd 는 인자 목록(셸을 거치지 않는다).
 # 판정 순서: 시간 안 · exit 0 · reject 가 출력에 없다 · expect 가 출력에 있다 · count 로 뽑은 수가 count_min · count_eq 에 맞는다.
 # reject · count · count_min · count_eq · watches · needs_git 은 선택이다. expect · reject · count 는 정규식 문자열이다(목록 · 수 · 틀린 정규식은 설정 오류).
