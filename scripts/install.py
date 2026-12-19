@@ -9,10 +9,11 @@
                          못 읽으면 아무것도 바꾸지 않고 exit 2)
     + cld.py init      → 문서 셋 · tasks · 규칙 · 설정(있는 파일은 건너뜀 · 설정이 이미 있으면 이 단계를 통째로 건너뜀)
     --cursor           → <대상>/.cursor/rules/cld-*.mdc (규칙은 항상 적용 · 스킬은 요청 시)
+    --codex            → <대상>/.agents/skills/cld-*/SKILL.md (본문을 가리키는 안내 파일) · AGENTS.md 의 «cld 스킬» 절(표식 사이)
 있는 스킬 · 에이전트 사본은 덮지 않는다. 원본과 다른 사본은 수만 알리고, 갱신은 `cld.py init --upgrade-copies` 가 한다.
 
 사용:
-    python scripts/install.py --target <저장소> --name "<프로젝트>" [--slug x] [--cursor] [--no-hooks] [--dry-run] [--force]
+    python scripts/install.py --target <저장소> --name "<프로젝트>" [--slug x] [--cursor] [--codex] [--no-hooks] [--dry-run] [--force]
 기존 문서가 있는 저장소(도입):
     python scripts/install.py --target <저장소> --name "<프로젝트>" --adopt --master-plan <경로> --session-prompts <경로> \
         --handover <경로> [--tasks-dir tasks] [--changelog CHANGELOG.md] [--plan-state-column 상태] [--rules process,verification]
@@ -77,9 +78,9 @@ def upgrade_harness_if_older(target: str, out: list, dry: bool) -> None:
                                     "이 도구로 맞추려면 `cld.py init --target <저장소> --upgrade-harness`)")
 
 
-def cursor_rules(target: str, values: dict, force: bool, dry: bool, out: list, rules: list[str]) -> None:
-    """규칙 · 스킬을 Cursor .mdc 로 옮긴다(변환은 ``copies.cursor_sources`` — doctor · --upgrade-copies 와 같다)."""
-    for want, rel, _rule in copies.cursor_sources(values, rules):
+def lay(target: str, items: list[tuple[bytes, str]], force: bool, dry: bool, out: list) -> None:
+    """만든 글을 대상에 쓴다. 있는 파일은 ``force`` 일 때만 덮는다."""
+    for want, rel in items:
         dst = os.path.join(target, rel)
         if os.path.exists(dst) and not force:
             out.append((os.path.relpath(dst, target), "건너뜀(있다)"))
@@ -89,6 +90,18 @@ def cursor_rules(target: str, values: dict, force: bool, dry: bool, out: list, r
             with open(dst, "wb") as f:
                 f.write(want)
         out.append((os.path.relpath(dst, target), "만듦"))
+
+
+def codex_files(target: str, force: bool, dry: bool, out: list) -> None:
+    """Codex 안내 파일과 AGENTS.md 의 cld 절을 깐다(글은 ``copies`` — doctor · --upgrade-copies 와 같다)."""
+    lay(target, copies.codex_sources(), force, dry, out)
+    d, new = copies.agents_md(target)
+    if new is None and d.state != "같음":
+        out.append((copies.AGENTS_MD, f"⚠ 건너뜀({d.state} — {copies.AGENTS_HINT})"))
+    elif new is None or (d.state == "다름" and not force):
+        out.append((copies.AGENTS_MD, "건너뜀(cld 절이 있다)"))
+    else:
+        out.append((copies.AGENTS_MD, f"cld 절을 {'더함' if d.state == '없음' else '바꿈'}{copies.write_agents_md(target, new, dry)}"))
 
 
 def main(argv: list[str]) -> int:
@@ -103,6 +116,7 @@ def main(argv: list[str]) -> int:
     p.add_argument("--slug", default="")
     p.add_argument("--date", default="")
     p.add_argument("--cursor", action="store_true", help=".cursor/rules/*.mdc 도 만든다")
+    p.add_argument("--codex", action="store_true", help=".agents/skills 안내 파일과 AGENTS.md 의 cld 절도 만든다(Codex 처럼 이 둘을 읽는 도구)")
     p.add_argument("--no-hooks", action="store_true", help=".claude/settings.json 에 훅을 넣지 않는다")
     p.add_argument("--no-writing-rule", action="store_true")
     p.add_argument("--force", action="store_true", help="있는 파일도 덮는다")
@@ -166,7 +180,9 @@ def main(argv: list[str]) -> int:
                 cfg = config.load(target)
                 values = {**copies.rule_values(cfg), "DATE": dd.isoformat()}
                 chosen = [r for r in initcmd.RULES if os.path.isfile(os.path.join(target, ".claude", "rules", f"cld-{r}.md"))]
-            cursor_rules(target, values, a.force, a.dry_run, out, chosen)
+            lay(target, [(w, rel) for w, rel, _rule in copies.cursor_sources(values, chosen)], a.force, a.dry_run, out)
+        if a.codex:
+            codex_files(target, a.force, a.dry_run, out)
     except (copies.SourceError, config.ConfigError) as e:
         print(f"오류: {e}", file=sys.stderr)
         return 2

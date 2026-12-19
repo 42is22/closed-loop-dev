@@ -5863,5 +5863,111 @@ class TestPlace(_S4Repo):
         self.assertNotIn("로 시작하지 않은 세션은 마스터 세션이다", rule)
 
 
+class TestCodex(InitedRepo):
+    """A-01: Codex 안내 파일(.agents/skills) · AGENTS.md 의 cld 절 — 설치 · doctor · 갱신."""
+
+    def _doctor(self, tmp: str) -> str:
+        r = _run(["doctor"], tmp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def _upgrade(self, tmp: str, *args: str) -> str:
+        r = _run(["init", "--target", tmp, "--upgrade-copies", *args], tmp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def setUp(self):
+        super().setUp()
+        self.t = tempfile.mkdtemp(prefix="cld_codex_")
+        self.md = Path(self.t, "AGENTS.md")
+
+    def tearDown(self):
+        shutil.rmtree(self.t, ignore_errors=True)
+        super().tearDown()
+
+    def test_stub_bytes(self):
+        """꼴이 바뀌면 이미 깔린 저장소의 안내 파일이 모두 «다름» 이 된다."""
+        from cldlib import copies
+        got = {rel: w.decode("utf-8") for w, rel in copies.codex_sources()}
+        self.assertEqual(len(got), len(os.listdir(os.path.join(ROOT, "skills"))))
+        init = got[".agents/skills/cld-init/SKILL.md"]
+        self.assertIn("\ndisable-model-invocation: true\n---\n\n# cld-init — 원본 안내\n\n", init)      # 스스로 부르지 않는 스킬은 안내도 그렇다
+        self.assertNotIn("argument-hint", init)
+        desc = next(l for l in Path(ROOT, "skills", "cld-master", "SKILL.md").read_text(encoding="utf-8").splitlines() if l.startswith("description:"))
+        self.assertTrue(got[".agents/skills/cld-master/SKILL.md"].startswith(f"---\nname: cld-master\n{desc}\n---\n\n# cld-master — 원본 안내\n\n"))
+
+    def test_install_lays_every_skill_and_section(self):
+        self.assertEqual(_install(self.t).returncode, 0)
+        self.assertFalse(Path(self.t, ".agents").exists() or self.md.exists())                        # 고르지 않으면 깔지 않는다
+        self.assertIn("| Codex | ℹ |", self._doctor(self.t))
+        self.assertNotIn(".agents", self._upgrade(self.t))
+        r = _install(self.t, "--codex", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(Path(self.t, ".agents").exists() or self.md.exists())
+        r = _install(self.t, "--codex")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        md = self.md.read_text(encoding="utf-8")
+        self.assertIn("## cld 스킬", md)                                                             # 안내 파일이 가리키는 절 이름
+        for d in sorted(os.listdir(os.path.join(ROOT, "skills"))):                                  # 새 스킬이 빠지지 않게 skills/ 를 다 돈다
+            stub = Path(self.t, ".agents", "skills", d, "SKILL.md")
+            link = re.search(r"\]\((.+?)\)", stub.read_text(encoding="utf-8")).group(1)
+            self.assertTrue((stub.parent / link).resolve().samefile(Path(self.t, ".claude", "skills", d, "SKILL.md")), d)
+            self.assertRegex(md, rf"(?m)^\| .+ \| `{d}` \|$")
+        self.assertIn("| Codex | ✓", self._doctor(self.t))
+
+    def test_doctor_and_upgrade_keep_user_text(self):
+        user = "# 우리 저장소\r\n\r\n고유 규칙\r\n"
+        self.md.write_bytes(user.encode("utf-8"))
+        self.assertEqual(_install(self.t, "--codex").returncode, 0)
+        raw = self.md.read_bytes().decode("utf-8")
+        self.assertTrue(raw.startswith(user))
+        self.assertNotIn("\n", raw.replace("\r\n", ""))                                             # 파일의 줄 끝을 따른다
+        self.assertEqual(Path(str(self.md) + ".cldbak").read_bytes().decode("utf-8"), user)
+        self.assertIn("| Codex | ✓", self._doctor(self.t))
+        tail = "\r\n## 뒤 절\r\n"
+        self.md.write_bytes((raw.replace("| `cld-issue` |", "| `cld-옛것` |") + tail).encode("utf-8"))
+        Path(self.t, ".agents", "skills", "cld-issue", "SKILL.md").unlink()                          # 옛 판에서 깐 꼴: 새 스킬의 안내가 없다
+        stub = Path(self.t, ".agents", "skills", "cld-master", "SKILL.md")
+        _w(str(stub), "옛 안내\n")
+        d = self._doctor(self.t)
+        self.assertIn("| Codex | ⚠", d)
+        for part in ("없음 .agents/skills/cld-issue/SKILL.md", ".agents/skills/cld-master/SKILL.md", "다름(줄 +0) AGENTS.md"):
+            self.assertIn(part, d)
+        self.assertEqual(_install(self.t, "--codex").returncode, 0)                                  # 다시 깔아도 있는 것은 덮지 않는다
+        self.assertEqual(stub.read_text(encoding="utf-8"), "옛 안내\n")
+        self.assertIn("cld-옛것", self.md.read_text(encoding="utf-8"))
+        self._upgrade(self.t)
+        self.assertEqual(self.md.read_bytes().decode("utf-8"), raw + tail)                           # 절만 바뀌고 앞뒤 글은 그대로다
+        self.assertIn("| Codex | ✓", self._doctor(self.t))
+
+    def test_hand_written_or_broken_section_is_left_alone(self):
+        hand = "# X\n\n## cld 스킬 (모든 에이전트 공통)\n\n손으로 쓴 절\n"
+        begin = "<!-- cld:agents-begin -->\n"
+        for text, state in ((hand, "표식 없음"), ("# X\n" + begin + "끝 표식이 없다\n", "표식 깨짐"),
+                            (begin + "<!-- cld:agents-end -->\n" + begin, "표식 깨짐")):
+            _w(str(self.md), text)
+            r = _install(self.t, "--codex")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(state, r.stdout)
+            self.assertIn(f"{state} AGENTS.md", self._doctor(self.t))
+            self.assertIn(state, self._upgrade(self.t))
+            self.assertEqual(self.md.read_text(encoding="utf-8"), text)
+        _w(str(self.md), hand.replace("## cld", begin + "## cld") + "<!-- cld:agents-end -->\n\n## 뒤 절\n")      # 안내대로 감싸면 그 자리에서 바뀐다
+        self._upgrade(self.t)
+        md = self.md.read_text(encoding="utf-8")
+        self.assertNotIn("손으로 쓴 절", md)
+        self.assertEqual(md.count("## cld 스킬"), 1)
+        self.assertTrue(md.startswith("# X\n\n<!-- cld:agents-begin") and md.endswith("<!-- cld:agents-end -->\n\n## 뒤 절\n"), md)
+        self.assertIn("| Codex | ✓", self._doctor(self.t))
+
+    def test_missing_bodies_are_reported(self):
+        self.assertEqual(_install(self.t, "--codex").returncode, 0)
+        shutil.rmtree(os.path.join(self.t, ".claude", "skills"))
+        shutil.rmtree(os.path.join(self.t, ".claude", "agents"))
+        d = self._doctor(self.t)
+        self.assertIn("| Codex | ⚠", d)
+        self.assertIn("안내 파일이 가리키는 본문", d)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,7 @@
 대조는 줄 끝(CRLF · LF)을 무시한다. 바꾸는 파일은 ``<파일>.cldbak`` 으로 백업한다(다른 내용의 백업이 이미 있으면 ``.cldbak.2`` …).
 규칙은 손으로 고친 흔적이 흔하므로 ``force_rules`` 일 때만 바꾼다. Cursor 변환(``.cursor/rules/cld-*.mdc`` · ``install.py --cursor``)도
 같은 규율이다 — 스킬 ``.mdc`` 는 사본처럼, 규칙 ``.mdc`` 는 ``force_rules`` 일 때만(T-10 ②).
+Codex 안내 파일(``.agents/skills/cld-*`` · ``AGENTS.md`` 의 표식 사이 · ``install.py --codex``)도 사본처럼 다룬다(A-01).
 """
 from __future__ import annotations
 
@@ -51,6 +52,13 @@ MATCHER_ALIASES = {"Task": "Agent"}
 GUARD_TAIL = "; exit $LASTEXITCODE"
 PRE_BASH_END = "hook pre-bash"
 CURSOR_DIR = ".cursor/rules"       # install.py --cursor 가 까는 자리(T-10 ②)
+CODEX_DIR = ".agents/skills"       # install.py --codex 가 까는 자리(A-01)
+AGENTS_MD = "AGENTS.md"
+AGENTS_BEGIN, AGENTS_END = "<!-- cld:agents-begin", "<!-- cld:agents-end -->"      # 이 사이만 도구가 고친다
+AGENTS_HINT = ("도구는 온전한 표식 한 쌍 사이만 고친다. 손으로 쓴 «cld 스킬» 절은 앞뒤를 <!-- cld:agents-begin --> 와 "
+               "<!-- cld:agents-end --> 로 감싸고 다시 돈다(사이의 글은 틀로 바뀐다)")
+HAND_SECTION_RE = re.compile(r"^#+ cld 스킬", re.M)
+STUB_KEYS = ("name", "description", "disable-model-invocation")      # 안내 파일이 원본 머리에서 옮기는 줄
 VERSION_RE = re.compile(r"^__version__\s*=\s*[\"']([^\"']+)[\"']", re.M)
 
 
@@ -175,6 +183,84 @@ def compare_cursor(cfg: Config) -> list[CopyDiff]:
     return [_diff(os.path.join(cfg.root, rel), want, rel) for want, rel, _r in _cursor_installed(cfg)]
 
 
+def codex_sources() -> list[tuple[bytes, str]]:
+    """(안내 파일 글, 대상 저장소 기준 경로) — 스킬마다 하나. 절차는 적지 않고 ``.claude/skills`` 의 본문을 가리킨다(A-01)."""
+    _need_sources()
+    out: list[tuple[bytes, str]] = []
+    for d in sorted(os.listdir(os.path.join(TOOL_ROOT, "skills"))):
+        p = os.path.join(TOOL_ROOT, "skills", d, "SKILL.md")
+        if not os.path.isfile(p):
+            continue
+        text = Path(p).read_text(encoding="utf-8")
+        head = "\n".join(line for line in text[4:text.index("\n---\n", 4)].splitlines() if line.split(":", 1)[0] in STUB_KEYS)
+        out.append((f"---\n{head}\n---\n\n# {d} — 원본 안내\n\n"
+                    f"이 스킬의 본문은 [`.claude/skills/{d}/SKILL.md`](../../../.claude/skills/{d}/SKILL.md) 하나다. "
+                    "이 파일에는 절차를 적지 않는다.\n\n"
+                    "1. 원본을 처음부터 끝까지 읽고 그대로 따른다.\n"
+                    f"2. 원본이 가리키는 딸린 파일은 원본 폴더 `.claude/skills/{d}/` 에서 찾는다.\n"
+                    "3. Claude Code 가 아닌 도구에서 달라지는 점은 `AGENTS.md` 의 «cld 스킬» 절을 따른다.\n".encode("utf-8"),
+                    f"{CODEX_DIR}/{d}/SKILL.md"))
+    return out
+
+
+def agents_md(root: str) -> tuple[CopyDiff, Optional[bytes]]:
+    """``AGENTS.md`` 의 cld 절을 틀(``templates/AGENTS-cld.md``)과 대 본다. 표식 밖의 글은 건드리지 않는다.
+
+    Returns:
+        (대조 결과, 고친 파일 전체). 고칠 것이 없거나 도구가 고치면 안 되는 꼴이면 둘째 값은 None 이다.
+        상태는 같음 · 다름 · 없음(파일이나 절이 없다)과 손으로 봐야 하는 셋(표식 없음 · 표식 깨짐 · 읽지 못함)이다.
+    """
+    _need_sources()
+    block = Path(os.path.join(TOOL_ROOT, "templates", "AGENTS-cld.md")).read_text(encoding="utf-8").strip()
+    path = os.path.join(root, AGENTS_MD)
+    if not os.path.isfile(path):
+        return CopyDiff(AGENTS_MD, "없음"), f"{block}\n".encode("utf-8")
+    raw = Path(path).read_bytes()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return CopyDiff(AGENTS_MD, "읽지 못함"), None
+    nl = "\r\n" if b"\r\n" in raw else "\n"
+    begin, end = text.find(AGENTS_BEGIN), text.find(AGENTS_END)
+    if begin < 0 and end < 0:
+        if HAND_SECTION_RE.search(text):        # 손으로 쓴 절이 이미 있다 — 절을 둘로 만들지 않는다
+            return CopyDiff(AGENTS_MD, "표식 없음"), None
+        gap = "" if not text else nl if text.endswith("\n") else nl * 2
+        return CopyDiff(AGENTS_MD, "없음"), (text + gap + block.replace("\n", nl) + nl).encode("utf-8")
+    if not 0 <= begin < end or text.count(AGENTS_BEGIN) != 1 or text.count(AGENTS_END) != 1:
+        return CopyDiff(AGENTS_MD, "표식 깨짐"), None
+    end += len(AGENTS_END)
+    have = text[begin:end].replace("\r\n", "\n")
+    if have == block:
+        return CopyDiff(AGENTS_MD, "같음"), None
+    return (CopyDiff(AGENTS_MD, "다름", have.count("\n") - block.count("\n")),
+            (text[:begin] + block.replace("\n", nl) + text[end:]).encode("utf-8"))
+
+
+def write_agents_md(root: str, data: bytes, dry: bool) -> str:
+    """``AGENTS.md`` 를 쓴다. 다른 파일을 가리키는 링크(예: CLAUDE.md)면 링크를 끊지 않고 그 파일을 고친다."""
+    return _replace(os.path.realpath(os.path.join(root, AGENTS_MD)), data, dry)
+
+
+def _codex_installed(root: str) -> list[tuple[bytes, str]]:
+    """깔린 Codex 안내 파일의 원본(스킬 모두). 안내 파일도 AGENTS.md 의 표식도 없으면(깔지 않음) 빈 목록."""
+    srcs = codex_sources()
+    md = os.path.join(root, AGENTS_MD)
+    marked = os.path.isfile(md) and AGENTS_BEGIN.encode("utf-8") in Path(md).read_bytes()
+    return srcs if marked or any(os.path.isfile(os.path.join(root, rel)) for _w, rel in srcs) else []
+
+
+def compare_codex(root: str) -> list[CopyDiff]:
+    """깔린 Codex 안내 파일과 AGENTS.md 의 cld 절을 원본과 대 본다. 가리키는 본문이 없으면 그것도 싣는다."""
+    srcs = _codex_installed(root)
+    if not srcs:
+        return []
+    out = [_diff(os.path.join(root, rel), want, rel) for want, rel in srcs] + [agents_md(root)[0]]
+    if all(d.state == "없음" for d in compare_copies(root)):
+        out.append(CopyDiff(".claude/skills/cld-* (안내 파일이 가리키는 본문 — scripts/install.py 로 깐다)", "없음"))
+    return out
+
+
 def compare_copies(target: str) -> list[CopyDiff]:
     """스킬 · 에이전트 복사본을 원본과 대 본다."""
     return [_diff(os.path.join(target, rel), Path(src).read_bytes(), rel) for src, rel in copy_sources()]
@@ -225,7 +311,7 @@ def check_settings(root: str) -> None:
 
 
 def upgrade(cfg: Config, force_rules: bool = False, dry: bool = False) -> list[tuple[str, str]]:
-    """스킬 · 에이전트 복사본 · Cursor 스킬 ``.mdc`` 가운데 원본과 다른 것만 바꾸고(``.cldbak``), 훅 matcher 를 고친다.
+    """스킬 · 에이전트 복사본 · Cursor 스킬 ``.mdc`` · Codex 안내 파일 가운데 원본과 다른 것만 바꾸고(``.cldbak``), 훅 matcher 를 고친다.
     규칙과 Cursor 규칙 ``.mdc`` 는 ``force_rules`` 일 때만 바꾼다.
 
     복사본이 하나도 없으면(플러그인 설치) 스킬 · 에이전트를 새로 깔지 않는다. 훅은 설정에 cld 훅이 있을 때만 다룬다.
@@ -256,7 +342,9 @@ def upgrade(cfg: Config, force_rules: bool = False, dry: bool = False) -> list[t
             out.append((rel, f"바꿈(줄 {d.line_delta:+d}{bak})"))
         else:
             out.append((rel, f"다름(줄 {d.line_delta:+d}) — 그대로 둠. 손으로 합치거나 --force-rules"))
-    for want, rel, is_rule in _cursor_installed(cfg):    # Cursor 변환(T-10 ②) — 스킬은 사본처럼, 규칙은 --force-rules 때만
+    codex = _codex_installed(cfg.root)
+    # Cursor 변환(T-10 ②) — 스킬은 사본처럼, 규칙은 --force-rules 때만. Codex 안내 파일(A-01)은 사본처럼
+    for want, rel, is_rule in _cursor_installed(cfg) + [(w, r, False) for w, r in codex]:
         d = _diff(os.path.join(cfg.root, rel), want, rel)
         if d.state == "같음":
             continue
@@ -265,6 +353,13 @@ def upgrade(cfg: Config, force_rules: bool = False, dry: bool = False) -> list[t
             continue
         bak = _replace(os.path.join(cfg.root, rel), want, dry)
         out.append((rel, "만듦" if d.state == "없음" else f"바꿈(줄 {d.line_delta:+d}{bak})"))
+    if codex:
+        d, new = agents_md(cfg.root)
+        if new is not None:
+            bak = write_agents_md(cfg.root, new, dry)
+            out.append((AGENTS_MD, f"cld 절을 더함{bak}" if d.state == "없음" else f"cld 절을 바꿈(줄 {d.line_delta:+d}{bak})"))
+        elif d.state != "같음":
+            out.append((AGENTS_MD, f"{d.state} — 그대로 둠. {AGENTS_HINT}"))
     out.append((".claude/settings.json", merge_hooks(settings, dry, add_missing=False)))
     return out
 

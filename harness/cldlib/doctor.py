@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""설치 진단 — 읽기만 한다. 하네스 판 · 복사본 · 규칙 · Cursor 변환 · 훅 · code_paths · 문서 셋 · Python 을 표로 낸다.
+"""설치 진단 — 읽기만 한다. 하네스 판 · 복사본 · 규칙 · Cursor 변환 · Codex 안내 파일 · 훅 · code_paths · 문서 셋 · Python 을 표로 낸다.
 
 설정을 읽으면 경고가 있어도 exit 0 이다. 설정이 없거나 깨졌으면 다른 명령처럼 exit 2 로 멈춘다.
 
 도구(플러그인 · 클론)의 ``harness/cld.py`` 로 돈다: ``python <도구>/harness/cld.py --root <저장소> doctor``.
-대상 저장소의 ``.cld/harness`` 사본으로 돌면 원본이 없어 복사본 · 규칙 · Cursor 행은 ℹ «원본 없음» 이다.
+대상 저장소의 ``.cld/harness`` 사본으로 돌면 원본이 없어 복사본 · 규칙 · Cursor · Codex 행은 ℹ «원본 없음» 이다.
 """
 from __future__ import annotations
 
@@ -109,9 +109,13 @@ def run(cfg: Config) -> list[Row]:
                               stale if older else "손으로 합치거나 `init --target <저장소> --upgrade-copies --force-rules`"))
         rows.append(_diff_row("Cursor", copies.compare_cursor(cfg), "Cursor 변환 없음(.cursor/rules/cld-*.mdc)",
                               stale if older else "`init --target <저장소> --upgrade-copies`(규칙 .mdc 는 --force-rules)"))
+        codex = copies.compare_codex(cfg.root)
+        hand = any(d.state in ("표식 없음", "표식 깨짐", "읽지 못함") for d in codex)
+        rows.append(_diff_row("Codex", codex, "Codex 안내 파일 없음(.agents/skills/cld-* · `install.py --codex`)",
+                              stale if older else "`init --target <저장소> --upgrade-copies`" + (f". AGENTS.md: {copies.AGENTS_HINT}" if hand else "")))
     else:
         hint = "원본 없음 — 대상 저장소의 하네스 사본으로 돌았다. 도구(플러그인 · 클론)의 harness/cld.py 로 doctor 를 돈다"
-        rows += [Row("복사본", INFO, hint), Row("규칙", INFO, hint), Row("Cursor", INFO, hint)]
+        rows += [Row("복사본", INFO, hint), Row("규칙", INFO, hint), Row("Cursor", INFO, hint), Row("Codex", INFO, hint)]
     ok, detail = copies.hook_state(cfg.root)
     rows.append(Row("훅", OK if ok else WARN, detail))
     rows.append(_code_paths_row(cfg))

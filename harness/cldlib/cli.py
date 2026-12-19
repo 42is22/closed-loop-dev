@@ -449,7 +449,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-writing-rule", action="store_true", help="문체 규칙(cld-writing.md)을 깔지 않는다")
     s.add_argument("--upgrade-harness", action="store_true", help="하네스 사본만 갱신한다")
     s.add_argument("--upgrade-copies", action="store_true",
-                   help="스킬 · 에이전트 복사본 · Cursor 스킬 .mdc 가운데 원본과 다른 것만 바꾸고(.cldbak) 훅 matcher · 옛 꼴 명령을 고친다. 도구의 cld.py 로 돈다")
+                   help="스킬 · 에이전트 복사본 · Cursor 스킬 .mdc · Codex 안내 파일 가운데 원본과 다른 것만 바꾸고(.cldbak) 훅 matcher · 옛 꼴 명령을 고친다. 도구의 cld.py 로 돈다")
     s.add_argument("--force-rules", action="store_true", help="--upgrade-copies 때 규칙(.claude/rules/cld-*.md · Cursor 변환의 규칙 .mdc)도 바꾼다")
     s.add_argument("--adopt", action="store_true", help="기존 문서에 붙는다(문서 틀을 만들지 않는다)")
     s.add_argument("--master-plan", default="")

@@ -121,10 +121,10 @@ python "<closed-loop-dev>/harness/cld.py" init --target . --name "<프로젝트>
 
 ⚠ VS Code 확장에서 플러그인 스킬이 보이지 않으면 B(복사 설치)를 쓴다. 복사 설치는 스킬을 저장소의 `.claude/skills/` 에 둔다.
 
-### B. 복사 설치(플러그인 없이 · Cursor)
+### B. 복사 설치(플러그인 없이 · Cursor · Codex)
 
 ```
-python "<closed-loop-dev>/scripts/install.py" --target <저장소> --name "<프로젝트>" --slug <ascii> [--cursor] [--dry-run]
+python "<closed-loop-dev>/scripts/install.py" --target <저장소> --name "<프로젝트>" --slug <ascii> [--cursor] [--codex] [--dry-run]
 ```
 
 | 넣는 곳 | 무엇 |
@@ -132,6 +132,7 @@ python "<closed-loop-dev>/scripts/install.py" --target <저장소> --name "<프�
 | `.claude/skills/cld-*` · `.claude/agents/cld-*.md` | 스킬 · 에이전트(플러그인과 같은 파일) |
 | `.claude/settings.json` | 훅 넷을 합친다(있는 설정 보존 · `.cldbak` 백업 · 다시 돌려도 한 번만 · 옛 판이 깐 matcher 와 맨 `$CLAUDE_PROJECT_DIR` 명령 · 꼬리 없는 PreToolUse 명령은 새 판으로 고친다 · 남의 훅과 한 묶음이면 cld 훅만 새 묶음으로 뗀다 · 빠진 사건의 cld 훅은 더한다 — 0.2.x 사본의 PreCompact) |
 | `.cursor/rules/cld-*.mdc` | `--cursor` 일 때 — 규칙은 항상 적용, 스킬은 요청 시. `doctor` 가 대 보고 `init --upgrade-copies` 가 갱신한다(규칙은 `--force-rules` 때만 · 0.4.1) |
+| `.agents/skills/cld-*/SKILL.md` · `AGENTS.md` 의 «cld 스킬» 절 | `--codex` 일 때. 안내 파일은 절차 없이 `.claude/skills` 의 본문을 가리킨다. 절은 표식 `<!-- cld:agents-begin … -->` 와 `<!-- cld:agents-end -->` 사이에만 쓴다. 표식 밖의 글은 건드리지 않는다. 표식 없이 손으로 쓴 «cld 스킬» 절이 있으면 알리기만 한다. 그 절의 앞뒤를 표식으로 감싸고 `--upgrade-copies` 를 돌면 그 자리에서 틀로 바뀐다 |
 | 나머지 | A 의 `init` 과 같다 |
 
 다시 돌리면(설정이 이미 있으면) 판 올리기로 본다. 문서 틀 · tasks · 규칙 · 설정은 다시 깔지 않는다. 하네스 사본(`.cld/harness`)은 판이 이 도구보다 낮을 때만 올린다. 있는 스킬 · 에이전트 사본은 덮지 않고, 원본과 다른 사본 수만 알린다. 하네스 사본을 깔거나 올릴 때 이 판이 설정을 읽지 못하면 아무것도 바꾸지 않고 exit 2 다(아래 «판 올리기»). `--force` 는 설정을 틀로 덮으므로 이 검사를 하지 않는다.
@@ -145,8 +146,8 @@ python "<새 closed-loop-dev>/harness/cld.py" --root <저장소> doctor         
 python "<새 closed-loop-dev>/harness/cld.py" init --target <저장소> --upgrade-harness --upgrade-copies [--force-rules]
 ```
 
-- `doctor` 는 하네스 판 · 복사본(스킬 · 에이전트) · 규칙 · Cursor 변환 · 훅 matcher · `code_paths` · 문서 셋 · Python 을 표로 낸다. 줄 끝 차이는 무시한다. Cursor 행은 `--cursor` 로 깐 `.cursor/rules/cld-*.mdc` 를 지금 원본 · 설정 값으로 변환한 것과 대 본다(0.4.1). `code_paths` 행은 항목마다 HEAD 의 추적 파일에 맞는지 보고, 맞지 않는 항목을 ⚠ 로 알린다(0.4.1). glob 항목(`*` · `?` · `[` 가 든 것)은 보지 않는다. `git ls-tree` 는 glob 을 글자로 맞추기 때문이다. 훅 matcher 는 `hooks/hooks.json` 의 낱말 모두(PreToolUse 의 `Bash` · `PowerShell` · `EnterWorktree` · `Agent`, SessionStart 의 `startup` · `resume` · `clear` · `compact` · `fork`)에 맞아야 ✓ 다. Claude Code 는 matcher 정규식을 JavaScript RegExp 로 본다. 그래서 Python re 와 뜻이 갈리는 알려진 구문(`(?i)` · `(?P<…>` · `\A` · `\U` · `\a` · `[]` · `[^]` · 소유 수량자 · 역참조 `\1` · BMP 밖 글자 · 수량자 붙은 전후방 탐색 등)을 쓴 matcher, Python 이 읽지 못하는 matcher(큰 반복 수 · 깊은 괄호), 문자열이 아닌 matcher(목록)는 ✗ 로 알린다(0.4.1 · 0.4.0 까지는 `Bash` · `startup` 이 빠져도 ✓ 였고, 큰 반복 수 · 깊은 괄호에서 `doctor` 가 트레이스백으로 끝났다). Claude Code 가 설정 파일을 통째로 버리는 꼴(사건 값이 목록이 아님 · 객체가 아닌 항목 · `"matcher": null`)도 «(손으로)» ✗ 다. 알려지지 않은 차이까지 JavaScript 와 같게 본다고 보장하지는 않는다. 행의 문제마다 `--upgrade-copies` 가 고치지 않는 것에는 «(손으로)» 를 붙인다.
-- `--upgrade-copies` 는 원본과 다른 스킬 · 에이전트 사본만 바꾸고 `<파일>.cldbak` 을 남긴다(다른 내용의 백업이 이미 있으면 `.cldbak.2` …). Cursor 변환이 깔린 저장소면 스킬 `.mdc` 도 같이 바꾸고 빠진 것을 더한다. 규칙 `.mdc` 는 `--force-rules` 를 줄 때만 바꾼다(0.4.1). 사본이 깔린 저장소면 빠진 사본 파일과 빠진 사건의 cld 훅도 더한다. 옛 판이 깐 훅 matcher(0.4.0 까지의 `Bash` · `Bash|PowerShell`)와 옛 꼴 명령(맨 `$CLAUDE_PROJECT_DIR` · 꼬리 `; exit $LASTEXITCODE` 없는 PreToolUse)은 고치고, 사용자가 바꾼 matcher 는 두므로 손으로 고친다. 0.4.1 의 PreToolUse matcher 는 `Bash|PowerShell|EnterWorktree|Agent` 다. 규칙은 손으로 고친 흔적이 흔하므로 `--force-rules` 를 줄 때만 바꾼다.
+- `doctor` 는 하네스 판 · 복사본(스킬 · 에이전트) · 규칙 · Cursor 변환 · Codex 안내 파일 · 훅 matcher · `code_paths` · 문서 셋 · Python 을 표로 낸다. 줄 끝 차이는 무시한다. Cursor 행은 `--cursor` 로 깐 `.cursor/rules/cld-*.mdc` 를 지금 원본 · 설정 값으로 변환한 것과 대 본다(0.4.1). `code_paths` 행은 항목마다 HEAD 의 추적 파일에 맞는지 보고, 맞지 않는 항목을 ⚠ 로 알린다(0.4.1). glob 항목(`*` · `?` · `[` 가 든 것)은 보지 않는다. `git ls-tree` 는 glob 을 글자로 맞추기 때문이다. 훅 matcher 는 `hooks/hooks.json` 의 낱말 모두(PreToolUse 의 `Bash` · `PowerShell` · `EnterWorktree` · `Agent`, SessionStart 의 `startup` · `resume` · `clear` · `compact` · `fork`)에 맞아야 ✓ 다. Claude Code 는 matcher 정규식을 JavaScript RegExp 로 본다. 그래서 Python re 와 뜻이 갈리는 알려진 구문(`(?i)` · `(?P<…>` · `\A` · `\U` · `\a` · `[]` · `[^]` · 소유 수량자 · 역참조 `\1` · BMP 밖 글자 · 수량자 붙은 전후방 탐색 등)을 쓴 matcher, Python 이 읽지 못하는 matcher(큰 반복 수 · 깊은 괄호), 문자열이 아닌 matcher(목록)는 ✗ 로 알린다(0.4.1 · 0.4.0 까지는 `Bash` · `startup` 이 빠져도 ✓ 였고, 큰 반복 수 · 깊은 괄호에서 `doctor` 가 트레이스백으로 끝났다). Claude Code 가 설정 파일을 통째로 버리는 꼴(사건 값이 목록이 아님 · 객체가 아닌 항목 · `"matcher": null`)도 «(손으로)» ✗ 다. 알려지지 않은 차이까지 JavaScript 와 같게 본다고 보장하지는 않는다. 행의 문제마다 `--upgrade-copies` 가 고치지 않는 것에는 «(손으로)» 를 붙인다.
+- `--upgrade-copies` 는 원본과 다른 스킬 · 에이전트 사본만 바꾸고 `<파일>.cldbak` 을 남긴다(다른 내용의 백업이 이미 있으면 `.cldbak.2` …). Cursor 변환이 깔린 저장소면 스킬 `.mdc` 도 같이 바꾸고 빠진 것을 더한다. 규칙 `.mdc` 는 `--force-rules` 를 줄 때만 바꾼다(0.4.1). Codex 안내 파일이 깔린 저장소면 안내 파일과 `AGENTS.md` 의 표식 사이도 맞춘다. 사본이 깔린 저장소면 빠진 사본 파일과 빠진 사건의 cld 훅도 더한다. 옛 판이 깐 훅 matcher(0.4.0 까지의 `Bash` · `Bash|PowerShell`)와 옛 꼴 명령(맨 `$CLAUDE_PROJECT_DIR` · 꼬리 `; exit $LASTEXITCODE` 없는 PreToolUse)은 고치고, 사용자가 바꾼 matcher 는 두므로 손으로 고친다. 0.4.1 의 PreToolUse matcher 는 `Bash|PowerShell|EnterWorktree|Agent` 다. 규칙은 손으로 고친 흔적이 흔하므로 `--force-rules` 를 줄 때만 바꾼다.
 - 둘 다 도구(플러그인 · 클론)의 `harness/cld.py` 로 돈다. 대상 저장소의 `.cld/harness` 사본에는 원본(skills · agents · rules)이 없다. 대상 사본이 도구보다 새 판이면 `init --upgrade-*` 는 거부한다(낡은 도구로 내리지 않는다).
 - 갱신 전에 새 도구로 `doctor` 나 `status` 를 돌아 설정을 읽는지 본다. 새 판은 옛 판이 받던 설정 꼴을 설정 오류로 볼 수 있다(0.3.1 의 문자열이 아닌 `expect`(목록 · 수 등)와 틀린 정규식 `expect`). 그런 설정으로 올리면 가드가 기본 규칙으로 돌아 `extra_deny` 가 꺼진다. 세션 시작 훅은 이것을 모델 문맥과 사용자 화면에 알린다(0.4.1 · 0.4.0 까지는 모델 문맥뿐이었다). 알림은 올린 뒤에야 오므로 새 판이 설정을 못 읽으면 `init --upgrade-harness` · `--upgrade-copies` · 하네스를 올리는 `install.py` 재실행은 갱신을 거부한다(exit 2 · 사본 그대로). 플러그인 갱신은 하네스가 막지 못한다. 플러그인 사용자는 플러그인을 올리기 전에 새 판 클론의 `harness/cld.py` 로 이 확인을 한다.
 - 갱신 도구는 훅과 같은 python 으로 돈다. 판이 다른 Python 은 같은 `expect` 정규식을 다르게 읽을 수 있다.
@@ -260,8 +261,8 @@ Python 3.11+ 표준 라이브러리만 쓴다. 대상 저장소에서 `python .c
 | `handover new --phase <id> --title <t>` · `handover check [--phase id]` | 맨 위에 네 칸 틀 · 네 칸 유무 · 순서 · 빈 칸 · 자리표시 · 판정 줄(`require_verdict`) · 필수 줄(`required_lines`) · 줄 수 · 글자 수 · 머리 길이 · 못 읽는 머리. 커밋 단계는 `--phase "P4 C2"` |
 | `check [--phase id] [--gates d]` | 끝내기 점검(읽기만) — 아래 «끝내기 · 출하 점검». ✗ 가 있으면 exit 1 |
 | `ship check <판> [--gates d [--base-gates d]]` | 출하 점검(읽기만) — 아래 «끝내기 · 출하 점검». 태그는 달지 않고 명령만 보인다 |
-| `doctor` | 설치 진단(읽기만) — 하네스 판 · 복사본 · 규칙 · Cursor 변환 · 훅 matcher · `code_paths` · 문서 셋 · Python. 설정을 읽으면 경고가 있어도 exit 0. 도구의 `cld.py` 로 돈다 |
-| `init --target <저장소> --upgrade-harness` · `--upgrade-copies [--force-rules]` | 하네스 사본 · 스킬 · 에이전트 사본 · Cursor 스킬 `.mdc` · 훅 matcher(· 규칙 · Cursor 규칙 `.mdc`)를 새 판으로(`.cldbak` 백업). 복사 설치면 빠진 사건의 cld 훅도 더하고(0.2.x 사본의 PreCompact) 옛 꼴 명령을 고친다(맨 꼴을 중괄호 꼴로 · PreToolUse 에 꼬리). 도구의 `cld.py` 로 돈다. 대상 사본이 도구보다 새 판이거나 도구가 설정을 읽지 못하면 거부한다 |
+| `doctor` | 설치 진단(읽기만) — 하네스 판 · 복사본 · 규칙 · Cursor 변환 · Codex 안내 파일 · 훅 matcher · `code_paths` · 문서 셋 · Python. 설정을 읽으면 경고가 있어도 exit 0. 도구의 `cld.py` 로 돈다 |
+| `init --target <저장소> --upgrade-harness` · `--upgrade-copies [--force-rules]` | 하네스 사본 · 스킬 · 에이전트 사본 · Cursor 스킬 `.mdc` · Codex 안내 파일 · 훅 matcher(· 규칙 · Cursor 규칙 `.mdc`)를 새 판으로(`.cldbak` 백업). 복사 설치면 빠진 사건의 cld 훅도 더하고(0.2.x 사본의 PreCompact) 옛 꼴 명령을 고친다(맨 꼴을 중괄호 꼴로 · PreToolUse 에 꼬리). 도구의 `cld.py` 로 돈다. 대상 사본이 도구보다 새 판이거나 도구가 설정을 읽지 못하면 거부한다 |
 | `gates list` · `gates plan [--only a,b \| --changed <base>]` · `gates run [--out d] [--only a,b \| --changed <base>] [--tree <rev> [--eol repo\|checkout] [--overlay]]` | `plan` 은 돌지 않고 고른 것 · 뺀 것 · 이유를 표로 낸다(`run` 과 같은 선택). `run` 은 `[[gates]]` 를 group 순서로(같은 group 은 동시) · 로그 · `summary.txt` · `summary.json`(증거) · 하나라도 실패면 exit 1. 아래 «게이트» |
 | `patch <spec.json> [--check]` | 정확한 자리 치환 — 자리는 정확히 N번 · 줄 끝(CRLF · LF) 보존 · 전부 또는 전무 |
 | `tree <rev> --out d [--subst T:]` | 커밋을 깨끗한 트리로(`git archive` · 추적 파일만) · Windows 긴 경로면 짧은 드라이브 |
@@ -488,6 +489,6 @@ claude plugin validate .                     # 마켓플레이스 매니페스�
 claude plugin validate .claude-plugin/plugin.json
 ```
 
-구조: `.claude-plugin/`(매니페스트) · `skills/` · `agents/` · `hooks/` · `rules/`(init 이 복사) · `templates/`(init 이 복사) · `harness/`(`cld.py` + `cldlib/`) · `scripts/install.py` · `tests/`.
+구조: `.claude-plugin/`(매니페스트) · `skills/` · `agents/` · `hooks/` · `rules/`(init 이 복사) · `templates/`(init 이 복사 · `AGENTS-cld.md` 는 `install.py --codex`) · `harness/`(`cld.py` + `cldlib/`) · `scripts/install.py` · `tests/`.
 
 판은 다섯 곳에 적는다: `VERSION` · `CHANGELOG.md` 의 첫 판 절 · `.claude-plugin/plugin.json` · `.claude-plugin/marketplace.json` 의 `version` · `harness/cldlib/__init__.py` 의 `__version__`. 판을 끊을 때 다섯 곳을 함께 올린다(시험 `test_version_five_places_agree` 가 대 본다). `[Unreleased]` 의 글은 `## [<판>] - <날짜>` 절로 옮기고 빈 `## [Unreleased]` 를 위에 남긴다. 출하 직전 검증은 마켓플레이스 설치본을 본다(스킬 `cld-verify` «배포 경로 설치본»). 판마다 `git archive <head>` 로 푼 트리와 `--plugin-dir` 로 준 트리를 `diff -r --strip-trailing-cr -x __pycache__ -x .git -x .cld -x .claude` 로 대 본다. `.cld/` · `.claude/` 는 이 저장소의 자기 적용 폴더이고 `.gitignore` 에 있다. `git diff --stat v<직전 판>..<head> -- hooks/hooks.json` 이 비지 않은 판에서만 실제로 설치한다. 임시 프로젝트에서 `claude plugin marketplace add <깨끗한 트리>` 와 `claude plugin install closed-loop-dev@<마켓플레이스 이름> --scope local` 을 돈다(사용자 허락). 태그는 출하 직전 독립 검증을 통과한 뒤 사용자가 단다.
