@@ -56,7 +56,7 @@ Phase 를 나누는 원칙:
 
 ### 2.1 공통 게이트
 
-디벨롭 세션은 커밋마다 변경이 닿는 게이트를 돈다(`gates run --changed HEAD` · 돌기 전 선택은 `gates plan --changed HEAD`). 전부 돌기는 프롬프트가 이유와 함께 요구할 때와 검증 세션이다. 정의는 `.cld/config.toml` 의 `[[gates]]` 다. `watches` 가 없는 게이트는 늘 돈다.
+디벨롭 세션은 커밋마다 변경이 닿는 게이트를 돈다(`gates run --changed HEAD` · 돌기 전 선택은 `gates plan --changed HEAD`). 전부 돌기는 프롬프트가 이유와 함께 요구할 때, 고른 게이트가 0 인데 문서만 바꾼 것이 아닐 때, 머지 충돌을 풀었을 때와 검증 세션이다. 정의는 `.cld/config.toml` 의 `[[gates]]` 다. `watches` 가 없는 게이트는 늘 돈다.
 
 | 게이트 | 무엇을 보나 | 무엇을 못 보나 |
 |---|---|---|

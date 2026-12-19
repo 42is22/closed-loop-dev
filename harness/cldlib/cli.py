@@ -17,7 +17,7 @@ from . import gates as gatesmod
 from . import githook
 from . import handover as homod
 from . import hooks as hookmod
-from . import initcmd, mdtext, patch, prompt, status, tree, verify
+from . import initcmd, mdtext, mergecheck, patch, prompt, status, tree, verify
 from . import worktree as wtmod
 
 
@@ -283,7 +283,7 @@ def cmd_gates(a) -> int:
         print(f"⚠ --tree {a.tree}({full[:12]})는 저장소 HEAD({str(state.head)[:12]})가 아니다 — needs_git 게이트 {', '.join(ng)} 가 "
               f"읽는 HEAD 는 저장소 HEAD 다. 시험 rev 는 환경 변수 CLD_TREE_REV 로 읽는다")
     res = gatesmod.run(run_cfg, out, sel=sel, git_env=git_env, tree_rev=full, eol=a.eol, overlay=a.overlay, state=state,
-                       source_root=cfg.root, changed_base=base_commit)
+                       source_root=cfg.root, changed_base=base_commit, changed_files=changed)
     for r in res:
         print(f"  [{'PASS' if r.ok else 'FAIL'}] {r.name} exit={r.exit} {r.seconds:.0f}s :: {r.note}")
     for g, why in sel.skipped:
@@ -411,8 +411,18 @@ def _verify_record(a, cfg: cfgmod.Config) -> int:
 
 def cmd_check(a) -> int:
     cfg, ds = _view(a)
-    sid, items = checks.check(cfg, a.phase, a.gates)
-    print(checks.render(f"check — 문서 셋 {ds.name} · 항목 {sid}", items))
+    base = None if a.base is None else checks.find_base(cfg, a.base)      # 빈 글도 rev 로 본다(틀린 값이 «없음» 이 되지 않게)
+    sid, items = checks.check(cfg, a.phase, a.gates, base)
+    head = [f"check — 문서 셋 {ds.name} · 항목 {sid}"] + ([] if base is None else checks.base_lines(cfg, base))
+    print(checks.render("\n".join(head), items))
+    return checks.exit_code(items)
+
+
+def cmd_merge(a) -> int:
+    cfg = _load(a.root)
+    sides = mergecheck.find(cfg.root, a.rev)
+    items = mergecheck.check(cfg, sides)
+    print(checks.render(mergecheck.render_head(sides), items))
     return checks.exit_code(items)
 
 
@@ -557,7 +567,14 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("check", help="끝내기 점검(do-confirm · 읽기만) — 인수인계 · 판정 줄 · 계획 행 · CHANGELOG · 게이트 증거 · 판정 기준 · 크기")
     s.add_argument("--phase", default=None, help="인수인계 항목 id(없으면 맨 위)")
     s.add_argument("--gates", default=None, metavar="DIR", help="마지막 gates run --out 폴더(summary.json)")
+    s.add_argument("--base", default=None, metavar="REV",
+                   help="HEAD 대신 대 볼 커밋 — 이미 커밋한 일을 점검할 때 이 세션이 시작한 커밋을 준다. HEAD 의 조상이 아니면 갈라진 기점과 대 본다")
     s.set_defaults(fn=cmd_check)
+
+    s = sub.add_parser("merge", help="머지 점검(읽기만) — 두 쪽과 결과를 대 보고 빠진 글 · 겹친 글 · 남은 충돌 표시를 찾는다")
+    s.add_argument("action", choices=["check"])
+    s.add_argument("rev", nargs="?", default=None, help="머지 커밋(없으면 풀고 있는 머지, 그것도 없으면 HEAD)")
+    s.set_defaults(fn=cmd_merge)
 
     s = sub.add_parser("ship", help="출하 점검(do-confirm · 읽기만)")
     s.add_argument("action", choices=["check"])

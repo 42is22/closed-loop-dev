@@ -11,6 +11,7 @@ cld 는 이 저장소가 쓰는 폐루프 개발 도구 closed-loop-dev 의 줄�
 | 돌아온 결과와 사용자 결정을 문서에 반영하기 | `cld-close` |
 | GitHub 이슈를 읽고 거르기 | `cld-issue` |
 | 세션 프롬프트로 시작한 디벨롭(구현) 세션 | `cld-implement` |
+| 머지 충돌 풀기 · 머지 결과 점검 | `cld-merge` |
 | 분석 프롬프트(`A<번호>` 절)로 시작한 세션 | `cld-analyze` |
 | 독립 검증 · 출하 전 검증 | `cld-verify` |
 | 인수인계 쓰기 · 검사 | `cld-handover` |

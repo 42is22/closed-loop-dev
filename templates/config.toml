@@ -50,7 +50,7 @@ extra_deny = []                # 더 막을 명령의 정규식(예: '\bpip\s+in
 [hooks]
 session_start = true           # 세션 시작 때 폐루프 상태를 문맥으로 넣는다
 stop_reminder = true           # 코드가 바뀌었는데 인수인계가 그대로면 멈출 때 알린다(막지 않는다)
-code_paths = ["src"]           # «코드» 로 볼 경로(문자열 목록 — "src" 하나여도 목록으로). status · ship check 의 미검증 코드 커밋도 이 경로다
+code_paths = ["src"]           # «코드» 로 볼 경로(문자열 목록 — "src" 하나여도 목록으로). status · ship check 의 미검증 코드 커밋도 이 경로다 · 고른 게이트가 0 개일 때 문서만 바꿨는지도 이 값으로 가른다(check 5) — 시험 · 스크립트 · 빌드 입력도 넣는다
 
 [verify]
 heavy_processes = []           # 검증 에이전트가 띄우면 안 되는 것(빌드 · 서버 · 긴 게이트) — 에이전트 규칙 문장에 들어간다

@@ -21,6 +21,7 @@
     evidence — 게이트 증거(summary.json) 읽기 · 판정
     ledger   — 검증 장부 읽기 · 줄 붙이기
     checks   — 끝내기 · 출하 점검(check · ship check · 읽기만)
+    mergecheck — 머지 점검(merge check · 읽기만) — 두 쪽과 결과를 대 본다
 """
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"

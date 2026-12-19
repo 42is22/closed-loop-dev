@@ -7,7 +7,7 @@
 ``gates plan`` 은 돌지 않고 같은 ``select`` 로 고른 것 · 뺀 것 · 이유를 표로 낸다(S8 · T-43). ``--changed`` 에서 ``watches`` 를 단
 게이트가 0 개면 선택에 ⚠ 를 싣는다(``Selection.warnings`` — plan · run 이 같은 글을 낸다).
 출력: ``<out>/<name>.log`` (stdout+stderr) · ``<out>/summary.txt`` (한 줄씩 — 이름 · 판정 · exit · 초 · 마지막 판정 줄) ·
-``<out>/summary.json`` (증거 — 하네스 판 · HEAD · 작업 트리 지문 · git 공통 폴더와 저장소 안 자리 · 고른 방법 · ``--changed`` 기점 커밋 · 게이트별 결과와 소요).
+``<out>/summary.json`` (증거 — 하네스 판 · HEAD · 작업 트리 지문 · git 공통 폴더와 저장소 안 자리 · 고른 방법 · ``--changed`` 기점 커밋과 바뀐 파일 · 게이트별 결과와 소요).
 게이트 명령은 인자 목록으로 부른다(셸을 거치지 않는다).
 """
 from __future__ import annotations
@@ -216,7 +216,7 @@ def _write_json(path: str, obj: dict) -> None:
 def run(cfg: Config, out_dir: str, only: Optional[list[str]] = None, *, sel: Optional[Selection] = None,
         git_env: tuple[tuple[str, str], ...] = (), tree_rev: Optional[str] = None, eol: Optional[str] = None,
         overlay: bool = False, state: Optional[treemod.RepoState] = None, source_root: Optional[str] = None,
-        changed_base: Optional[str] = None) -> list[GateResult]:
+        changed_base: Optional[str] = None, changed_files: Optional[list[str]] = None) -> list[GateResult]:
     """게이트를 돌려 결과 목록을 돌려준다.
 
     Args:
@@ -231,6 +231,8 @@ def run(cfg: Config, out_dir: str, only: Optional[list[str]] = None, *, sel: Opt
         source_root: 게이트를 부른 설정 루트(summary.json ``source_root`` — ``--tree`` 면 ``root`` 는 풀린 트리다). 없으면 ``cfg.root``.
         changed_base: ``--changed`` 의 기점을 실행 때 푼 커밋 해시(summary.json ``changed_base`` · ``ship check`` 5 가 장부 head 와
             대 본다 · S8). ``--changed`` 가 아니거나 커밋으로 풀지 못했으면 None.
+        changed_files: ``--changed`` 의 바뀐 파일(summary.json ``changed_files`` · ``check`` 5 가 문서만 바꾼 실행을 가린다 · T-58).
+            ``--changed`` 가 아니면 None.
     """
     sel = sel or select(cfg, only)
     require_gates(cfg, sel)
@@ -259,6 +261,7 @@ def run(cfg: Config, out_dir: str, only: Optional[list[str]] = None, *, sel: Opt
         "finished": None,          # 끝나기 전에 멈추면 null 로 남는다(앞 실행의 summary.json 을 먼저 덮는다)
         "selected_by": sel.by,
         "changed_base": changed_base,
+        "changed_files": changed_files,
         "gates_digest": definition_digest(cfg.gates),   # T-25 ③ — 이 실행을 부른 설정의 게이트 정의 전부
         "gates": [],
         "skipped": [{"name": g.name, "reason": why} for g, why in sel.skipped],

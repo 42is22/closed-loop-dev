@@ -358,7 +358,7 @@ def _body(cfg: Config, st: Status, short: bool) -> list[str]:
     return out
 
 
-HARNESS_LINE = "  하네스: python .cld/harness/cld.py [--set <셋>] <status|prompt|handover|check|ship|gates|patch|tree|verify|doctor>"
+HARNESS_LINE = "  하네스: python .cld/harness/cld.py [--set <셋>] <status|prompt|handover|check|merge|ship|gates|patch|tree|verify|doctor>"
 
 
 def _issues_line(cfg: Config) -> list[str]:

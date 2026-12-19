@@ -8,7 +8,8 @@
     2 «다음 사람에게» 에 판정 줄이 있다
     3 마스터 플랜의 그 Phase 행 상태 칸이 HEAD 판과 다르다  4 CHANGELOG 에 이번 변경이 더한 글이 있다(``[Unreleased]`` ·
       판을 끊었으면 새 판 절도 — 옮긴 글은 세지 않는다 · T-17)
-    5 게이트 증거가 지금의 작업 트리의 것이고 전부 PASS 다(``evidence.worktree_problem``)
+    5 게이트 증거가 지금의 작업 트리의 것이고 전부 PASS 다(``evidence.worktree_problem``). 고른 게이트가 0 개여도 바뀐 파일이 모두
+      ``code_paths`` 밖이면 ✓ 다(``_docs_only`` · 사용자 결정 2026-12-20 · T-58)
     6 판정 기준(시험 · 게이트 정의 · 완료 기준)을 건드렸으면 ⚠  7 인수인계 항목 · 이번 변경이 CHANGELOG 에 더한 글(4 와 같은 수)이 크면 ⚠
 ``ship check``(출하 직전):
     1 판 파일  2 CHANGELOG 의 ``## [<version>]``  3 작업 트리가 깨끗하다  4 장부 마지막 검증 뒤 미검증 코드 커밋이 없다
@@ -17,6 +18,9 @@
 
 «HEAD 판» 은 그 문서가 든 git 저장소의 HEAD 다. 저장소 밖 문서(다른 git 저장소)는 그 저장소의 HEAD 와 대 본다.
 git 밖 문서이거나 HEAD 에 없는 문서는 대 보지 못했다고 ℹ 로 적는다(✓ 를 내지 않는다).
+
+``check --base <rev>`` 는 이미 커밋한 일을 점검한다(A-03). 1 · 3 · 4 · 6 · 7 이 HEAD 대신 그 커밋의 판과 대 본다(``Base``).
+주지 않으면 HEAD 와 대 본다.
 """
 from __future__ import annotations
 
@@ -90,6 +94,90 @@ def _at_head(path: str) -> tuple[Optional[str], str]:
         return raw.decode("utf-8").replace("\r\n", "\n").lstrip("﻿"), ""   # 지금 판(_text)처럼 BOM 을 뗀다
     except UnicodeDecodeError:
         return None, f"HEAD 판과 대 보지 못했다(HEAD 판 {os.path.basename(path)} 가 UTF-8 이 아니다)"
+
+
+@dataclass(frozen=True)
+class Base:
+    """``check --base <rev>`` 가 대 보는 판.
+
+    ``ref`` 는 ``<rev>`` 와 HEAD 의 공통 조상이다. ``<rev>`` 가 HEAD 의 조상이면 그 커밋이다. main 처럼 앞서 나간 커밋을 그대로 쓰면
+    그쪽이 고친 글이 «이번 변경» 으로 보여, 문서를 하나도 안 고친 세션이 통과한다. 충돌을 푸는 중이면 들어온 쪽(MERGE_HEAD)도 함께 본다.
+    """
+
+    rev: str                     # 사용자가 준 글자
+    commit: str                  # 그 커밋
+    ref: str                     # 대 보는 커밋
+    refs: int                    # 공통 조상의 수(둘 이상이면 첫째를 쓴다)
+    commits: int                 # ref 뒤 HEAD 까지의 커밋 수
+    merges: int                  # 그 가운데 ref 에 없던 글을 들여온 머지 커밋 수
+    pending: bool                # 풀고 있는 머지가 ref 에 없던 글을 들여온다
+    aside: bool                  # ref 가 HEAD 의 첫 부모 이력에 없다(머지로 들어온 쪽이다). 이때는 첫 부모 쪽의 글이 이번 변경이 된다
+    root: str                    # 설정 루트 — 같은 작업 트리의 문서만 ref 와 대 본다
+
+    def covers(self, path: str) -> bool:
+        """이 문서를 ``ref`` 와 대 보는가. 다른 저장소나 다른 워크트리의 문서면 거짓이다(그쪽 HEAD 와 대 본다)."""
+        return tree.same_worktree(os.path.dirname(os.path.abspath(path)), self.root)
+
+
+def find_base(cfg: Config, rev: str) -> Base:
+    """``--base`` 를 커밋으로 푼다. 커밋이 아니거나 HEAD 와 이력이 이어지지 않으면 TreeError(틀린 값이 «대 보지 못함» 이 되지 않게 먼저 멈춘다)."""
+    commit = tree.resolve(cfg.root, rev)
+    refs = tree.merge_bases(cfg.root, commit, "HEAD", *tree.merge_heads(cfg.root))
+    if not refs:
+        raise tree.TreeError(f"--base {rev}({commit[:12]})와 HEAD 의 공통 조상이 없다 — 대 볼 판을 정할 수 없다(얕은 클론이면 이력을 더 받는다)")
+    ref = refs[0]
+    after = tree.parents_after(cfg.root, ref)
+    merges = sum(any(p in after for p in ps[1:]) for ps in after.values())   # ref 에 이미 든 쪽을 들인 머지는 세지 않는다(들어온 쪽이 기준일 때)
+    at: Optional[str] = tree.resolve(cfg.root, "HEAD")
+    while at in after:
+        at = next(iter(after[at]), None)
+    pending = any(not tree.is_ancestor(cfg.root, h, ref) for h in tree.merge_heads(cfg.root))
+    return Base(rev, commit, ref, len(refs), len(after), merges, pending, at != ref, cfg.root)
+
+
+def base_lines(cfg: Config, base: Base) -> list[str]:
+    """출력 머리에 붙는 줄 — 무엇과 대 보는지 밝힌다."""
+    same = base.commit == base.ref
+    what = f"{base.rev} = {base.ref[:12]}" if same else (
+        f"{base.rev}({base.commit[:12]})는 HEAD 의 조상이 아니다. 갈라진 기점 {base.ref[:12]} 와 대 본다")
+    out = [f"  기준: {what} · 그 뒤 커밋 {base.commits}개"]
+    if base.refs > 1:
+        out.append(f"  ⚠ 공통 조상이 {base.refs}개다 — 첫째만 쓴다")
+    if not base.commits:
+        out.append("  ℹ HEAD 에 이 기준 뒤의 커밋이 없다 — 아직 커밋하지 않은 변경만 본다")
+    if base.merges:
+        out.append(f"  ⚠ 그 사이에 머지 커밋이 {base.merges}개 있다 — 들어온 글도 이번 변경으로 센다. 항목마다 이 세션의 글인지 본다")
+    if base.aside:                                        # 부모의 순서만으로는 어느 쪽이 이 세션의 브랜치인지 알 수 없다(PR 머지로 빨리 감은 브랜치)
+        out.append("  ℹ 기준이 머지로 들어온 쪽이다 — 머지의 첫 부모 쪽 글을 모두 이번 변경으로 센다. 그쪽이 이 세션의 브랜치가 아니면 그 머지 커밋을 기준으로 준다")
+    if base.pending:
+        out.append("  ⚠ 풀고 있는 머지가 들여온 글도 이번 변경으로 센다 — 항목마다 이 세션의 글인지 본다")
+    away = [os.path.basename(p) for p in dict.fromkeys((cfg.handover, cfg.master_plan, cfg.changelog)) if p and not base.covers(cfg.path(p))]
+    if away:
+        out.append(f"  ℹ 이 작업 트리 밖의 문서는 그쪽 HEAD 와 대 본다: {' · '.join(away)}")
+    return out
+
+
+def _at(path: str, base: Optional[Base]) -> tuple[Optional[str], str, str]:
+    """(대 볼 판의 본문, 못 읽은 까닭, 그 판의 이름). 기준이 없으면 HEAD 판이다."""
+    if base is None:
+        return (*_at_head(path), "HEAD 판")
+    if not base.covers(path):
+        return (*_at_head(path), "그쪽 HEAD 판")
+    name, label = os.path.basename(path), f"기준({base.ref[:12]}) 판"
+    raw = tree.file_at_head(path, base.ref)
+    if raw is None:
+        why = "기준에 {} 가 없다 — 새 문서이거나 이름을 바꿨다" if tree.file_at_head(path) is not None else "기준과 HEAD 어디에도 {} 가 없다 — 추적 안 함"
+        return None, f"{label}과 대 보지 못했다({why.format(name)})", label
+    try:
+        return raw.decode("utf-8").replace("\r\n", "\n").lstrip("\ufeff"), "", label
+    except UnicodeDecodeError:
+        return None, f"{label}과 대 보지 못했다({name} 가 UTF-8 이 아니다)", label
+
+
+def _away_hint(path: str, base: Optional[Base]) -> str:
+    """기준을 줬는데 다른 저장소의 HEAD 와 같다고 나온 문서의 안내. 커밋한 문서는 그 저장소에서 기준을 알 수 없다."""
+    return "" if base is None or base.covers(path) else (
+        " · 이 작업 트리 밖의 문서라 그쪽 HEAD 와 대 봤다. 이미 커밋했으면 바뀐 것을 볼 수 없다(그 문서를 커밋하기 전에 돈다)")
 
 
 def _row(rows: list[PhaseRow], sid: str, hyphen: bool = True) -> Optional[PhaseRow]:
@@ -200,13 +288,13 @@ def _added_chars(old: list[str], new: list[str]) -> int:
     return sum(len(l) for tag, _i1, _i2, j1, j2 in sm.get_opcodes() if tag in ("insert", "replace") for l in new[j1:j2])
 
 
-def _gate_changes(cfg: Config) -> tuple[list[str], str]:
-    """(HEAD 대비 바뀐 게이트 «이름(칸 · 칸)» · «+이름» · «-이름», 대 보지 못한 까닭)."""
+def _gate_changes(cfg: Config, base: Optional[Base] = None) -> tuple[list[str], str]:
+    """(HEAD 나 ``base`` 대비 바뀐 게이트 «이름(칸 · 칸)» · «+이름» · «-이름», 대 보지 못한 까닭)."""
     path = os.path.join(cfg.root, CONFIG_REL)
     now_t, why = _text(path)
     if now_t is None:
         return [], f"설정을 읽지 못했다({why})"
-    head_t, hwhy = _at_head(path)
+    head_t, hwhy, _label = _at(path, base)
     if head_t is None:
         return [], hwhy
 
@@ -231,8 +319,8 @@ def _gate_changes(cfg: Config) -> tuple[list[str], str]:
     return ch, ""
 
 
-def check(cfg: Config, phase: Optional[str], gates_dir: Optional[str]) -> tuple[str, list[Item]]:
-    """끝내기 점검. ``cfg`` 는 고른 문서 셋을 가리키는 설정이다. (항목 id, 항목 목록)을 돌려준다."""
+def check(cfg: Config, phase: Optional[str], gates_dir: Optional[str], base: Optional[Base] = None) -> tuple[str, list[Item]]:
+    """끝내기 점검. ``cfg`` 는 고른 문서 셋을 가리키는 설정이다. ``base`` 를 주면 HEAD 대신 그 판과 대 본다. (항목 id, 항목 목록)을 돌려준다."""
     items: list[Item] = []
     ho_path = cfg.path(cfg.handover)
     ho, why = _text(ho_path)
@@ -249,12 +337,12 @@ def check(cfg: Config, phase: Optional[str], gates_dir: Optional[str]) -> tuple[
             if not res.ok:
                 items.append(Item(1, FAIL, "인수인계 항목", f"{sid} · " + " · ".join(res.problems[:3])))
             else:
-                same, hwhy = _entry_unchanged(ho_path, ho, sid)
+                same, hwhy = _entry_unchanged(ho_path, ho, sid, base)
                 if same:
                     unread = handover.unread_heads(ho)     # 새 항목 머리를 못 읽는 꼴로 썼으면 원인부터 보인다
-                    items.append(Item(1, FAIL, "인수인계 항목", f"{sid} · HEAD 판과 같다 — 이번 세션의 항목이 아니다. "
+                    items.append(Item(1, FAIL, "인수인계 항목", f"{sid} · {_at(ho_path, base)[2]}과 같다 — 이번 세션의 항목이 아니다. "
                                       "`handover new --phase <id> --title <제목>` 으로 이 단계의 항목을 넣거나, 같은 단계를 다시 했으면 그 항목을 고친다"
-                                      + (f" · {handover.unread_warning(unread)}" if unread else "")))
+                                      + (f" · {handover.unread_warning(unread)}" if unread else "") + _away_hint(ho_path, base)))
                 elif same is None:
                     items.append(Item(1, INFO, "인수인계 항목", f"{sid} · 네 칸 OK — {hwhy}"))
                 else:
@@ -267,22 +355,22 @@ def check(cfg: Config, phase: Optional[str], gates_dir: Optional[str]) -> tuple[
         items.append(Item(2, OK, "판정 줄", f"독립 검증: {res.verdict}"))
     else:
         items.append(Item(2, FAIL, "판정 줄", "«다음 사람에게» 칸에 «독립 검증: 지금 필요» 또는 «독립 검증: 출하 전으로 미룸» 이 없다"))
-    items.append(_plan_row(cfg, sid))
-    items.append(_changelog(cfg))
-    items.append(_gates(cfg, gates_dir))
-    items.append(_criteria_item(cfg))
-    items.append(_size(cfg, res))
+    items.append(_plan_row(cfg, sid, base))
+    items.append(_changelog(cfg, base))
+    items.append(_gates(cfg, gates_dir, base))
+    items.append(_criteria_item(cfg, base))
+    items.append(_size(cfg, res, base))
     return sid or "?", items
 
 
-def _entry_unchanged(path: str, now: str, sid: str) -> tuple[Optional[bool], str]:
-    """(지금 항목 ``sid`` 가 HEAD 판의 같은 id 항목과 같은가, 대 보지 못한 까닭) — T-23.
+def _entry_unchanged(path: str, now: str, sid: str, base: Optional[Base] = None) -> tuple[Optional[bool], str]:
+    """(지금 항목 ``sid`` 가 HEAD 판(``base`` 를 주면 그 판)의 같은 id 항목과 같은가, 대 보지 못한 까닭) — T-23.
 
     두 판의 구간에 같은 규칙(``_entry_body``)을 건다(T-39). 빈 줄 · 줄 끝 공백 · 구간 끝 구분선만 다르면 같다. HEAD 판에 그 id
     절이 없으면(새 항목) 같지 않다. HEAD 판에서 항목으로 읽지 못하면(표식이 없다 · 그 절이 표식 위에 있다) 표식과 상관없이 같은
     id 절 모두와 대 본다. HEAD 판과 대 보지 못하면(git 밖 문서 · HEAD 에 없는 문서) None 이다.
     """
-    head, why = _at_head(path)
+    head, why, _label = _at(path, base)
     if head is None:
         return None, why
     try:
@@ -308,7 +396,7 @@ def _entry_body(lines: list[str], sec: mdtext.Section) -> list[str]:
     return body
 
 
-def _plan_row(cfg: Config, sid: Optional[str]) -> Item:
+def _plan_row(cfg: Config, sid: Optional[str], base: Optional[Base] = None) -> Item:
     t = "계획 행"
     if not sid:
         return Item(3, FAIL, t, "Phase 를 모른다 — 인수인계 항목이 없으면 --phase 를 준다")
@@ -319,7 +407,7 @@ def _plan_row(cfg: Config, sid: Optional[str]) -> Item:
     row = _row(phase_rows(now, cfg.plan_state_column, cfg.plan_done_regex), sid)
     if row is None:
         return Item(3, FAIL, t, f"Phase 표(«Phase · {cfg.plan_state_column}» 열)에 {sid} 행이 없다")
-    head, hwhy = _at_head(path)
+    head, hwhy, label = _at(path, base)
     if head is None:
         return Item(3, INFO, t, f"{row.phase} 상태 «{row.state[:60]}» — {hwhy}")
     # HEAD 판에서는 지금 판이 찾은 행의 id 로 찾는다 — 하이픈 폴백은 지금 판이 그 폴백으로 찾았을 때만(새 정확한 행 ``P1-C2`` 를 HEAD 의 ``P1`` 과 대 보지 않는다)
@@ -328,17 +416,17 @@ def _plan_row(cfg: Config, sid: Optional[str]) -> Item:
     if old is None:
         return Item(3, OK, t, f"{row.phase} 새 행 · 상태 «{row.state[:60]}»")
     if old.state == row.state:
-        return Item(3, FAIL, t, f"{row.phase} 상태 칸이 HEAD 판과 같다: «{row.state[:60]}» — 이 Phase 행의 상태를 고친다")
+        return Item(3, FAIL, t, f"{row.phase} 상태 칸이 {label}과 같다: «{row.state[:60]}» — 이 Phase 행의 상태를 고친다{_away_hint(path, base)}")
     return Item(3, OK, t, f"{row.phase} «{old.state[:40]}» → «{row.state[:60]}»")
 
 
-def _changelog(cfg: Config) -> Item:
+def _changelog(cfg: Config, base: Optional[Base] = None) -> Item:
     t = "CHANGELOG"
     path = cfg.path(cfg.changelog)
     now, why = _text(path)
     if now is None:
         return Item(4, FAIL, t, f"CHANGELOG 를 읽지 못했다 — {why}")
-    head, hwhy = _at_head(path)
+    head, hwhy, label = _at(path, base)
     sec, new_rel, old, added = _changelog_change(now, head)
     if sec is None and not new_rel:
         return Item(4, FAIL, t, "## [Unreleased] 절이 없다 — 이 변경을 그 절에 적는다")
@@ -349,45 +437,100 @@ def _changelog(cfg: Config) -> Item:
         if new_rel and not any(_solid(_release_section(now, n) or []) for n in new_rel):
             what = f"{where} 이 비었다"
         elif new_rel:
-            what = f"{where} 에 HEAD 판에 없던 글이 없다(판 절로 옮기기만 했거나 이름만 바꿨다)"
+            what = f"{where} 에 {label}에 없던 글이 없다(판 절로 옮기기만 했거나 이름만 바꿨다)"
         else:
-            what = "[Unreleased] 가 " + ("HEAD 판과 같다" if old == _solid(sec or []) else "HEAD 판에 없던 글이 없다(지우기만 했다)")
-        return Item(4, FAIL, t, f"{what} — 이 변경(무엇 · 왜 · 운용 영향 · 롤백 · 게이트)을 적는다")
-    moved = " · HEAD 판에서 옮긴 글은 세지 않았다" if new_rel else ""
+            what = "[Unreleased] 가 " + (f"{label}과 같다" if old == _solid(sec or []) else f"{label}에 없던 글이 없다(지우기만 했다)")
+        return Item(4, FAIL, t, f"{what} — 이 변경(무엇 · 왜 · 운용 영향 · 롤백 · 게이트)을 적는다{_away_hint(path, base)}")
+    moved = f" · {label}에서 옮긴 글은 세지 않았다" if new_rel else ""
     return Item(4, OK, t, f"{where} 에 더한 글 {added}자{moved}")
 
 
-def _gates(cfg: Config, gates_dir: Optional[str]) -> Item:
+def _loose(spec: tuple[str, ...]) -> tuple[str, ...]:
+    """pathspec 을 넓게 읽은 것 — 대소문자를 가리지 않고 ``**/`` 가 빈 폴더에도 맞는다. 매직(``:``)이 붙은 항목은 그대로 둔다."""
+    wide = lambda p: (p,) if p.startswith(":") else (p, ":(icase)" + p.replace(os.sep, "/"), ":(glob,icase)" + p.replace(os.sep, "/"))
+    return tuple(x for p in spec for x in wide(p))
+
+
+def _docs_only(cfg: Config, s: evidence.Summary, base: str, given: bool) -> tuple[Optional[str], str]:
+    """(고른 게이트 0 개인 ``--changed`` 실행을 끝내기 증거로 받지 못하는 까닭, 받을 때 보일 글) — T-58.
+
+    바뀐 파일이 모두 ``code_paths`` 밖이어야 한다(사용자 결정 2026-12-20). 근거는 그 실행의 summary 다. 부르는 쪽이 HEAD 와 작업 트리
+    지문이 지금과 같음을 먼저 본다. 그래서 코드가 섞였는지는 지금의 작업 트리에서 git 으로 세도 그 실행과 같은 답이다.
+    설정 파일이 바뀌었으면 받지 않는다. 무엇이 코드이고 게이트인지를 정하는 파일이라 이 판정의 근거가 함께 바뀐다.
+
+    ``given`` 은 ``base`` 를 ``--base`` 로 받았는가다. 아니면 HEAD 뒤만 본 것이므로 그 사실을 글에 적는다.
+    """
+    why = evidence.base_problem(s, base)
+    if why:
+        return why, ""
+    if s.changed_files is None:
+        return "바뀐 파일 목록(changed_files)이 없는 증거다 — 이 하네스로 다시 돈다", ""
+    if not s.changed_files:
+        return f"기점 {base[:12]} 대비 바뀐 파일이 없다", ""
+    if not cfg.code_paths:
+        return "[hooks] code_paths 가 비어 문서만 바꿨는지 가릴 수 없다", ""
+    if CONFIG_REL.replace(os.sep, "/") in s.changed_files:
+        return f"{CONFIG_REL} 이 바뀌었다(코드 · 게이트를 정하는 파일이다)", ""
+    spec = ledger.code_pathspec(cfg)
+    try:
+        code, near = tree.changed_in(cfg.root, base, spec), tree.changed_in(cfg.root, base, _loose(spec))
+        missing = [p for p in cfg.code_paths if not tree.tracked_match(cfg.root, p)]
+        untracked = tree.file_at_head(os.path.join(cfg.root, CONFIG_REL), base) is None
+    except tree.TreeError as e:
+        return f"[hooks] code_paths 로 문서만 바꿨는지 가릴 수 없다({e})", ""
+    if code:
+        return f"바뀐 파일에 코드가 섞였다({len(code)}개: {' · '.join(code[:3])})", ""
+    if near:
+        return f"code_paths 와 대소문자나 `**` 만 다르게 맞는 파일이 바뀌었다({len(near)}개: {' · '.join(near[:3])}) — 코드인지 가릴 수 없다", ""
+    if missing:                                           # 철자가 틀린 경로면 코드를 문서로 본다
+        return f"[hooks] code_paths 의 {missing} 에 맞는 추적 파일이 없어 문서만 바꿨는지 가릴 수 없다", ""
+    if gatesmod.select(cfg, changed=list(s.changed_files), base=base).run:
+        return "지금 설정의 watches 로는 고를 게이트가 있다", ""
+    names = sorted(s.changed_files, key=lambda p: (p.lower().endswith(".md"), p))      # 문서가 아닌 이름을 먼저 — code_paths 가 좁은지 보인다
+    shown = " · ".join(names[:3]) + (f" 외 {len(names) - 3}" if len(names) > 3 else "")
+    notes = ("" if given else " · HEAD 뒤의 변경만 봤다(이 세션이 이미 커밋한 코드가 있으면 `check --base <시작 커밋>`)") + (
+        f" · {CONFIG_REL} 은 추적하지 않아 바뀌었는지 보지 못했다" if untracked else "")
+    return None, f"돈 게이트 없음({s.selected_by}) — 바뀐 파일 {len(names)}개가 모두 code_paths 밖이다: {shown}{notes}"
+
+
+def _gates(cfg: Config, gates_dir: Optional[str], base: Optional[Base] = None) -> Item:
     t = "게이트 증거"
     if not gates_dir:
-        return Item(5, FAIL, t, "게이트 증거 없음 — `gates run --changed HEAD --out <폴더>`(고른 게이트가 0 이면 --changed 없이)를 "
+        return Item(5, FAIL, t, f"게이트 증거 없음 — `gates run --changed {base.ref[:12] if base else 'HEAD'} --out <폴더>`를 "
                      "마지막으로 돈 뒤 `check --gates <폴더>`")
     try:
         s = evidence.load(gates_dir)
     except evidence.EvidenceError as e:
         return Item(5, FAIL, t, str(e))
-    why = evidence.worktree_problem(s, tree.repo_state(cfg.root), cfg.root, gatesmod.definition_digest(cfg.gates))
-    if why and s.finished and not s.gates and s.selected_by.startswith("changed:"):   # 끝나지 않은 실행도 gates 가 비었다
-        why += " — 바뀐 파일에 닿는 게이트가 없으면 --changed 없이 다시 돈다"
+    now, digest = tree.repo_state(cfg.root), gatesmod.definition_digest(cfg.gates)
+    why = evidence.worktree_problem(s, now, cfg.root, digest)
+    what = f"{s.tally} PASS"
+    if why and s.empty_changed:                           # 0 개 — 나머지 조건을 모두 지나고 문서만 바꿨으면 받는다(T-58)
+        more = evidence.worktree_problem(s, now, cfg.root, digest, allow_empty=True)
+        if more is None:
+            more, what = _docs_only(cfg, s, base.ref if base else str(now.head), base is not None)
+        why = None if more is None else f"{why}. {more} — 문서만 바꾼 실행이 아니면 --changed 없이 다시 돈다"
+    elif why is None and base:
+        why = evidence.base_problem(s, base.ref)
     if why:
         return Item(5, FAIL, t, why)
     skip = f" · 건너뜀 {s.skipped}" if s.skipped else ""
-    return Item(5, OK, t, f"{s.tally} PASS{skip} · HEAD {str(s.head)[:12]} · 작업 트리 지문 같음{evidence.where(s, cfg.root)}")
+    return Item(5, OK, t, f"{what}{skip} · HEAD {str(s.head)[:12]} · 작업 트리 지문 같음{evidence.where(s, cfg.root)}")
 
 
-def _criteria_item(cfg: Config) -> Item:
+def _criteria_item(cfg: Config, base: Optional[Base] = None) -> Item:
     """판정 기준 변경. 대 본 것만 «변경 없음» 에 적는다. 대 보지 못한 것이 있으면 ✓ 가 아니라 ℹ 다."""
     t = "판정 기준 변경"
     hits: list[str] = []
     seen: list[str] = []
     notes: list[str] = []
     try:
-        changed = tree.worktree_changes(cfg.root)
+        changed = tree.changed_paths(cfg.root, base.ref) if base else tree.worktree_changes(cfg.root)
         hits += [f for f in changed if any(fnmatch.fnmatch(f, p) for p in cfg.criteria_paths)]
         seen.append("criteria_paths")
     except tree.TreeError as e:
         notes.append(f"바뀐 파일을 git 으로 읽지 못했다({e})")
-    gch, gwhy = _gate_changes(cfg)
+    gch, gwhy = _gate_changes(cfg, base)
     if gch:
         hits.append("게이트 " + " · ".join(gch))
     elif gwhy:
@@ -400,7 +543,7 @@ def _criteria_item(cfg: Config) -> Item:
     if crit is None:
         notes.append("마스터 플랜에 «완료 기준» 머리의 절이 없다")
     else:
-        head, hwhy = _at_head(path)
+        head, hwhy, _label = _at(path, base)
         if head is None:
             notes.append(f"«완료 기준» 절은 {hwhy}")
         elif _solid(_criteria(head) or []) != _solid(crit):
@@ -416,7 +559,7 @@ def _criteria_item(cfg: Config) -> Item:
     return Item(6, OK, t, f"변경 없음({' · '.join(seen)})")
 
 
-def _size(cfg: Config, res: Optional[handover.CheckResult]) -> Item:
+def _size(cfg: Config, res: Optional[handover.CheckResult], base: Optional[Base] = None) -> Item:
     t = "크기"
     over: list[str] = []
     have: list[str] = []
@@ -431,7 +574,7 @@ def _size(cfg: Config, res: Optional[handover.CheckResult]) -> Item:
     path = cfg.path(cfg.changelog)
     now, _ = _text(path)
     if now is not None:
-        head, _ = _at_head(path)
+        head = _at(path, base)[0]
         sec, new_rel, _old, added = _changelog_change(now, head)      # 판 커밋이면 새 판 절에 더한 글도(T-17 · 4 와 같은 수)
         if sec is not None or new_rel:
             have.append(f"CHANGELOG +{added}자")

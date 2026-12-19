@@ -13,7 +13,8 @@
   짝이면 ``--changed`` 기점(``changed_base``)이 장부 head 이고 두 커밋의 코드 내용이 같아야 한다. 짝의 HEAD 쪽은 고른
   게이트 0 개도 받는다(사용자 결정 2026-12-11 · S8 — 바뀐 파일이 어느 watches 에도 맞지 않은 기록 커밋).
 
-어느 쪽이든 끝나지 않은 실행 · 고른 게이트 0(짝의 HEAD 쪽 밖) · FAIL 이 하나라도 있는 실행은 증거가 아니다. 게이트를 부른 설정 루트
+어느 쪽이든 끝나지 않은 실행 · 고른 게이트 0 · FAIL 이 하나라도 있는 실행은 증거가 아니다. 0 개를 받는 자리는 둘뿐이다. 짝의 HEAD
+쪽과, 문서만 바꾼 ``--changed`` 실행을 보는 ``check`` 5 다(사용자 결정 2026-12-20 · T-58 · ``checks._docs_only``). 게이트를 부른 설정 루트
 (``source_root`` · 없으면 ``--tree`` 가 아닌 실행의 ``root``)가 지금 설정 루트여야 한다(한 git 저장소에 설정 루트가 둘이면
 다른 프로젝트의 증거를 받지 않는다). 같은 폴더인지는 철자가 아니라 실체로 본다.
 폴더가 달라도 같은 저장소의 다른 워크트리면 받는다(A-02 · 0.6.0). git 공통 폴더(``git_common_dir``)와 저장소 안 자리
@@ -64,6 +65,12 @@ class Summary:
     gates_digest: Optional[str] = None   # 게이트 정의 지문(T-25 ③ — 0.4.1 앞 증거에는 없다)
     git_common_dir: Optional[str] = None # 부른 설정 루트의 git 공통 폴더(A-02 — 0.6.0 앞 증거에는 없다)
     git_prefix: Optional[str] = None     # 부른 설정 루트의 저장소 안 자리(최상위면 빈 문자열)
+    changed_files: Optional[tuple[str, ...]] = None   # --changed 의 바뀐 파일(T-58 — 0.6.0 앞 증거에는 없다)
+
+    @property
+    def empty_changed(self) -> bool:
+        """끝까지 돌았고 ``--changed`` 로 고른 게이트가 0 개인 실행인가(끝나지 않은 실행도 gates 가 비었다)."""
+        return bool(self.finished) and not self.gates and self.selected_by.startswith("changed:")
 
     @property
     def passed(self) -> int:
@@ -101,6 +108,7 @@ def load(gates_dir: str) -> Summary:
             raise EvidenceError(f"summary.json 의 gates 원소 꼴이 틀렸다: value={g!r} path={path}")
         gates.append(GateEv(str(g.get("name")), g["ok"]))
     skipped = js.get("skipped", [])
+    files = _opt(js, "changed_files", list, path)
     return Summary(path=path, root=_opt(js, "root", str, path), source_root=_opt(js, "source_root", str, path),
                    head=_opt(js, "head", str, path), dirty=_opt(js, "dirty", bool, path),
                    dirty_digest=_opt(js, "dirty_digest", str, path), state_error=_opt(js, "state_error", str, path),
@@ -108,7 +116,8 @@ def load(gates_dir: str) -> Summary:
                    finished=_opt(js, "finished", str, path), selected_by=str(js.get("selected_by") or ""),
                    gates=tuple(gates), skipped=len(skipped) if isinstance(skipped, list) else 0,
                    changed_base=_opt(js, "changed_base", str, path), gates_digest=_opt(js, "gates_digest", str, path),
-                   git_common_dir=_opt(js, "git_common_dir", str, path), git_prefix=_opt(js, "git_prefix", str, path))
+                   git_common_dir=_opt(js, "git_common_dir", str, path), git_prefix=_opt(js, "git_prefix", str, path),
+                   changed_files=None if files is None else tuple(map(str, files)))
 
 
 _same_dir = tree.same_dir
@@ -139,7 +148,8 @@ def where(s: Summary, root: str) -> str:
 def _run_problem(s: Summary, root: Optional[str], allow_empty: bool = False, digest: Optional[str] = None) -> Optional[str]:
     """실행 자체가 증거가 못 되는 까닭(끝나지 않음 · 0개 · FAIL · 다른 설정 루트). 없으면 None.
 
-    ``allow_empty`` 는 ``ship check`` 5 짝의 HEAD 쪽(``--changed <장부 head>``)만 참이다 — 고른 게이트 0 개도 받는다(S8).
+    ``allow_empty`` 는 고른 게이트 0 개도 받는다. ``ship check`` 5 짝의 HEAD 쪽(``--changed <장부 head>`` · S8)과, ``check`` 5 가 문서만
+    바꾼 실행인지 이어서 볼 때(T-58)만 참이다.
     """
     if not s.finished:
         return "끝나지 않은 실행이다(finished 가 null) — 게이트를 끝까지 다시 돈다"
@@ -164,13 +174,14 @@ def _run_problem(s: Summary, root: Optional[str], allow_empty: bool = False, dig
     return None
 
 
-def worktree_problem(s: Summary, now: RepoState, root: Optional[str] = None, digest: Optional[str] = None) -> Optional[str]:
+def worktree_problem(s: Summary, now: RepoState, root: Optional[str] = None, digest: Optional[str] = None,
+                     allow_empty: bool = False) -> Optional[str]:
     """게이트가 지금의 작업 트리(HEAD + 미커밋 변경)에서 돌았나. 아니면 그 까닭.
 
     ``--tree`` 실행은 그 rev 가 HEAD 이고, 작업 트리가 HEAD 와 다르면 ``--overlay`` 여야 한다.
-    ``root`` 를 주면 ``--tree`` 가 아닌 실행의 root 가 그 폴더여야 한다.
+    ``root`` 를 주면 ``--tree`` 가 아닌 실행의 root 가 그 폴더여야 한다. ``allow_empty`` 는 ``_run_problem`` 에 넘긴다.
     """
-    why = _run_problem(s, root, digest=digest)
+    why = _run_problem(s, root, allow_empty, digest)
     if why:
         return why
     if s.selected_by.startswith("only:"):
@@ -193,6 +204,17 @@ def worktree_problem(s: Summary, now: RepoState, root: Optional[str] = None, dig
     if s.tree is not None and not s.overlay and now.dirty:
         return "--tree HEAD 는 커밋만 시험했다 — 작업 트리 변경을 넣으려면 --overlay 로 돈다"
     return None
+
+
+def base_problem(s: Summary, base: str) -> Optional[str]:
+    """``--changed`` 실행의 기점이 커밋 ``base``(전체 해시)인가. 아니면 그 까닭. 전부 돈 실행은 기점이 없어도 된다.
+
+    기점이 다르면 고른 게이트가 이번 변경을 덜 봤을 수 있다. 앞 커밋이어도 같다(되돌린 변경은 앞 기점에서 보이지 않는다).
+    """
+    if not s.selected_by.startswith("changed:") or s.changed_base == base:
+        return None
+    have = "기점 커밋을 남기지 않았다(changed_base 없음)" if s.changed_base is None else f"기점이 {s.changed_base[:12]} 다"
+    return f"--changed 실행의 {have} — 대 보는 판은 {base[:12]} 다. `gates run --changed {base[:12]}` 로 다시 돈다"
 
 
 def commit_problem(s: Summary, commit: str, need_all: bool = False, root: Optional[str] = None,

@@ -21,7 +21,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "harness"))
 
-from cldlib import config, handover, hooks, initcmd, mdtext, patch, prompt, status  # noqa: E402
+from cldlib import checks, cli, config, handover, hooks, initcmd, ledger, mdtext, mergecheck, patch, prompt, status  # noqa: E402
 
 CLD = os.path.join(ROOT, "harness", "cld.py")
 PRE_MATCHER = "Bash|PowerShell|EnterWorktree|Agent"     # hooks.json PreToolUse matcher(T-47)
@@ -3100,7 +3100,7 @@ class TestCheck(_S4Repo):
         self.assertEqual(_run(["handover", "check"], self.tmp).returncode, 0)
 
     def test_zero_selected_and_tree_evidence(self):
-        """S3 결정: --changed 로 고른 게이트 0 은 exit 0 이지만 check 는 ✓ 를 내지 않는다."""
+        """S3 결정: --changed 로 고른 게이트 0 은 exit 0 이지만 코드가 섞였으면 check 는 ✓ 를 내지 않는다(문서만 바꾼 실행은 TestS17DocsOnly)."""
         self.real_change()
         self.edit(self.cfgp, 'name = "ok"', 'name = "ok"\nwatches = ["nothing/*"]')
         g = self.gates("--changed", "HEAD")
@@ -7026,6 +7026,999 @@ class TestS16Evidence(_ShipRepo):
         line = self.five("check", g, os.path.join(self.tmp, "sub"))
         self.assertTrue(line.startswith("  5 ✓"), line)                                              # 같은 자리끼리는 받는다
         self.assertIn("다른 워크트리에서 돌았다(", line)
+
+
+class TestS17CheckBase(_S4Repo):
+    """S17(0.6.0) ①: ``check --base <rev>`` — 이미 커밋한 일을 기준 커밋과 대 본다(A-03)."""
+
+    def check(self, *args: str) -> tuple[int, dict[int, list[str]], str]:
+        r = _run(["check", *args], self.tmp)
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        return r.returncode, _marks(r.stdout), r.stdout
+
+    def line(self, out: str, no: int) -> str:
+        return next(l for l in out.splitlines() if l.startswith(f"  {no} "))
+
+    def test_committed_work_is_checked(self):
+        self.real_change()
+        os.makedirs(os.path.join(self.tmp, "tests"))
+        _w(os.path.join(self.tmp, "tests", "test_x.py"), "pass\n")
+        self.edit(self.cfgp, 'name = "ok"', 'name = "ok"\nexpect = "PASS"')
+        self.commit("work")
+        rc, m, out = self.check("--gates", self.gates())                         # 커밋한 뒤의 check 는 HEAD 와 같다고 한다
+        self.assertEqual((rc, m[1], m[3], m[4], m[6]), (1, ["✗"], ["✗"], ["✗"], ["✓"]), out)
+        self.assertNotIn("기준:", out)
+        g = self.gates("--changed", self.c1)
+        rc, m, out = self.check("--base", self.c1, "--gates", g)
+        self.assertEqual((rc, m), (0, {1: ["✓"], 2: ["✓"], 3: ["✓"], 4: ["✓"], 5: ["✓"], 6: ["⚠"], 7: ["✓"]}), out)
+        self.assertIn(f"기준: {self.c1} = {self.c1[:12]} · 그 뒤 커밋 1개", out)
+        for want in ("tests/test_x.py", "게이트 ok(expect)"):
+            self.assertIn(want, self.line(out, 6))
+        self.assertIn(f"gates run --changed {self.c1[:12]} --out", self.line(self.check("--base", self.c1)[2], 5))
+        self.assertEqual(self.check("--base", self.c1, "--gates", self.gates())[1][5], ["✓"])          # 전부 돈 실행은 기점이 없어도 된다
+        out = self.check("--base", self.c1, "--gates", self.gates("--changed", "HEAD"))[2]             # 기점이 다른 증거
+        self.assertTrue(self.line(out, 5).startswith("  5 ✗"), out)
+        self.assertIn(f"gates run --changed {self.c1[:12]}", self.line(out, 5))
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 3\n")                                           # 증거를 보는 순서는 그대로다 — 트리 지문이 먼저다
+        self.assertIn("게이트 뒤 작업 트리가 바뀌었다", self.line(self.check("--base", self.c1, "--gates", g)[2], 5))
+
+    def test_unchanged_docs_still_fail(self):
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 2\n")
+        self.commit("code only")
+        rc, m, out = self.check("--base", self.c1)
+        self.assertEqual((rc, m[1], m[3], m[4]), (1, ["✗"], ["✗"], ["✗"]), out)
+        for no in (1, 3, 4):
+            self.assertIn(f"기준({self.c1[:12]}) 판과 같다", self.line(out, no))
+
+    def test_diverged_base_uses_the_fork_point(self):
+        """main 이 앞서 나가 문서를 고쳤다. 그 글을 이번 변경으로 세면 문서를 안 고친 세션이 통과한다."""
+        subprocess.run(self.git + ["branch", "up"], check=True, timeout=60)
+        _w(os.path.join(self.tmp, "src", "b.py"), "y = 2\n")
+        mine = self.commit("code only")
+        subprocess.run(self.git + ["checkout", "-q", "up"], check=True, timeout=60)
+        self.real_change()
+        up = self.commit("up docs")
+        subprocess.run(self.git + ["checkout", "-q", "--detach", mine], check=True, timeout=60)
+        rc, m, out = self.check("--base", "up")
+        self.assertEqual((rc, m[1], m[3], m[4]), (1, ["✗"], ["✗"], ["✗"]), out)
+        self.assertIn(f"up({up[:12]})는 HEAD 의 조상이 아니다. 갈라진 기점 {self.c1[:12]} 와 대 본다", out)
+        subprocess.run(self.git + ["merge", "-q", "--no-ff", "-m", "m", "up"], check=True, capture_output=True, timeout=60)
+        self.assertIn("그 사이에 머지 커밋이 1개 있다", self.check("--base", self.c1)[2])
+        rc, m, out = self.check("--base", "up")                                  # 들인 뒤의 기준은 up 그 자체다
+        self.assertEqual((m[1], m[3], m[4]), (["✗"], ["✗"], ["✗"]), out)
+        self.assertIn(f"기준: up = {up[:12]}", out)
+        self.assertNotIn("들어온 글도", out)                                       # 들어온 글은 이미 기준에 있다
+        self.assertIn("ℹ 기준이 머지로 들어온 쪽이다", out)
+        self.assertNotIn("머지로 들어온 쪽이다", self.check("--base", self.c1)[2])
+        subprocess.run(self.git + ["checkout", "-q", "--detach", mine], check=True, timeout=60)
+        subprocess.run(self.git + ["merge", "-q", "--no-ff", "--no-commit", "up"], check=True, capture_output=True, timeout=60)
+        rc, m, out = self.check("--base", "up")                                  # 푸는 중에도 같다
+        self.assertEqual((m[1], m[3], m[4]), (["✗"], ["✗"], ["✗"]), out)
+        self.assertNotIn("⚠ 풀고 있는 머지", out)
+        out = self.check("--base", self.c1)[2]
+        self.assertIn("⚠ 풀고 있는 머지가 들여온 글도 이번 변경으로 센다", out)
+
+    def test_base_on_the_second_parent_is_told(self):
+        """PR 머지 뒤 그 머지로 빨리 감은 브랜치. 앞 커밋을 기준으로 주면 남의 글이 첫 부모 쪽으로 들어온다."""
+        _w(os.path.join(self.tmp, "src", "b.py"), "y = 2\n")
+        mine = self.commit("code only")
+        subprocess.run(self.git + ["checkout", "-q", "--detach", self.c1], check=True, timeout=60)
+        self.real_change()
+        self.commit("other docs")
+        subprocess.run(self.git + ["merge", "-q", "--no-ff", "-m", "pr", mine], check=True, capture_output=True, timeout=60)
+        _w(os.path.join(self.tmp, "src", "b.py"), "y = 3\n")
+        self.commit("more code")
+        out = self.check("--base", mine)[2]
+        self.assertIn("그 뒤 커밋 3개", out)
+        self.assertIn("ℹ 기준이 머지로 들어온 쪽이다 — 머지의 첫 부모 쪽 글을 모두 이번 변경으로 센다", out)
+
+    def test_committed_criteria_size_and_line_endings(self):
+        """기준 판과 대 보는 나머지 자리 — 완료 기준 절 · CHANGELOG 크기 · CRLF 로 커밋한 문서 · 기점을 남기지 않은 증거."""
+        self.edit(self.plan, "### 0.2 완료 기준\n", "### 0.2 완료 기준\n\n새로 더한 기준이다.\n")
+        self.edit(self.cl, "## [Unreleased]\n", "## [Unreleased]\n\n- " + "긴 글 " * 4000 + "\n")
+        self.commit("criteria")
+        out = self.check("--base", self.c1)[2]
+        self.assertIn("마스터 플랜 «완료 기준» 절", self.line(out, 6))
+        self.assertTrue(self.line(out, 7).startswith("  7 ⚠"), out)
+        for p in (self.ho, self.plan, self.cl):
+            Path(p).write_bytes(b"\xef\xbb\xbf" + Path(p).read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+        crlf = self.commit("crlf")
+        for p in (self.ho, self.plan, self.cl):
+            Path(p).write_bytes(Path(p).read_bytes().replace(b"\r\n", b"\n").removeprefix(b"\xef\xbb\xbf"))
+        rc, m, out = self.check("--base", crlf)                                   # 줄 끝과 BOM 만 다르면 고친 것이 아니다
+        self.assertEqual((m[1], m[3], m[4]), (["✗"], ["✗"], ["✗"]), out)
+        g = self.gates("--changed", crlf)
+        js = json.loads(Path(g, "summary.json").read_text(encoding="utf-8"))
+        js["changed_base"] = None
+        Path(g, "summary.json").write_text(json.dumps(js), encoding="utf-8")
+        self.assertIn("기점 커밋을 남기지 않았다", self.line(self.check("--base", crlf, "--gates", g)[2], 5))
+
+    def test_crossed_history_and_unreadable_base(self):
+        """엇갈린 머지의 공통 조상 둘 · 기준 뒤에 커밋이 없음 · 기준 판이 UTF-8 이 아닌 문서를 밝힌다."""
+        self.assertIn("ℹ HEAD 에 이 기준 뒤의 커밋이 없다", self.check("--base", "HEAD")[2])
+        text = Path(self.cl).read_text(encoding="utf-8")
+        Path(self.cl).write_bytes(text.encode("cp949", "replace"))
+        old = self.commit("cp949")
+        _w(self.cl, text + "\n- 더한 글\n")
+        line = self.line(self.check("--base", old)[2], 4)
+        self.assertTrue(line.startswith("  4 ℹ"), line)
+        self.assertIn("가 UTF-8 이 아니다", line)
+        tree_id = _git_out(self.tmp, "rev-parse", "HEAD^{tree}")
+        new = lambda msg, *ps: _git_out(self.tmp, "commit-tree", tree_id, *(a for p in ps for a in ("-p", p)), "-m", msg)
+        a, b = new("a", old), new("b", old)
+        subprocess.run(self.git + ["checkout", "-q", "--detach", new("x", a, b)], check=True, timeout=60)
+        self.assertIn("⚠ 공통 조상이 2개다 — 첫째만 쓴다", self.check("--base", new("y", b, a))[2])
+
+    def test_wrong_base_stops(self):
+        tree_id = _git_out(self.tmp, "rev-parse", "HEAD^{tree}")
+        lone = _git_out(self.tmp, "commit-tree", tree_id, "-m", "lone")
+        for rev, want in (("nosuch", "nosuch"), ("", "rev="), (lone, "공통 조상이 없다"), (tree_id, tree_id[:7])):
+            r = _run(["check", "--base", rev], self.tmp)
+            self.assertEqual((r.returncode, r.stdout), (2, ""), (rev, r.stderr))
+            self.assertIn(want, r.stderr)
+
+    def test_document_missing_in_base(self):
+        rel = os.path.relpath(self.cl, self.tmp).replace("\\", "/")
+        self.edit(self.cfgp, f'changelog = "{rel}"', 'changelog = "docs/LOG.md"')
+        _w(os.path.join(self.tmp, "docs", "LOG.md"), "# L\n\n## [Unreleased]\n\n- 글\n")
+        out = self.check("--base", self.c1)[2]
+        self.assertTrue(self.line(out, 4).startswith("  4 ℹ"), out)
+        self.assertIn("추적 안 함", self.line(out, 4))
+        self.commit("new log")
+        out = self.check("--base", self.c1)[2]
+        self.assertTrue(self.line(out, 4).startswith("  4 ℹ"), out)
+        self.assertIn("새 문서이거나 이름을 바꿨다", self.line(out, 4))
+
+    def test_outside_documents_use_their_own_head(self):
+        """다른 저장소와 다른 워크트리의 문서는 그쪽 HEAD 와 대 본다. 기준 커밋은 그 저장소에 없다."""
+        notes = os.path.join(self.out, "notes")
+        wt = os.path.join(self.out, "wt")
+        ngit = _git_repo(notes)
+        subprocess.run(self.git + ["worktree", "add", "-q", "--detach", wt], check=True, capture_output=True, timeout=60)
+        rel = os.path.relpath(self.plan, self.tmp).replace("\\", "/")
+        _w(os.path.join(notes, "plan.md"), Path(self.plan).read_text(encoding="utf-8"))
+        subprocess.run(ngit + ["add", "-A"], check=True, timeout=60)
+        subprocess.run(ngit + ["commit", "-q", "-m", "n"], check=True, timeout=60)
+        now = f'"{rel}"'
+        for ext in (os.path.join(notes, "plan.md"), os.path.join(wt, *rel.split("/"))):
+            new = '"' + ext.replace("\\", "/") + '"'
+            self.edit(self.cfgp, now, new)
+            now = new
+            out = self.check("--base", self.c1)[2]
+            self.assertIn(f"이 작업 트리 밖의 문서는 그쪽 HEAD 와 대 본다: {os.path.basename(ext)}", out)
+            self.assertTrue(self.line(out, 3).startswith("  3 ✗"), out)
+            self.assertIn("그쪽 HEAD 판과 같다", self.line(out, 3))
+            self.assertIn("커밋하기 전에 돈다", self.line(out, 3))
+            self.edit(ext, "| 1 | 대기 |", "| 1 | 진행 |")
+            self.assertTrue(self.line(self.check("--base", self.c1)[2], 3).startswith("  3 ✓"))
+
+
+class TestS17DocsOnly(_S4Repo):
+    """S17(0.6.0) ②: 문서만 바꿔 고른 게이트가 0 개인 실행(T-58 · 사용자 결정 2026-12-20)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.edit(self.cfgp, 'name = "ok"\n', 'name = "ok"\nwatches = ["lib/**"]\n')      # src/ 는 어느 게이트도 보지 않는다
+        self.c2 = self.commit("watches")
+
+    def docs(self) -> None:
+        """세션이 끝낼 때의 문서 변경만(코드 없음)."""
+        self.real_change()
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 1\n")
+
+    def five(self, g: str, *args: str) -> str:
+        r = _run(["check", "--gates", g, *args], self.tmp)
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        self.assertEqual(json.loads(Path(g, "summary.json").read_text(encoding="utf-8"))["gates"], [])
+        return next(l for l in r.stdout.splitlines() if l.startswith("  5 "))
+
+    def refused(self, want: str) -> None:
+        line = self.five(self.gates("--changed", "HEAD"))
+        self.assertTrue(line.startswith("  5 ✗"), line)
+        for w in (want, "고른 게이트가 0", "--changed 없이 다시 돈다"):
+            self.assertIn(w, line)
+
+    def test_docs_only_passes(self):
+        self.docs()
+        g = self.gates("--changed", "HEAD")
+        line = self.five(g)
+        self.assertTrue(line.startswith("  5 ✓"), line)
+        self.assertIn("돈 게이트 없음(changed:", line)
+        self.assertIn("모두 code_paths 밖이다", line)
+        self.assertIn("HEAD 뒤의 변경만 봤다", line)                                # 앞서 커밋한 코드는 보지 않았다
+        self.assertEqual(_run(["check", "--gates", g], self.tmp).returncode, 0)
+        js = json.loads(Path(g, "summary.json").read_text(encoding="utf-8"))
+        self.assertIn("CHANGELOG.md", js["changed_files"])
+        js["changed_files"] = None                                               # 0.5.0 하네스가 남긴 증거
+        Path(g, "summary.json").write_text(json.dumps(js), encoding="utf-8")
+        self.assertIn("바뀐 파일 목록(changed_files)이 없는 증거다", self.five(g))
+        g = self.gates("--changed", "HEAD")
+        self.append(self.ho, "\n뒤에 더한 줄\n")                                  # 지문을 먼저 본다
+        self.assertIn("게이트 뒤 작업 트리가 바뀌었다", self.five(g))
+        self.commit("docs")                                                      # 커밋한 뒤에는 기준을 준다
+        g = self.gates("--changed", self.c2)
+        line = self.five(g, "--base", self.c2)
+        self.assertTrue(line.startswith("  5 ✓"), line)
+        self.assertNotIn("HEAD 뒤의 변경만", line)
+        self.assertIn("기점이", self.five(g))                                    # HEAD 와 대 보면 기점이 다르다
+        self.refused("바뀐 파일이 없다")
+
+    def test_code_is_refused(self):
+        """코드가 섞였거나 어느 게이트도 보지 않는 코드만 바뀌면 ✗ 다."""
+        self.docs()
+        a, new = (os.path.join(self.tmp, "src", n) for n in ("a.py", "new.py"))
+        _w(a, "x = 2\n")
+        self.refused("코드가 섞였다(1개: src/a.py)")
+        os.remove(a)
+        self.refused("코드가 섞였다(1개: src/a.py)")                              # 지운 코드
+        _w(a, "x = 1\n")
+        _w(new, "y = 1\n")
+        self.refused("코드가 섞였다(1개: src/new.py)")                            # 추적하지 않는 새 코드
+        os.remove(new)
+        self.commit("docs")
+        _w(a, "x = 2\n")
+        self.refused("코드가 섞였다(1개: src/a.py)")                              # 코드만
+        _git_out(self.tmp, "add", "src/a.py")
+        _w(a, "x = 1\n")
+        self.append(self.cl, "\n- 더한 글\n")
+        self.refused("코드가 섞였다(1개: src/a.py)")                              # 파일은 되돌렸지만 색인에는 남았다 — 커밋하면 들어간다
+        _git_out(self.tmp, "add", "src/a.py")
+        os.makedirs(os.path.join(self.tmp, "docs"), exist_ok=True)
+        os.replace(a, os.path.join(self.tmp, "docs", "a.py"))
+        self.refused("코드가 섞였다(1개: src/a.py)")                              # 코드를 문서 폴더로 옮겼다
+
+    def test_code_reverted_only_in_the_tree_is_refused(self):
+        """기준 뒤에 커밋한 코드를 작업 트리에서만 되돌렸다. 커밋에는 남아 있다."""
+        a = os.path.join(self.tmp, "src", "a.py")
+        _w(a, "x = 2\n")
+        self.commit("code")
+        _w(a, "x = 1\n")
+        self.append(self.cl, "\n- 더한 글\n")
+        line = self.five(self.gates("--changed", self.c2), "--base", self.c2)
+        self.assertTrue(line.startswith("  5 ✗"), line)
+        self.assertIn("코드가 섞였다(1개: src/a.py)", line)
+
+    def test_code_outside_the_root_is_refused(self):
+        """설정 루트가 하위 폴더이고 ``code_paths`` 가 그 밖을 가리킨다."""
+        from cldlib import evidence
+        with tempfile.TemporaryDirectory(prefix="cld_s17o_", ignore_cleanup_errors=True) as top:
+            top = os.path.realpath(top)
+            git, root = _git_repo(top), os.path.join(top, "sub")
+            shutil.copytree(self.tmp, root, ignore=shutil.ignore_patterns(".git"))
+            os.makedirs(os.path.join(top, "shared"))
+            _w(os.path.join(top, "shared", "s.py"), "s = 1\n")
+            cfgp = os.path.join(root, ".cld", "config.toml")
+            self.edit(cfgp, 'code_paths = ["src"]', 'code_paths = ["src", "../shared"]')
+            subprocess.run(git + ["add", "-A"], check=True, timeout=60)
+            subprocess.run(git + ["commit", "-q", "-m", "c"], check=True, timeout=60)
+            subprocess.run(git + ["config", "diff.relative", "true"], check=True, timeout=60)      # 사용자 설정이 폴더 밖을 가리지 않는다
+            five = lambda: evidence.load(g) and checks._gates(config.load(root), g)
+            self.append(os.path.join(root, "CHANGELOG.md"), "\n- 글\n")
+            g = os.path.join(self.out, "o1")
+            self.assertEqual(_run(["gates", "run", "--changed", "HEAD", "--out", g], root).returncode, 0)
+            self.assertEqual(five().mark, "✓", five())
+            _w(os.path.join(top, "shared", "s.py"), "s = 2\n")
+            g = os.path.join(self.out, "o2")
+            _run(["gates", "run", "--changed", "HEAD", "--out", g], root)
+            self.assertEqual(five().mark, "✗", five())
+            self.assertIn("코드가 섞였다(1개: :/shared/s.py)", five().detail)
+
+    def test_untracked_config(self):
+        """설정을 추적하지 않는 저장소 — 설정이 바뀌었는지 보지 못했다고 적는다. 게이트 뒤에 ``watches`` 를 넓히면 ✗ 다."""
+        _git_out(self.tmp, "rm", "-q", "--cached", ".cld/config.toml")
+        _w(os.path.join(self.tmp, ".gitignore"), ".cld/\n")
+        self.commit("ignore")
+        self.append(self.cl, "\n- 더한 글\n")
+        g = self.gates("--changed", "HEAD")
+        self.assertIn("config.toml 은 추적하지 않아 바뀌었는지 보지 못했다", self.five(g))
+        self.edit(self.cfgp, 'watches = ["lib/**"]', 'watches = ["lib/**", "*.md"]')
+        self.assertIn("지금 설정의 watches 로는 고를 게이트가 있다", self.five(g))
+
+    def test_unknown_boundary_is_refused(self):
+        self.docs()
+        self.edit(self.cfgp, 'watches = ["lib/**"]', 'watches = ["lib/**", "lib2/**"]')
+        self.refused("config.toml 이 바뀌었다")
+        now = 'code_paths = ["src"]'
+        for new, want in (('code_paths = []', "code_paths 가 비어"), ('code_paths = ["src", "Lib"]', "['Lib'] 에 맞는 추적 파일이 없어"),
+                          ('code_paths = ["source/*.py"]', "['source/*.py'] 에 맞는 추적 파일이 없어")):
+            self.edit(self.cfgp, now, new)
+            now = new
+            self.commit("cfg")
+            self.append(self.cl, "\n- 더한 글\n")
+            self.refused(want)
+        for new in ('code_paths = ["src", "../../밖"]', 'code_paths = ["src", ""]'):   # git 이 거부하는 항목 — 나머지 항목은 그대로 낸다
+            self.edit(self.cfgp, now, new)
+            now = new
+            self.commit("cfg")
+            self.append(self.cl, "\n- 더한 글\n")
+            self.refused("code_paths 로 문서만 바꿨는지 가릴 수 없다(")
+        blob = _git_out(self.tmp, "rev-parse", "HEAD:src/a.py")                  # 색인의 폴더 철자가 설정과 대소문자만 다르다
+        _git_out(self.tmp, "update-index", "--add", "--cacheinfo", f"100644,{blob},Src/c.py")
+        self.edit(self.cfgp, now, 'code_paths = ["src"]')
+        now = 'code_paths = ["src"]'
+        subprocess.run(self.git + ["commit", "-q", "-m", "case", "--", ".cld/config.toml"], check=True, timeout=60)
+        self.append(self.cl, "\n- 더한 글\n")
+        self.refused("만 다르게 맞는 파일이 바뀌었다(1개: Src/c.py)")
+        _git_out(self.tmp, "rm", "-q", "--cached", "Src/c.py")
+        self.edit(self.cfgp, now, 'code_paths = ["src/*.py"]')                    # glob 은 git 처럼 읽는다
+        self.commit("cfg")
+        self.append(self.cl, "\n- 더한 글\n")
+        _w(os.path.join(self.tmp, "src", "B.PY"), "b = 1\n")
+        self.refused("만 다르게 맞는 파일이 바뀌었다(1개: src/B.PY)")
+        os.remove(os.path.join(self.tmp, "src", "B.PY"))
+        _w(os.path.join(self.tmp, "z.txt"), "z\n")
+        line = self.five(self.gates("--changed", "HEAD"))
+        self.assertTrue(line.startswith("  5 ✓"), line)
+        self.assertIn("밖이다: z.txt · ", line)                                    # 문서가 아닌 이름을 먼저 보인다
+        os.makedirs(os.path.join(self.tmp, "src", "pkg"), exist_ok=True)
+        _w(os.path.join(self.tmp, "src", "pkg", "b.py"), "b = 1\n")
+        self.edit(self.cfgp, 'code_paths = ["src/*.py"]', 'code_paths = ["src/**/*.py"]')
+        self.commit("cfg")
+        _w(os.path.join(self.tmp, "src", "a.py"), "x = 9\n")                      # git 의 `**/` 는 빈 폴더에 맞지 않는다
+        self.refused("만 다르게 맞는 파일이 바뀌었다(1개: src/a.py)")
+
+
+OURS = "우리 쪽에서 더한 글이다. 마흔 글자를 넘기려고 조금 더 길게 적어 둔 문장이다"
+THEIRS = "들어온 쪽에서 더한 글이다. 마흔 글자를 넘기려고 조금 더 길게 적어 둔 문장이다"
+
+
+@unittest.skipUnless(shutil.which("git"), "git 이 없다")
+class TestS17Merge(unittest.TestCase):
+    """S17(0.6.0) ③ · ④: 합성 머지 — 두 브랜치가 같은 문서들을 함께 고쳤다. 스킬 ``cld-merge`` 대로 푼 결과와 잘못 푼 결과를 점검한다."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.top = os.path.realpath(tempfile.mkdtemp(prefix="cld_s17m_"))
+        cls.seed = os.path.join(cls.top, "seed")
+        os.makedirs(cls.seed)
+        initcmd.run(cls.seed, "Demo", slug="demo", date="2026-12-20")
+        _git_out(cls.seed, "init", "-q", "-b", "main")
+        cfg = config.load(cls.seed)
+        rel = lambda p: os.path.relpath(cfg.path(p), cls.seed).replace("\\", "/")
+        cls.ho, cls.plan, cls.gde, cls.cl, cls.idx, cls.led = (rel(p) for p in (
+            cfg.handover, cfg.master_plan, cfg.session_prompts, cfg.changelog, cfg.tasks_dir + "/README.md", cfg.ledger))
+        cls.ver, cls.code = "VERSION", "src/a.py"
+        cls.docs = (cls.ho, cls.plan, cls.gde, cls.cl, cls.idx, cls.led)
+        cls.n = 0
+        cls.edit(cls.seed, cls.plan, "| ① | P1 | | | 1 | 대기 |", "| ① | P1 | 앞 | | 1 | 대기 |\n| ② | P2 | 뒤 | | 1 | 대기 |")
+        cls.put(cls.seed, cls.ho, _filled(cls.text(cls.seed, cls.ho), "P0", title="바탕"))
+        head = "| ID | 과제 | 상태 | 영역 | 승인 | 트리거 |\n|---|---|---|---|---|---|\n"
+        cls.edit(cls.seed, cls.idx, head, head + "| T-01 | 옛 과제 | 열림 | 영역 | | 없음 |\n")
+        cls.edit(cls.seed, cls.idx, "| 과제 | 무엇을 기다리나 | 상태 |\n|---|---|---|\n", "| 과제 | 무엇을 기다리나 | 상태 |\n|---|---|---|\n| T-01 | 자료 | 대기 |\n")
+        cls.put(cls.seed, "tasks/T-01-old.md", "# T-01\n\n- 상태: 열림\n- 끝 줄\n")
+        cls.put(cls.seed, cls.led, ledger.DOC_TEMPLATE + "| V-01 | 2026-12-01 | a..b | 1/1 | 0 | 0 | 0 | 4 | 없음 | x |\n")
+        cls.put(cls.seed, cls.ver, "0.1.0\n")
+        cls.put(cls.seed, cls.code, "".join(f"v{i} = {i}\n" for i in range(12)))
+        cls.put(cls.seed, "src/one.py", "one = 1\n")
+        cls.base = cls.commit(cls.seed, "base")
+        _git_out(cls.seed, "checkout", "-q", "-b", "in")
+        cls.side("들어온", THEIRS, "0.1.1", 9)
+        cls.put(cls.seed, "src/one.py", "one = 2\n")
+        cls.theirs = cls.commit(cls.seed, "theirs")
+        _git_out(cls.seed, "checkout", "-q", "main")
+        cls.side("우리", OURS, "0.2.0", 2)
+        cls.ours = cls.commit(cls.seed, "ours")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.top, ignore_errors=True)
+
+    @staticmethod
+    def text(repo: str, rel: str) -> str:
+        return Path(repo, rel).read_text(encoding="utf-8")
+
+    @staticmethod
+    def put(repo: str, rel: str, text: str) -> None:
+        os.makedirs(os.path.dirname(os.path.join(repo, rel)), exist_ok=True)
+        _w(os.path.join(repo, rel), text)
+
+    @classmethod
+    def edit(cls, repo: str, rel: str, old: str, new: str) -> None:
+        text = cls.text(repo, rel)
+        if old not in text:
+            raise AssertionError(f"{rel} 에 없다: {old!r}")
+        cls.put(repo, rel, text.replace(old, new, 1))
+
+    @staticmethod
+    def commit(repo: str, msg: str) -> str:
+        _git_out(repo, "add", "-A")
+        _git_out(repo, "commit", "-q", "-m", msg)
+        return _git_out(repo, "rev-parse", "HEAD")
+
+    @classmethod
+    def side(cls, who: str, long: str, ver: str, line: int) -> None:
+        """한쪽 브랜치의 변경 — 인수인계 · 같은 Phase 행 · CHANGELOG · 같은 과제 번호 · 장부 · 프롬프트 · VERSION · 코드."""
+        repo, sid = cls.seed, "S1" if who == "우리" else "S2"
+        new = handover.new_entry(cls.text(repo, cls.ho), sid, who, "2026-12-20", verdict_slot=True)
+        new = handover.PLACEHOLDER_RE.sub(long, new, count=1)                     # 첫 자리에만 이 쪽의 글을 적는다
+        cls.put(repo, cls.ho, handover.PLACEHOLDER_RE.sub("없음", new))
+        cls.edit(repo, cls.plan, "| P1 | 앞 | | 1 | 대기 |", f"| P1 | 앞 | | 1 | 완료({who}) |")
+        cls.edit(repo, cls.cl, "## [Unreleased]\n", f"## [Unreleased]\n\n- {who} 변경: {long}\n")
+        row = "| T-01 | 옛 과제 | 열림 | 영역 | | 없음 |\n"
+        cls.edit(repo, cls.idx, row, row + f"| T-02 | {who} 과제 | 열림 | 영역 | | 없음 |\n")
+        cls.put(repo, f"tasks/T-02-{'ours' if who == '우리' else 'theirs'}.md", f"# T-02 {who}\n\n- {long}\n")
+        cls.put(repo, cls.led, cls.text(repo, cls.led) + f"| V-02 | 2026-12-02 | b..{sid.lower()} | 1/1 | 0 | 0 | 0 | 4 | {who} | x |\n")
+        cls.edit(repo, cls.gde, "## P1.", f"## {sid}. {who} 절\n\n{long}\n\n## P1.")
+        cls.put(repo, cls.ver, ver + "\n")
+        cls.edit(repo, cls.code, f"v{line} = {line}\n", f"v{line} = '{who}'\n")
+        cls.edit(repo, cls.code, "v5 = 5\n", f"v5 = '{who}'\n")
+
+    def copy(self) -> str:
+        type(self).n += 1
+        repo = os.path.join(self.top, f"r{self.n}")
+        shutil.copytree(self.seed, repo)
+        return repo
+
+    def merging(self) -> str:
+        """충돌을 푸는 중인 저장소 사본."""
+        repo = self.copy()
+        r = subprocess.run([*_git_cmd(repo), "merge", "--no-ff", "--no-edit", "in"], capture_output=True, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        return repo
+
+    def at(self, rev: str, rel: str) -> str:
+        return _git_out(self.seed, "show", f"{rev}:{rel}") + "\n"
+
+    def resolve(self, repo: str) -> None:
+        """스킬 ``cld-merge`` 의 문서별 푸는 법대로 푼다."""
+        ours, theirs = (lambda rel, rev=rev: self.at(rev, rel) for rev in (self.ours, self.theirs))
+        t = theirs(self.ho)
+        sec = handover.entry(t, "S2")
+        item = "\n".join(t.split("\n")[sec.start:sec.end])
+        self.put(repo, self.ho, ours(self.ho).replace(handover.MARKER + "\n", f"{handover.MARKER}\n\n{item}\n", 1))        # 둘 다 남긴다
+        self.put(repo, self.plan, ours(self.plan).replace("완료(우리)", "완료(우리 · 들어온)"))                            # 한 행으로 합친다
+        self.put(repo, self.cl, ours(self.cl).replace(f"{OURS}\n", f"{OURS}\n- 들어온 변경: {THEIRS}\n", 1))
+        row = "| T-02 | 우리 과제 | 열림 | 영역 | | 없음 |\n"
+        self.put(repo, self.idx, ours(self.idx).replace(row, row + "| T-03 | 들어온 과제 | 열림 | 영역 | | 없음 |\n", 1))  # 들어온 쪽의 번호를 다시 매긴다
+        os.remove(os.path.join(repo, "tasks", "T-02-theirs.md"))
+        self.put(repo, "tasks/T-03-theirs.md", theirs("tasks/T-02-theirs.md").replace("T-02", "T-03"))
+        self.put(repo, self.led, ours(self.led) + theirs(self.led).splitlines(True)[-1].replace("V-02", "V-03"))
+        self.put(repo, self.gde, ours(self.gde).replace("## P1.", f"## S2. 들어온 절\n\n{THEIRS}\n\n## P1.", 1))
+        self.put(repo, self.ver, "0.2.0\n")
+        self.put(repo, self.code, ours(self.code).replace("v9 = 9\n", "v9 = '들어온'\n").replace("v5 = '우리'", "v5 = '우리 · 들어온'"))
+
+    def run_check(self, repo: str, rev: str | None = None) -> tuple[int, dict[int, list[str]], str]:
+        items = mergecheck.check(config.load(repo), mergecheck.find(repo, rev))
+        out = checks.render("x", items)
+        return checks.exit_code(items), _marks(out), out
+
+    def fails(self, repo: str, *want: str) -> str:
+        rc, _m, out = self.run_check(repo)
+        self.assertEqual(rc, 1, out)
+        bad = "\n".join(l for l in out.splitlines() if l[4:5] == "✗")
+        for w in want:
+            self.assertIn(w, bad, out)
+        return out
+
+    def test_resolved_by_the_skill_passes(self):
+        """완료 기준 6: 스킬대로 푼 결과는 머지 점검을 통과하고 양쪽 글이 모두 남는다. 커밋 앞과 뒤가 같다."""
+        repo = self.merging()
+        out = self.fails(repo, "git 이 아직 충돌로 보는 파일", "충돌 표시가 남은 파일", self.ver)
+        self.assertIn("충돌 표시를 먼저 푼다", out)
+        self.resolve(repo)
+        self.fails(repo, "git add")                                              # 풀었지만 아직 올리지 않았다
+        _git_out(repo, "add", "-A")
+        rc, m, out = self.run_check(repo)
+        self.assertEqual(rc, 0, out)
+        for no in (1, 2, 3, 4, 5, 7):
+            self.assertIn("✓", m[no], out)
+        for rel in (self.ho, self.cl, self.gde):
+            for who in (OURS, THEIRS):
+                self.assertEqual(self.text(repo, rel).count(who), 1, rel)
+        self.assertEqual(re.findall(r"^\| (T-\d+) \| \S+ 과제", self.text(repo, self.idx), re.M), ["T-01", "T-02", "T-03"])
+        self.assertIn("양쪽이 고쳤다(우리 쪽 0.2.0 · 들어온 쪽 0.1.1)", out)        # 판은 사람이 고른다
+        self.assertEqual((m[6], m[8]), (["⚠", "✓"], ["⚠"]), out)                 # 골라야 하는 자리(판 · 같은 Phase 행)는 ⚠ 다
+        r = _run(["merge", "check"], repo)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("merge check — 충돌을 푸는 중(작업 트리)", r.stdout)
+        self.assertIn(f"우리 쪽 {self.ours[:12]} · 들어온 쪽 {self.theirs[:12]} · 기점 {self.base[:12]}", r.stdout)
+        self.assertIn("보지 못하는 것", r.stdout)
+        merge = self.commit(repo, "m")
+        self.assertEqual(out.replace(" · 풀지 않은 파일 없음", ""), self.run_check(repo)[2])
+        self.assertNotIn("아직 올리지 않은", out)
+        self.put(repo, self.cl, "# 비움\n")                                       # 머지 커밋은 작업 트리를 보지 않는다
+        self.commit(repo, "after")
+        r = _run(["merge", "check"], repo)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn(f"merge check {merge[:12]}", r.stderr)
+        self.assertEqual(self.run_check(repo, merge)[0], 0)
+
+    def test_dropped_item_fails(self):
+        """음성 대조 ①: 한쪽 항목을 지운 결과."""
+        repo = self.merging()
+        self.resolve(repo)
+        good = {rel: self.text(repo, rel) for rel in self.docs}
+        for rel, text, want in ((self.ho, self.at(self.ours, self.ho), "빠진 항목 S2"), (self.ho, self.at(self.theirs, self.ho), "빠진 항목 S1"),
+                                (self.cl, self.at(self.ours, self.cl), THEIRS[:30]), (self.gde, self.at(self.theirs, self.gde), "빠진 절 S1"),
+                                (self.idx, self.at(self.ours, self.idx), "들어온 과제"), (self.led, self.at(self.ours, self.led), "b..s2"),
+                                (self.ho, good[self.ho].replace(THEIRS, "없음"), THEIRS[:30])):
+            self.put(repo, rel, text)
+            _git_out(repo, "add", "-A")
+            self.fails(repo, want)
+            self.put(repo, rel, good[rel])
+        os.remove(os.path.join(repo, "tasks", "T-03-theirs.md"))
+        _git_out(repo, "add", "-A")
+        self.fails(repo, "결과에 없는 문서 T-02-theirs.md")
+        r = _run(["merge", "check"], repo)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)                   # 명령도 exit 1 이다
+
+    def test_mixed_entries_fail(self):
+        """git 은 같은 틀의 새 항목 둘을 여러 조각의 충돌로 쪼갠다. 조각마다 둘 다 남기면 줄은 모두 있지만 두 항목이 섞인다."""
+        repo = self.merging()
+        raw = self.text(repo, self.ho)
+        self.resolve(repo)
+        good = self.text(repo, self.ho)
+        self.put(repo, self.ho, "".join(l for l in raw.splitlines(True) if not mergecheck.MARKER_RE.fullmatch(l.rstrip("\n").encode("utf-8"))))
+        _git_out(repo, "add", "-A")
+        self.fails(repo, "한 항목에 모두 있지 않다: S1.")
+        lines = good.split("\n")
+        a, b = lines.index(next(l for l in lines if OURS in l)), lines.index(next(l for l in lines if THEIRS in l))
+        lines[a], lines[b] = lines[b], lines[a]                                  # 두 항목의 글 한 줄이 서로 바뀌었다
+        self.put(repo, self.ho, "\n".join(lines))
+        _git_out(repo, "add", "-A")
+        self.fails(repo, "한 항목에 모두 있지 않다: S1 · S2.")
+        x = mergecheck.Texts("## A. 가\n\nㄱ\n\n## B. 나\n\nㄴ\n", "## A. 가\n\nㄱ\n우1\n우2\n\n## B. 나\n\nㄴ\n", "## A. 가\n\nㄱ\n\n## B. 나\n\nㄴ\n들\n",
+                             "## A. 가\n\nㄱ\n우1\n\n## B. 나\n\nㄴ\n우2\n들\n")
+        self.assertEqual(mergecheck._scattered(x), ([], ["A"]))                  # 있던 절의 글이 흩어지면 ⚠ 다
+        x = mergecheck.Texts(x.base, x.base, "## A. 가\n\nㄱ\n들\n\n## B. 나\n\nㄴ\n", "## A. 가\n\nㄱ\n\n## B. 나\n\nㄴ\n들\n")
+        self.assertEqual(mergecheck._scattered(x), ([], ["A"]))                  # 더한 글이 통째로 다른 절에 들어갔다
+        x = mergecheck.Texts("## A. 가\n\nㄱ\nㄴ\n", "## B. 가\n\nㄱ\nㄴ\n", "## A. 가\n\nㄷ\nㄴ\n", "## B. 가\n\nㄷ\nㄴ\n")
+        self.assertEqual(mergecheck._scattered(x), ([], []))                     # 한쪽은 id 만 바꾸고 다른 쪽은 그 절의 줄을 고쳤다
+        self.assertEqual(mergecheck._scattered(mergecheck.Texts(x.base, x.ours, x.theirs, "## B. 가\n\nㄷ\n")), (["B"], []))
+        for text, n in ((good.replace(handover.MARKER + "\n", "", 1), 0), (good + handover.MARKER + "\n", 2)):
+            self.put(repo, self.ho, text)
+            _git_out(repo, "add", "-A")
+            self.fails(repo, f"표식 {handover.MARKER} 이 {n}개다")
+        self.put(repo, self.ho, good)
+        text = self.text(repo, self.gde)                                         # 세션 프롬프트의 새 절 둘도 같다
+        self.put(repo, self.gde, text.replace(OURS, "@@").replace(THEIRS, OURS).replace("@@", THEIRS))
+        _git_out(repo, "add", "-A")
+        self.fails(repo, "한 절에 모두 있지 않다: S1 · S2.")
+
+    def test_scattered_exceptions(self):
+        g = lambda *ts: mergecheck._scattered(mergecheck.Texts(*ts))
+        same = "## A. 가\n우\n없음\n\n## B. 나\n들\n없음\n"
+        self.assertEqual(g(same, same, same, same), ([], []))                    # 여러 번 나오는 줄은 어느 절의 것인지 알 수 없다
+        self.assertEqual(g("", "## A. 가\n우1\n", "## A. 가\n들1\n", "## A. 가\n우1\n"), ([], []))       # 같은 id 를 저마다 새로 썼다(2 · 7 의 겹침과 8 이 본다)
+        self.assertEqual(g("## A. 가\nㄱ\nㄴ\n", "## A. 가\nㄱ\nㄷ\n", "", "## A. 가\nㄱ\n"), ([], []))     # 다른 쪽이 지운 절
+        self.assertEqual(g("", "## A. 가\n- T-2 본다\n", "", "## A. 가\n- T-3 본다\n"), ([], []))          # 번호를 다시 매겼다
+        self.assertEqual(g("", "## A. 가\nㄱ\nㄴ\nㄱ\n", "", "## A. 가\nㄱ\nㄴ\n"), (["A"], []))          # 두 번 적은 줄 하나가 빠졌다
+
+    def test_text_added_to_an_old_entry_stays_there(self):
+        """들어온 쪽이 옛 항목에 더한 줄을 우리 새 항목에 옮겨 적었다 — ⚠ 다. 옛 항목의 머리만 고친 것이 빠지면 ✗ 다."""
+        repo = self.copy()
+        add, head = "들어온 쪽이 옛 항목에 보강한 글 한 줄이다", "## P0. 바탕 ("
+        _git_out(repo, "checkout", "-q", "in")
+        text = self.text(repo, self.ho)
+        old = next(l for l in text.split("\n") if l.startswith(head))
+        new = head + "**완료 — 독립 검증 · 🔴 1**)"
+        self.put(repo, self.ho, text.replace(old, f"{new}\n\n{add}"))
+        self.commit(repo, "more")
+        _git_out(repo, "checkout", "-q", "main")
+        subprocess.run([*_git_cmd(repo), "merge", "--no-ff", "--no-edit", "in"], capture_output=True, timeout=60)
+        self.resolve(repo)
+        good = self.text(repo, self.ho)
+        for body, rc, want in ((good.replace(old, f"{new}\n\n{add}"), 0, "항목 3개 · 겹침 없음"),
+                               (good.replace(old, new).replace(OURS, f"{OURS}\n\n{add}"), 0, "⚠ 인수인계 항목: " + self.ho + " — 한쪽이 한 항목에 둔 글이 다른 항목에 있다: P0."),
+                               (good.replace(old, f"{old}\n\n{add}"), 1, f"한쪽만 손댄 자리의 글 1줄이 결과에 없다: «{new}»")):
+            self.put(repo, self.ho, body)
+            _git_out(repo, "add", "-A")
+            got, _m, out = self.run_check(repo)
+            self.assertEqual(got, rc, out)
+            self.assertIn(want, out)
+            self.assertEqual("다른 항목에 있다" in out, "다른 항목에 있다" in want, out)
+
+    def test_kept_text_dropped_fails(self):
+        """양쪽이 그대로 둔 글을 풀면서 지웠다. 한쪽이 지운 글이 되살아나면 ⚠ 다."""
+        repo = self.merging()
+        self.resolve(repo)
+        good = self.text(repo, self.ho)
+        sec = handover.entry(good, "P0")
+        lines = good.split("\n")
+        self.put(repo, self.ho, "\n".join(lines[:sec.start + 1] + lines[sec.end:]))     # 옛 항목의 본문
+        _git_out(repo, "add", "-A")
+        self.fails(repo, "양쪽이 그대로 둔 글")
+        self.put(repo, self.ho, "\n".join(lines[:sec.start] + lines[sec.end:]))         # 옛 항목 전부
+        _git_out(repo, "add", "-A")
+        self.fails(repo, "빠진 항목 P0")
+        self.put(repo, self.ho, good)
+        self.edit(repo, self.idx, "| T-01 | 자료 | 대기 |\n", "")
+        self.put(repo, self.code, self.text(repo, self.code).replace("v7 = 7\n", ""))
+        _git_out(repo, "add", "-A")
+        out = self.fails(repo, "«| T-01 | 자료 | 대기 |»")
+        self.assertIn("양쪽이 그대로 둔 글 1줄이 결과에 없다: «v7 = 7»", out)        # 코드는 ⚠ 다
+
+    def test_decisions_document_must_be_readable(self):
+        repo = self.copy()
+        self.put(repo, ".cld/config.toml", self.text(repo, ".cld/config.toml") + "\n[docsets.two]\n"                    # 둘째 문서 셋의 문서도 본다
+                 + "".join(f'{k} = "docs/{v}.md"\n' for k, v in (("master_plan", "P2"), ("session_prompts", "G2"), ("handover", "H2"), ("decisions", "DEC"))))
+        row = "| {} | {} |\n"
+        self.put(repo, "docs/DEC.md", "# 결정\n\n| 날짜 | 결정 |\n|---|---|\n")
+        base = self.commit(repo, "dec")
+        for name, who in (("d1", "우리"), ("d2", "들어온")):
+            _git_out(repo, "checkout", "-q", "-B", name, base)
+            self.put(repo, "docs/DEC.md", self.text(repo, "docs/DEC.md") + row.format("2026-12-20", who + " 결정"))
+            self.commit(repo, name)
+        subprocess.run([*_git_cmd(repo), "merge", "-q", "--no-ff", "--no-edit", "d1"], capture_output=True, timeout=60)
+        good = _git_out(repo, "show", f"{base}:docs/DEC.md") + "\n" + row.format("2026-12-20", "우리 결정") + row.format("2026-12-20", "들어온 결정")
+        self.put(repo, "docs/DEC.md", good)
+        _git_out(repo, "add", "-A")
+        self.assertEqual(self.run_check(repo)[0], 0)
+        Path(repo, "docs", "DEC.md").write_bytes(good.encode("cp949"))
+        _git_out(repo, "add", "-A")
+        self.fails(repo, "대 보지 못한 문서 1개: docs/DEC.md")
+        os.remove(os.path.join(repo, "docs", "DEC.md"))
+        _git_out(repo, "add", "-A")
+        self.fails(repo, "대 보지 못한 문서 1개: docs/DEC.md")
+
+    def test_unstaged_resolution_is_told(self):
+        """번호를 바꾸며 지운 옛 파일을 올리지 않으면 커밋에 옛 문서가 남는다. 푸는 중의 점검은 작업 트리를 본다."""
+        repo = self.merging()
+        self.resolve(repo)
+        _git_out(repo, "add", *self.docs, self.ver, self.code)
+        rc, _m, out = self.run_check(repo)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("아직 올리지 않은 고침 2개: tasks/T-02-theirs.md · tasks/T-03-theirs.md", out)
+        self.put(repo, "tasks/NEW.md", "# 새 문서\n")
+        _rc, m, out = self.run_check(repo)
+        self.assertEqual(m[1], ["✓", "⚠"], out)
+        self.assertIn("아직 올리지 않은 고침 3개: tasks/NEW.md · ", out)
+        _git_out(repo, "commit", "-q", "-m", "m")
+        self.fails(repo, "같은 번호의 문서 T-02(2번): tasks/T-02-ours.md · tasks/T-02-theirs.md")
+
+    def test_moved_folder_and_absent_file(self):
+        repo = self.copy()
+        _git_out(repo, "checkout", "-q", "-b", "fold", self.base)
+        os.rename(os.path.join(repo, "src"), os.path.join(repo, "core"))
+        self.commit(repo, "fold")
+        _git_out(repo, "checkout", "-q", "-b", "new", self.base)
+        self.put(repo, "src/new.py", "new = 1\n")
+        self.put(repo, "lib/a.py", self.text(repo, self.code))                   # 이름과 내용이 같은 파일이 다른 폴더에 있다
+        self.commit(repo, "new")
+        _git_out(repo, "checkout", "-q", "fold")
+        subprocess.run([*_git_cmd(repo), "-c", "merge.renames=true", "-c", "merge.directoryRenames=conflict", "merge", "-q", "--no-ff", "--no-edit", "new"],
+                       capture_output=True, timeout=60)
+        self.assertTrue(os.path.isfile(os.path.join(repo, "core", "new.py")))    # git 이 바뀐 폴더로 옮겨 둔다
+        _git_out(repo, "add", "-A")
+        rc, _m, out = self.run_check(repo)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("자리를 옮긴 새 파일 1개: src/new.py → core/new.py", out)
+        os.remove(os.path.join(repo, "lib", "a.py"))
+        _git_out(repo, "add", "-A")
+        self.fails(repo, "결과가 기점 그대로인 파일 1개: lib/a.py")                # core/a.py 로 옮긴 것이 아니다
+        _git_out(repo, "checkout", "new", "--", "lib/a.py")
+        self.put(repo, "core/new.py", "")                                        # 이름만 같고 글이 다르다
+        _git_out(repo, "add", "-A")
+        self.fails(repo, "결과가 기점 그대로인 파일 1개: src/new.py")
+        os.remove(os.path.join(repo, "core", "new.py"))
+        _git_out(repo, "add", "-A")
+        self.fails(repo, "결과가 기점 그대로인 파일 1개: src/new.py")
+        repo = self.merging()
+        self.resolve(repo)
+        os.remove(os.path.join(repo, self.code))
+        _git_out(repo, "add", "-A")
+        self.assertIn(f"양쪽이 고쳤는데 결과에 없는 파일 1개: {self.code}", self.run_check(repo)[2])
+
+    def test_shallow_clone_and_sub_root(self):
+        repo = self.merging()
+        self.resolve(repo)
+        self.commit(repo, "m")
+        for depth in "12":
+            to = os.path.join(self.top, f"shallow{depth}")
+            subprocess.run(["git", "clone", "-q", "--depth", depth, "--branch", "main", Path(repo).as_uri(), to], check=True, capture_output=True, timeout=60)
+            with self.assertRaisesRegex(mergecheck.MergeError, "얕은 클론"):
+                mergecheck.find(to)
+        top = os.path.join(self.top, "sub")
+        os.makedirs(os.path.join(top, "in"))
+        _git_out(top, "init", "-q", "-b", "main")
+        self.put(top, "in/.cld/config.toml", self.text(self.seed, ".cld/config.toml"))
+        self.put(top, "o.txt", "0\n")
+        self.put(top, "in/CHANGELOG.md", "# L\n\n## [Unreleased]\n")
+        base = self.commit(top, "b")
+        for name in ("x", "y"):
+            _git_out(top, "checkout", "-q", "-B", name, base)
+            self.put(top, "o.txt", name + "\n")
+            self.put(top, "in/CHANGELOG.md", f"# L\n\n## [Unreleased]\n\n- {name} 쪽의 글\n")
+            self.commit(top, name)
+        subprocess.run([*_git_cmd(top), "merge", "-q", "--no-ff", "--no-edit", "x"], capture_output=True, timeout=60)
+        root = os.path.join(top, "in")
+        self.assertIn(":/o.txt", self.fails(root, "git 이 아직 충돌로 보는 파일 2개"))
+        _git_out(top, "add", "-A")                                               # 표시를 둔 채 올렸다
+        self.assertIn("설정 루트(in/) 밖의 파일은 보지 않았다", self.run_check(root)[2])
+        self.put(top, "in/CHANGELOG.md", "# L\n\n## [Unreleased]\n\n- y 쪽의 글\n")
+        self.fails(root, "글 1줄이 결과에 없다: «- x 쪽의 글»")                    # 폴더 안의 문서는 그 폴더 기준으로 읽는다
+
+    def test_union_fails(self):
+        """음성 대조 ②: union 으로 합쳐 같은 행이 둘인 결과."""
+        repo = self.merging()
+        for rel in _git_out(repo, "-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=U").splitlines():
+            for stage in "123":
+                blob = subprocess.run([*_git_cmd(repo), "show", f":{stage}:{rel}"], capture_output=True, check=True, timeout=60).stdout
+                Path(self.top, f"m{stage}").write_bytes(blob)
+            r = subprocess.run([*_git_cmd(repo), "merge-file", "-p", "--union", *(os.path.join(self.top, f"m{s}") for s in "213")],
+                               capture_output=True, check=True, timeout=60)
+            Path(repo, rel).write_bytes(r.stdout)
+        _git_out(repo, "add", "-A")
+        want = ("같은 Phase 행 P1(2번)", "같은 번호의 문서 T-02(2번)", "같은 과제 행 T-02(2번)", "같은 검증 줄 V-02(2번)", "VERSION 에 판이 2줄이다: 0.2.0 · 0.1.1")
+        self.assertIn("  1 ✓", self.fails(repo, *want))                          # 충돌 표시는 없다 — 표시만 보면 통과한다
+        self.commit(repo, "union")
+        self.fails(repo, *want)
+
+    def test_left_markers_fail(self):
+        """음성 대조 ③: 충돌 표시가 남은 결과. ``git add`` 하면 git 은 더 묻지 않는다."""
+        repo = self.merging()
+        left = self.text(repo, self.cl)
+        self.resolve(repo)
+        good = self.text(repo, self.cl)
+        for text in (left, left.replace("\n", "\r\n"), good + ">>>>>>> in\n", good + "=======\n", good + "||||||| 기점\n", good + "<<<<<<<<<< HEAD\n"):
+            Path(repo, self.cl).write_bytes(text.encode("utf-8"))
+            _git_out(repo, "add", "-A")
+            self.fails(repo, f"충돌 표시가 남은 파일 1개: {self.cl}")
+        self.put(repo, self.cl, good + "=" * 74 + "\n\n" + "=" * 8 + "\n")        # 구분선은 표시가 아니다
+        Path(repo, self.code).write_bytes(Path(repo, self.code).read_bytes() + "# 한글\n<<<<<<< HEAD\n".encode("cp949"))
+        _git_out(repo, "add", "-A")
+        self.fails(repo, f"충돌 표시가 남은 파일 1개: {self.code}")                # UTF-8 이 아닌 파일의 표시도 본다
+
+    def test_one_side_taken_whole(self):
+        repo = self.merging()
+        self.resolve(repo)
+        self.put(repo, self.code, self.at(self.ours, self.code))
+        _git_out(repo, "add", "-A")
+        rc, m, out = self.run_check(repo)
+        self.assertEqual((rc, m[9]), (0, ["⚠", "ℹ"]), out)                       # 코드는 게이트와 사람이 본다
+        self.assertIn(f"{self.code}(우리 쪽 그대로)", out)
+        self.put(repo, self.code, self.at(self.ours, self.code) + "# 풀면서 더한 줄\n")
+        self.put(repo, "src/one.py", "one = 1\n")
+        self.put(repo, "lib/one.py", "one = 2\n")                               # 같은 글이 다른 자리에 있어도 되돌린 파일은 되돌린 것이다
+        _git_out(repo, "add", "-A")
+        out = self.fails(repo, "결과가 기점 그대로인 파일 1개: src/one.py")        # 한쪽만 고친 파일을 되돌렸다
+        self.assertIn("«v9 = '들어온'»", out)
+        self.put(repo, "src/one.py", "one = 3\n")
+        self.put(repo, self.ver, "0.1.0\n")
+        self.edit(repo, self.cl, "## [Unreleased]\n", "## [Unreleased]\n\n## [0.3.0] - 2026-12-21\n")
+        _git_out(repo, "add", "-A")
+        out = self.run_check(repo)[2]
+        self.assertIn(f"⚠ CHANGELOG: {self.cl} — 한쪽의 [Unreleased] 글 2줄이 그쪽이 끊지 않은 판 절에 들어갔다", out)
+        self.assertIn("결과가 그 판과 다른 파일 1개: src/one.py", out)
+        self.assertIn("VERSION = 0.1.0 — 양쪽이 고쳤다", out)
+
+    def test_release_cut_and_late_text(self):
+        """한쪽이 판을 끊고 다른 쪽이 [Unreleased] 에 더했다. 더한 글이 끊은 판에 들어가면 알린다."""
+        x = mergecheck.Texts("## [Unreleased]\n\n- 앞 글\n", "## [Unreleased]\n\n## [0.2.0]\n\n- 앞 글\n", "## [Unreleased]\n\n- 앞 글\n- 늦은 글\n",
+                             "## [Unreleased]\n\n## [0.2.0]\n\n- 앞 글\n- 늦은 글\n")
+        self.assertEqual(mergecheck._mixed(x), ["- 늦은 글"])
+        self.assertEqual(mergecheck._mixed(mergecheck.Texts(x.base, x.theirs, x.ours, x.result)), ["- 늦은 글"])
+        good = mergecheck.Texts(x.base, x.ours, x.theirs, "## [Unreleased]\n\n- 늦은 글\n\n## [0.2.0]\n\n- 앞 글\n")
+        self.assertEqual((mergecheck._mixed(good), mergecheck.lost(good).sure), ([], ()))
+        tail = "\n## [0.1.0]\n\n- 나간 글\n"                                       # 이미 나간 판 절에 넣었다
+        out = mergecheck.Texts(*(t + tail for t in (x.base, x.base, x.theirs, x.base[:-1])))
+        out = mergecheck.Texts(out.base, out.ours, out.theirs, x.base + tail + "- 늦은 글\n")
+        self.assertEqual(mergecheck._mixed(out), ["- 늦은 글"])
+        cut = "## [Unreleased]\n\n## [0.2.0] - 2026-12-{}\n\n- 앞 글\n"                # 같은 판을 다른 날짜로 끊었다 — 하나를 고른다
+        got = mergecheck.lost(mergecheck.Texts(x.base, cut.format(20), cut.format(19), cut.format(20)))
+        self.assertEqual((got.sure, got.pick), ((), ("## [0.2.0] - 2026-12-19",)))
+
+    def test_version_marks(self):
+        """판 파일의 판정 다섯 — 한쪽만 올린 판은 그대로 남아야 한다."""
+        repo = self.copy()
+        _git_out(repo, "checkout", "-q", "-b", "v", self.base)
+        self.put(repo, "src/two.py", "two = 1\n")
+        self.commit(repo, "v")
+        subprocess.run([*_git_cmd(repo), "merge", "-q", "--no-ff", "--no-edit", "--no-commit", "main"], capture_output=True, timeout=60)
+        for text, mark, want in (("0.2.0\n", "✓", "VERSION = 0.2.0"), ("0.1.0\n", "✗", "한쪽만 고친 판 0.2.0"), ("\n", "✗", "이 비었거나"),
+                                 ("0.2.0\n0.1.0\n", "✗", "판이 2줄이다")):
+            self.put(repo, self.ver, text)
+            line = next(l for l in self.run_check(repo)[2].splitlines() if "판 파일" in l)
+            self.assertEqual(line[4:5], mark, line)
+            self.assertIn(want, line)
+        self.put(repo, self.ver, "0.2.0\n")
+        _git_out(repo, "add", "-A")
+        rel, ho = "src/two.py", self.text(repo, self.ho)                         # 한쪽만 고친 파일과 문서
+        os.remove(os.path.join(repo, rel))
+        self.fails(repo, f"결과가 기점 그대로인 파일 1개: {rel}")
+        _git_out(repo, "checkout", "v", "--", rel)
+        cl = self.text(repo, self.cl)
+        self.put(repo, self.cl, self.at(self.base, self.cl))
+        self.fails(repo, f"결과가 기점 그대로인 파일 1개: {self.cl}")
+        self.put(repo, self.cl, cl.replace(f"- 우리 변경: {OURS}\n", ""))
+        self.put(repo, self.ho, ho + handover.MARKER + "\n")
+        self.fails(repo, f"{self.cl} — 한쪽만 손댄 자리의 글 1줄이 결과에 없다", f"표식 {handover.MARKER} 이 2개다")
+        self.put(repo, self.ho, ho)
+        self.put(repo, self.cl, cl + "\n## [0.0.9] - 2026-01-01\n\n- 글\n\n## [0.0.9] - 2026-01-01\n")
+        self.fails(repo, "같은 판 절 0.0.9(2번)")
+
+    def test_lost_lines(self):
+        L = mergecheck.Lost
+        g = lambda b, o, th, r: mergecheck.lost(mergecheck.Texts(b, o, th, r))
+        none = L((), (), (), (), (), ())
+        pick = lambda *ls: L((), (), ls, (), (), ())
+        self.assertEqual(g("a\nb\nc\n", "a\nB\nc\n", "a\nb\nC\n", "a\nB\nC\n"), none)
+        self.assertEqual(g("a\nb\n", "a\nx\nb\n", "a\ny\nb\n", "a\nx\nb\n").sure, ("y",))            # 같은 자리에 끼워 넣은 글은 둘 다 남는다
+        self.assertEqual(g("a\nb\n", "a\nB1\n", "a\nB2\n", "a\nB1\n"), pick("B2"))         # 같은 줄을 고쳤다 — 고르는 자리
+        self.assertEqual(g("a\nb\nc\nd\n", "a\nd\n", "a\nb\nnew\nc\nd\n", "a\nd\n"), pick("new"))   # 지운 절 안에 더했다
+        self.assertEqual(g(None, "a\nb\n", "a\nc\n", "a\nb\n"), pick("c"))                # 양쪽이 저마다 만든 파일
+        self.assertEqual(g("", "| P5 | 같은 일 | 대기 |\n", "| P5 | 같은 일 | 완료 |\n", "| P5 | 같은 일 | 완료 |\n").sure, ())
+        self.assertEqual(g("", "| T-5 | 이 일 | 대기 |\n", "| T-5 | 저 일 | 대기 |\n", "| T-5 | 저 일 | 대기 |\n").sure, ("| T-5 | 이 일 | 대기 |",))
+        self.assertEqual(g("1. a\n", "1. a\n2. b\n", "1. a\n2. c\n", "1. a\n2. b\n3. c\n"), none)   # 순번을 다시 매겼다
+        self.assertEqual(g("a\nb\nc\n", "a\nb\nc\nx\n", "y\na\nb\nc\n", "y\na\nc\nx\n").gone, ("b",))       # 양쪽이 그대로 둔 줄
+        self.assertEqual(g("a\nb\nc\n", "a\nc\n", "a\nb\nc\ny\n", "a\nb\nc\ny\n").back, ("b",))             # 한쪽이 지운 줄이 되살아났다
+        twice = "x\na\nx\nb\n"                                                                          # 두 번 나오는 줄은 수로 센다
+        self.assertEqual(g(twice, twice, twice, "x\na\nb\n").gone, ("x",))
+        self.assertEqual(g(twice, "a\nx\nb\n", "x\na\nb\n", "a\nb\n"), none)                           # 저마다 하나씩 지웠다
+        self.assertEqual(g("x\na\n", "x\na\nx\n", "x\na\n", "x\na\n").sure, ("x",))
+        self.assertEqual(g("x\n", "x\na\nx\nb\nx\n", "", "a\nx\nb\nx\n"), none)                        # 한쪽은 지우고 다른 쪽은 둘을 더했다
+        head = "## P0. 바탕 ({})\n글\n"                                                                  # 한쪽만 고친 머리 — 다른 쪽이 그대로 둔 머리는 «고른 것» 이 아니다
+        self.assertEqual(g(head.format("진행"), "## S1. 새 (끝)\n우\n" + head.format("진행"), head.format("끝 · 🔴 1"), "## S1. 새 (끝)\n우\n" + head.format("진행")).sure,
+                         ("## P0. 바탕 (끝 · 🔴 1)",))
+        rows = ("| P5 | 일 | 대기 |", "| P5 | 일 | 완료 |")
+        self.assertEqual(g("", rows[0], rows[1], "").sure, rows)                                        # 같은 행의 두 판이 모두 없다
+        self.assertEqual(g("a\n", "a\n- T-2 를 본다\n", "a\n- T-7 을 본다\n", "a\n- T-2 를 본다\n").sure, ("- T-7 을 본다",))
+        self.assertEqual(g("a\n", "a\n- T-2 본다\n", "a\n- T-7 본다\n", "a\n- T-2 본다\n").pick, ("- T-7 본다",))    # 번호만 다른 줄
+        self.assertEqual(g("a\n", "a\n- T-2 본다\n", "a\n- T-7 본다\n", "a\n- T-2 본다\n- T-8 본다\n"), none)
+        rows = "| T-2 | 갑 |\n| T-3 | 을 |\n"                                                          # 번호를 잇달아 밀었다
+        self.assertEqual(g("", "| T-2 | 병 |\n", rows + "| T-2 | 대기 중 |\n", "| T-2 | 병 |\n| T-3 | 갑 |\n| T-4 | 을 |\n| T-3 | 대기 중 |\n").twice, ())
+        self.assertEqual(g("", "| ③ | P5 | 일 | 진행 |\n", "| ③ | P4 | 앞 | 대기 |\n| ④ | P5 | 일 | 완료 |\n",
+                           "| ③ | P4 | 앞 | 대기 |\n| ④ | P5 | 일 | 진행 · 완료 |\n").sure, ())              # 순번이 밀린 같은 행
+        rows = "| T-1 | 장비 | 대기 |\n| 시험대 | 하나 |\n"                                                                # 기점의 과제 행은 번호를 다시 매긴 문서에서도 센다
+        self.assertEqual(g(rows, rows + "| T-2 | 갑 |\n", rows + "| T-2 | 을 |\n", rows * 2 + "| T-2 | 갑 |\n| T-3 | 을 |\n").twice,
+                         ("| T-1 | 행 2개", "| 시험대 | 행 2개"))
+        long = "가" * 50
+        self.assertEqual(g(long, long, long, f"{long}\n{long}\n").twice, (long,))
+        self.assertEqual(g("", long, long, f"{long}\n{long}\n").maybe, (long,))
+        row = "| T-5 | 대기 | {} |\n"
+        self.assertEqual(g(row.format(1), row.format(2), row.format(3), row.format(2) + row.format(3)).twice, ("| T-5 | 행 2개",))
+
+    def test_marks_of_lost_text(self):
+        """빠진 글과 겹친 글은 문서에서 ✗ 다. 정당할 수 있는 것은 ⚠ 로 보인다."""
+        long = "가" * 50 + "\n"
+        for texts, mark, want in ((("a\n", "a\nx\n", "a\n", "a\n"), "✗", "한쪽만 손댄 자리"), ((long, long, long, long * 2), "✗", "겹친 글"),
+                                  (("a\nb\n", "a\nB1\n", "a\nB2\n", "a\nB1\n"), "⚠", "버린 것이 맞는지 본다"),
+                                  (("", long, long, long * 2), "⚠", "결과에 두 번 있다"), (("a\nb\n", "a\n", "a\nb\n", "a\nb\n"), "⚠", "되살아났다")):
+            items = mergecheck._lost_items(8, "t", "n", mergecheck.Texts(*texts), "✗")
+            self.assertEqual([(i.mark, want in i.detail) for i in items], [(mark, True)], items)
+
+    def test_moved_task(self):
+        """한쪽이 ``archive/`` 로 옮긴 과제를 다른 쪽이 고쳤다. 이름으로 짝짓는다."""
+        repo = self.copy()
+        old, new = "tasks/T-01-old.md", "tasks/archive/T-01-old.md"
+        _git_out(repo, "checkout", "-q", "-b", "mv", self.base)
+        self.put(repo, new, self.text(repo, old).replace("열림", "완료"))
+        os.remove(os.path.join(repo, old))
+        self.commit(repo, "archive")
+        _git_out(repo, "checkout", "-q", "-b", "ed", self.base)
+        self.edit(repo, old, "- 끝 줄\n", f"- 끝 줄\n- {THEIRS}\n")
+        self.commit(repo, "edit")
+        subprocess.run([*_git_cmd(repo), "merge", "-q", "--no-ff", "--no-edit", "--no-commit", "mv"], capture_output=True, timeout=60)
+        moved = self.at(self.base, old).replace("열림", "완료")
+        if os.path.exists(os.path.join(repo, old)):
+            os.remove(os.path.join(repo, old))
+        self.put(repo, new, moved + f"- {THEIRS}\n")
+        self.put(repo, old, moved)            # 옛 자리를 지우지 않았다
+        _git_out(repo, "add", "-A")
+        self.fails(repo, f"같은 번호의 문서 T-01(2번): {old} · {new}")
+        os.remove(os.path.join(repo, old))
+        for text, rc in ((moved + f"- {THEIRS}\n", 0), (moved, 1), (None, 1)):
+            if text:
+                self.put(repo, new, text)
+            else:
+                os.remove(os.path.join(repo, new))
+            _git_out(repo, "add", "-A")
+            got, _m, out = self.run_check(repo)
+            self.assertEqual(got, rc, out)
+
+    def test_deleted_files(self):
+        """한쪽이 지운 파일 — 다른 쪽이 고쳤으면 ⚠, 그대로면 빠진 것이 아니다."""
+        repo = self.copy()
+        _git_out(repo, "checkout", "-q", "-b", "rm", self.base)
+        for rel in (self.code, "tasks/T-01-old.md"):
+            os.remove(os.path.join(repo, rel))
+        self.commit(repo, "rm")
+        subprocess.run([*_git_cmd(repo), "merge", "-q", "--no-ff", "--no-edit", "--no-commit", "main"], capture_output=True, timeout=60)
+        _git_out(repo, "add", "-A")
+        rc, _m, out = self.run_check(repo)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("src/a.py — 우리 쪽에는 글이 없고(지웠거나 옮겼거나 UTF-8 글이 아니다) 다른 쪽은 고쳤다. 결과에는 있다", out)
+        self.assertNotIn("T-01", "".join(l for l in out.splitlines() if l[4:5] in "✗⚠"))
+        _git_out(repo, "commit", "-q", "-m", "m")
+        _git_out(repo, "checkout", "-q", "-b", "ed", self.base)
+        self.edit(repo, "tasks/T-01-old.md", "- 끝 줄\n", f"- 끝 줄\n- {THEIRS}\n")
+        self.commit(repo, "edit")
+        _git_out(repo, "checkout", "-q", "rm")
+        _git_out(repo, "reset", "-q", "--hard", "HEAD^1")
+        subprocess.run([*_git_cmd(repo), "merge", "-q", "--no-ff", "--no-edit", "ed"], capture_output=True, timeout=60)
+        os.remove(os.path.join(repo, "tasks", "T-01-old.md"))
+        _git_out(repo, "add", "-A")
+        self.fails(repo, "결과에 없는 문서 T-01-old.md")                          # 다른 쪽이 고친 과제다
+
+    def test_not_a_merge(self):
+        repo = self.copy()
+        find = lambda rev=None: mergecheck.find(repo, rev)
+        for rev in (None, "HEAD", self.base):
+            with self.assertRaisesRegex(mergecheck.MergeError, "squash 와 rebase"):
+                find(rev)
+        tree_id = _git_out(repo, "rev-parse", "HEAD^{tree}")
+        three = _git_out(repo, "commit-tree", tree_id, "-p", self.ours, "-p", self.theirs, "-p", self.base, "-m", "o")
+        with self.assertRaisesRegex(mergecheck.MergeError, "부모가 3개"):
+            find(three)
+        lone = _git_out(repo, "commit-tree", tree_id, "-m", "lone")
+        two = _git_out(repo, "commit-tree", tree_id, "-p", self.ours, "-p", lone, "-m", "unrelated")
+        self.assertIsNone(find(two).base)
+        self.assertIn("이력이 이어지지 않는다", mergecheck.render_head(find(two)))
+        self.assertEqual(self.run_check(repo, two)[0], 0)
+        r = _run(["merge", "check", "nosuch"], repo)
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        for name, what in (("rebase-merge", "rebase"), ("REVERT_HEAD", "revert"), ("SQUASH_MSG", "squash 머지")):
+            at = Path(repo, ".git", name)
+            at.write_text("x\n", encoding="utf-8")
+            with self.assertRaisesRegex(mergecheck.MergeError, f"머지가 아니라 {what} 을"):
+                find()
+            at.unlink()
+        subprocess.run([*_git_cmd(repo), "cherry-pick", "in"], capture_output=True, timeout=60)
+        with self.assertRaisesRegex(mergecheck.MergeError, "cherry-pick 을"):
+            find()
+
+    def test_outside_and_untracked_documents_are_not_ok(self):
+        """대 보지 못한 문서를 ✓ 로 내지 않는다."""
+        repo = self.merging()
+        self.resolve(repo)
+        _git_out(repo, "add", "-A")
+        out_doc = os.path.join(self.top, "plan.md").replace("\\", "/")
+        _w(out_doc, self.text(repo, self.plan))
+        self.put(repo, "docs/local.md", self.text(repo, self.ho))
+        text = self.text(repo, ".cld/config.toml").replace(f'"{self.plan}"', f'"{out_doc}"').replace(f'"{self.ho}"', '"docs/local.md"')
+        self.put(repo, ".cld/config.toml", text)
+        _rc, m, out = self.run_check(repo)
+        self.assertEqual((m[2], m[3]), (["ℹ"], ["ℹ"]), out)
+        self.assertIn("설정 루트 밖의 문서라 보지 않았다: plan.md", out)
+
+    def test_guard_lets_the_merge_commit_through(self):
+        """④ 머지 중인 작업 트리의 커밋은 허용 판정을 지나고 머지 커밋이 된다. 머지 명령은 여전히 막힌다."""
+        repo = self.merging()
+        self.edit(repo, ".cld/config.toml", "\ngit_write = true", "\nallow_commit = true\ngit_write = true")
+        self.resolve(repo)
+        self.put(repo, "m.txt", "merge: in\n")
+
+        def refused(cmd: str) -> bool:
+            ev = {"cwd": repo, "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": cmd}}
+            r = _run(["hook", "pre-bash"], repo, json.dumps(ev))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return '"deny"' in r.stdout
+
+        for cmd in ('git add -A; git commit -F "m.txt"', "git show :2:VERSION", "git ls-files -u", "git --no-pager log --oneline HEAD...MERGE_HEAD -- VERSION"):
+            self.assertFalse(refused(cmd), cmd)
+        for cmd in ("git merge in", "git merge --continue", "git merge --abort", "git commit --no-edit", "git checkout --ours -- VERSION"):
+            self.assertTrue(refused(cmd), cmd)
+        _git_out(repo, "add", "-A")
+        _git_out(repo, "commit", "-q", "-F", "m.txt")
+        self.assertEqual(_git_out(repo, "rev-parse", "HEAD^1", "HEAD^2").split(), [self.ours, self.theirs])
+        self.assertEqual(self.run_check(repo)[0], 0)
+        self.put(repo, ".cld/config.toml", "<<<<<<< HEAD\n" + self.text(repo, ".cld/config.toml"))       # 설정이 충돌 중이면 닫힌다
+        self.assertTrue(refused('git add -A; git commit -F "m.txt"'))
+
+
+class TestS17Skill(unittest.TestCase):
+    """S17(0.6.0) ④: 스킬 ``cld-merge`` 가 들어갈 자리와 안내하는 명령."""
+
+    def test_registered_everywhere(self):
+        for rel, want in (("README.md", "| 머지 충돌 풀기 | `cld-merge` |"), ("README.md", "| `merge check [<머지 커밋>]` |"),
+                          ("templates/AGENTS-cld.md", "| `cld-merge` |"), ("rules/cld-process.md", "`cld-merge`"),
+                          ("rules/cld-git.md", "`cld-merge`"), ("skills/cld-implement/SKILL.md", "`cld-merge`"), ("skills/cld-master/SKILL.md", "`cld-merge`")):
+            self.assertIn(want, Path(ROOT, rel).read_text(encoding="utf-8"), rel)
+        with tempfile.TemporaryDirectory(prefix="cld_s17i_", ignore_cleanup_errors=True) as t:
+            r = _install(t, "--codex", "--cursor")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            for rel in (".claude/skills/cld-merge/SKILL.md", ".agents/skills/cld-merge/SKILL.md", ".cursor/rules/cld-merge.mdc", ".cld/harness/cldlib/mergecheck.py"):
+                self.assertTrue(os.path.isfile(os.path.join(t, rel)), rel)
+            self.assertIn("`cld-merge`", Path(t, "AGENTS.md").read_text(encoding="utf-8"))
+
+    def test_every_document_has_a_way_and_commands_parse(self):
+        text = Path(ROOT, "skills", "cld-merge", "SKILL.md").read_text(encoding="utf-8")
+        for doc in ("인수인계", "Phase 표", "CHANGELOG", "`VERSION`", "과제 문서와 인덱스", "검증 장부", "세션 프롬프트"):
+            self.assertRegex(text, rf"(?m)^\| [^|]*{re.escape(doc)}[^|]* \| \S")
+        for args in (["merge", "check"], ["merge", "check", "abc"], ["check", "--base", "abc"], ["gates", "run", "--out", "x"], ["prompt", "build", "P1"]):
+            cli.build_parser().parse_args(args)
+        for word in ("merge=union", "풀기 전에", "git merge --abort", "git commit -am"):
+            self.assertIn(word, text)
 
 
 if __name__ == "__main__":
