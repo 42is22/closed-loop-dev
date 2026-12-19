@@ -22,9 +22,10 @@ cld 는 이 저장소가 쓰는 폐루프 개발 도구 closed-loop-dev 의 줄�
 Claude Code 는 규칙과 훅을 자동으로 받는다. 다른 에이전트는 아래를 직접 한다.
 
 - 시작할 때 `python .cld/harness/cld.py status` 로 상태를 본다. 이어서 `.claude/rules/cld-*.md` 를 읽는다.
+- 스킬 · 규칙 · 문서는 BOM 없는 UTF-8 이다. Windows PowerShell 5.1 의 `Get-Content` 는 그냥 읽으면 한글이 깨진다. `Get-Content -Encoding UTF8` 로 읽는다.
 - cld 의 git 가드 훅은 Claude Code 용이다. 훅이 막아 주지 않는다고 보고, 규칙이 금지한 git 명령은 스스로 실행하지 않는다.
 - 스킬이 부르는 서브에이전트 `cld-reviewer` · `cld-refuter` 의 지시문은 `.claude/agents/` 에 있다. 같은 이름의 서브에이전트가 없으면 그 파일을 읽어 지시문으로 쓴다.
 - 스킬에 나오는 Claude Code 도구 이름은 자기 도구의 같은 기능으로 바꿔 읽는다. 같은 기능이 없으면 그 단계를 하지 못했다고 적는다.
 
-스킬을 고칠 때는 본문만 고친다. 안내 파일과 이 절은 `cld.py init --upgrade-copies` 가 맞춘다.
+본문 · 안내 파일 · 이 절은 closed-loop-dev 클론의 `harness/cld.py init --target <저장소> --upgrade-copies` 가 그 판의 원본으로 맞춘다. 이 저장소에서 고친 스킬 본문도 원본으로 바뀐다. 옛 글은 `.cldbak` 에 남으므로 고친 것은 그 뒤에 다시 합친다.
 <!-- cld:agents-end -->

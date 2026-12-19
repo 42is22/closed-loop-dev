@@ -62,13 +62,13 @@ flowchart LR
 
 ## GitHub 이슈 접수 — 바깥에서 온 일을 받을 때
 
-현장 펀치 · 버그 제보처럼 바깥에서 온 일은 GitHub 이슈로 받을 수 있다. 선택 기능이다. 설정에 `[issues] repo = "<owner>/<name>"` 을 적으면 켜지고, 적지 않으면 아무것도 달라지지 않는다. `gh` 명령과 로그인이 필요하다.
+현장 펀치 · 버그 제보처럼 바깥에서 온 일은 GitHub 이슈로 받을 수 있다. 선택 기능이다. 설정의 `[issues]` 표 아래 줄에 `repo = "<owner>/<name>"` 을 적으면 켜지고, 적지 않으면 아무것도 달라지지 않는다. `gh` 명령과 로그인이 필요하다.
 
 - 이슈는 접수함이다. 과제 문서를 대신하지 않는다. 제보 원문 · 대화 · 담당 · 열림과 닫힘은 이슈에, 확인된 사실 · 트리거 · 판정은 과제 문서에 둔다.
 - 마스터 세션이 스킬 `cld-issue` 로 열린 이슈를 읽고 등급과 간 곳을 정한다. 결과는 과제 인덱스의 «이슈 접수» 표에 적는다. 작은 펀치는 과제 문서를 만들지 않고 이슈로만 끝낸다.
 - GitHub 에 쓰는 일(이슈 만들기 · 답글 · 라벨 · 닫기)은 초안을 보이고 사용자 확인을 받은 뒤에만 한다.
 - 커밋 메시지 끝의 `Closes #N` · `Refs #N` 이 커밋과 이슈를 잇는다(규칙 `cld-git`). 커밋과 푸시는 그대로 사용자가 한다.
-- 이미 깐 저장소는 스킬을 올리고(`--upgrade-copies`), 과제 인덱스에 «이슈 접수» 절을 손으로 더한다. 규칙 `cld-process` · `cld-git` 은 `doctor` 의 «다름» 을 보고 합친다.
+- 이미 깐 저장소는 하네스와 스킬을 함께 올리고(`--upgrade-harness --upgrade-copies`), 과제 인덱스에 «이슈 접수» 절을 손으로 더한다. 스킬만 올리면 하네스 사본이 옛 판이라 `[issues]` 를 읽지 않는다. 규칙 `cld-process` · `cld-git` 은 `doctor` 의 «다름» 을 보고 합친다.
 
 ## 왜 이렇게 하나 — 원칙 여섯
 
@@ -227,7 +227,7 @@ python "<새 closed-loop-dev>/harness/cld.py" init --target <저장소> --upgrad
 |---|---|---|
 | 스킬 `cld-issue` · 설정 `[issues] repo` | GitHub 이슈를 접수함으로 읽고 거른다. 설정이 없으면 꺼져 있다 | 1 · 3 |
 | `status` · 세션 시작 안내 | «위치» 줄(브랜치 · 딸린 워크트리면 주 작업 폴더) | 1 |
-| 규칙 `cld-process` · `cld-git` | 마스터 세션 판별 넷 · 마스터 세션 할 일 13 · 이슈의 SSOT 행 · 원격을 바꾸는 `gh` 명령 금지 | 2 |
+| 규칙 `cld-process` · `cld-git` | 마스터 세션 판별 넷 · 마스터 세션 할 일 13 · 이슈의 SSOT 행 · 커밋 메시지의 `Closes #N` · `Refs #N` 기준 · 원격을 바꾸는 `gh` 명령 금지 | 2 |
 | 틀 | 과제 인덱스의 «이슈 접수» 절 · 과제 서식의 «이슈» 줄 | 3 |
 | `install.py --codex` · `doctor` 의 Codex 행 | `.agents/skills/cld-*` 안내 파일과 `AGENTS.md` 의 «cld 스킬» 절 | 4 |
 
@@ -235,8 +235,8 @@ python "<새 closed-loop-dev>/harness/cld.py" init --target <저장소> --upgrad
 
 1. 하네스와 사본을 올린다. 새 판 도구로 `doctor` 를 돈 뒤 `init --target <저장소> --upgrade-harness --upgrade-copies` 를 돈다. 복사 설치는 이때 `.claude/skills/cld-issue/` 가 더해진다. 플러그인 설치는 플러그인을 올린 뒤 하네스 사본도 올린다(`--upgrade-harness`).
 2. 규칙은 `doctor` 의 «다름» 목록을 보고 손으로 합친다. 손으로 고친 흔적이 없으면 `--force-rules` 로 바꾼다. 저장소의 다른 문서에 «프롬프트(`cld-head`) 없이 연 세션은 마스터 세션이다» 를 옮겨 적었으면 그 문장도 고친다. 작업 배정을 받은 세션은 마스터 세션이 아니다(`cld-process` «세션 종류»).
-3. 이슈를 받으려면 설정에 `[issues] repo = "<owner>/<name>"` 을 적고, 과제 인덱스에 «이슈 접수» 절을 손으로 더한다(틀은 `templates/tasks-README.md`). `gh auth status` 로 로그인을 확인한다. 쓰지 않으면 할 일이 없다.
-4. Codex 처럼 `.agents/skills` 와 `AGENTS.md` 를 읽는 도구를 함께 쓰면 복사 설치 저장소에서 `install.py --target <저장소> --codex` 를 돈다. `.agents/skills/cld-*` 를 손으로 만들어 둔 저장소는 1 이 그 파일을 원본 꼴로 바꾼다(`.cldbak`). 손으로 쓴 «cld 스킬» 절은 앞뒤를 표식으로 감싸고 `--upgrade-copies` 를 돌면 그 자리에서 틀로 바뀐다. 플러그인 설치 저장소에서는 쓰지 않는다. `install.py` 는 스킬 사본과 훅도 함께 깔아 플러그인과 겹친다.
+3. 이슈를 받으려면 설정에 `[issues]` 표를 더하고 그 아래 줄에 `repo = "<owner>/<name>"` 을 적는다. 한 줄로 붙여 쓰면 설정 오류다. 과제 인덱스의 «이슈 접수» 절(틀은 `templates/tasks-README.md`)과 과제 서식의 «이슈» 줄(틀은 `templates/task-TEMPLATE.md`)은 손으로 더한다. `gh auth status` 로 로그인을 확인한다. 쓰지 않으면 할 일이 없다.
+4. Codex 처럼 `.agents/skills` 와 `AGENTS.md` 를 읽는 도구를 함께 쓰면 복사 설치 저장소에서 `install.py --target <저장소> --codex` 를 돈다. 훅 없이 깐 저장소는 `--no-hooks` 도 준다. `.agents/skills/cld-*` 를 손으로 만들어 둔 저장소는 1 이 그 파일을 원본 꼴로 바꾸고(`.cldbak`), 빠진 안내 파일과 `AGENTS.md` 의 «cld 스킬» 절도 더한다. `.agents/skills` 를 `.claude/skills` 로 잇는 폴더 링크로 둔 저장소는 1 앞에 링크를 끊는다(«한계 · 주의»). 손으로 쓴 «cld 스킬» 절은 앞뒤를 표식으로 감싸고 `--upgrade-copies` 를 돌면 그 자리에서 틀로 바뀐다. 플러그인 설치 저장소에서는 쓰지 않는다. `install.py` 는 스킬 사본과 훅도 함께 깔아 플러그인과 겹친다.
 
 ### C. 기존 문서가 있는 저장소(도입)
 
@@ -275,7 +275,7 @@ Python 3.11+ 표준 라이브러리만 쓴다. 대상 저장소에서 `python .c
 | 명령 | 하는 일 |
 |---|---|
 | `--set <셋>` (명령 앞) | 문서 셋을 고른다. `status` · `prompt` · `handover` · `check` 가 쓴다. 없으면 기본 셋(`[docs]`) — `status` 는 활성 셋 전부 |
-| `status [--short]` | 위치(브랜치 · 딸린 워크트리면 주 작업 폴더) · 셋마다 Phase 표(완료 · 다음) · 긴 꼴은 문서 자리(결정 기록 포함) · 인수인계 맨 위 항목과 그 판정 줄 · 다음 Phase 의 프롬프트 절 유무 · 못 읽는 머리 · 일정 표의 목표일 지남(⚠) · 바깥 대기 표의 처리 전 건수와 가장 오래된 요청. 셋 묶음 뒤에 검증 장부 한 줄(«직전 V-NN 뒤 커밋 N개(코드 M개)» · 장부가 없으면 ℹ) |
+| `status [--short]` | 위치(브랜치 · 딸린 워크트리면 주 작업 폴더) · 셋마다 Phase 표(완료 · 다음) · 긴 꼴은 문서 자리(결정 기록 포함) · 인수인계 맨 위 항목과 그 판정 줄 · 다음 Phase 의 프롬프트 절 유무 · 못 읽는 머리 · 일정 표의 목표일 지남(⚠) · 바깥 대기 표의 처리 전 건수와 가장 오래된 요청. 셋 묶음 뒤에 이슈 접수 저장소(설정 `[issues] repo` 가 있을 때)와 검증 장부 한 줄(«직전 V-NN 뒤 커밋 N개(코드 M개)» · 장부가 없으면 ℹ) |
 | `prompt build <id> [--mode 🔴\|🟡\|🟢] [--out f]` | 머리 + 공통 블록 + Phase 블록(+ 🔴 · 🟡 면 다중 에이전트 블록). 머리 열 줄 초과 · 🟢/🟡 의 울트라코드 낱말 · 블록 누락을 막는다. 머리 첫 줄의 모드 이모지가 고른 모드와 다르면 첫 줄을 고른 모드로 맞추고 알린다. 기본 셋이 아니면 기본 머리에 셋 안내 줄을 넣는다. 조립본이 `total_warn_lines` 를 넘거나 그 셋의 세 문서에 커밋 안 된 변경이 있으면(문서가 든 git 저장소 기준) stderr 로 경고한다 |
 | `handover new --phase <id> --title <t>` · `handover check [--phase id]` | 맨 위에 네 칸 틀 · 네 칸 유무 · 순서 · 빈 칸 · 자리표시 · 판정 줄(`require_verdict`) · 필수 줄(`required_lines`) · 줄 수 · 글자 수 · 머리 길이 · 못 읽는 머리. 커밋 단계는 `--phase "P4 C2"` |
 | `check [--phase id] [--gates d]` | 끝내기 점검(읽기만) — 아래 «끝내기 · 출하 점검». ✗ 가 있으면 exit 1 |
@@ -471,6 +471,8 @@ pytest 는 `count = '(\d+) passed'` · `count_min = 1` 이면 된다. 모두 건
 - `.cld/config.toml` 이 깨지면 하네스 명령은 멈추고(exit 2), git 가드는 기본 규칙(`git_write = true` · `extra_deny` 없음)으로 돈다. 세션 시작 훅이 그 오류를 모델 문맥과 사용자 화면(systemMessage)에 알린다. 세션 도중 깨지거나 `cd` 로 들어간 저장소의 설정이 깨졌으면 멈출 때 훅이 세션마다 한 번 사용자 화면에 알린다(0.4.1 · 0.4.0 까지는 모델 문맥뿐이었다). UTF-8 이 아닌 파일(Windows PowerShell 5.1 의 `Set-Content` · `Out-File` 기본값) · BOM 이 붙은 UTF-8(5.1 의 `-Encoding UTF8`)과 `git_write` 의 참 · 거짓이 아닌 값(`""` · `0`) · 목록 키의 문자열 · 꼴이 틀린 게이트 칸도 깨진 설정이다. 게이트의 `expect` 도 0.3.1 부터 읽을 때 꼴을 본다(문자열이 아닌 값(목록 · 수 등) · 틀린 정규식은 설정 오류). 0.3.0 까지는 목록 `expect` 가 글자 클래스 정규식이 되어 그 글자(빈칸 · 따옴표 등) 하나만 있어도 통과했고, 틀린 정규식은 트레이스백(exit 1)이었다. 깨진 설정에서는 `extra_deny` 가 돌지 않는다.
 - 문서 셋이 여럿이면 세션 시작 훅은 활성 셋을 모두 보이고 4,000자에서 자른다. 잘리면 뒤쪽 셋이 빠진다. 검증 장부 줄과 꼬리 안내는 남긴다. 멈출 때 훅은 활성 셋의 인수인계 가운데 하나라도 바뀌었으면 알리지 않는다. 추적 중인 인수인계는 git status 목록으로 본다. 추적하지 않는 인수인계(`.gitignore` 된 것 · 아직 add 하지 않은 것)와 저장소 밖 인수인계는 mtime 으로 본다(바뀐 코드 파일 가운데 가장 이른 mtime 보다 뒤면 고쳤다). 그래서 인수인계를 코드보다 먼저 고친 세션과 코드를 지우기만 한 세션에도 알린다. 0.4.0 은 무시된 인수인계를 고쳐도 알렸고, add 하지 않은 인수인계는 고치지 않아도 알리지 않았다. 설정 루트가 git 최상위의 하위 폴더면 바뀐 파일은 설정 루트 기준이고 그 밖의 파일은 뺀다(0.4.1 · 0.4.0 은 최상위 기준이라 `code_paths` 에 맞지 않아 알리지 않았다). `core.ignorecase` 면 그 폴더의 디스크 대소문자가 색인과 달라도 맞춘다(`verify scope` 도 같다 · S10 검토). `gates --changed` · `gates plan` 도 0.4.1 부터 같다(T-53). 다만 `--tree` · `--overlay` · `cld.py tree` 는 그 폴더의 디스크 대소문자가 색인과 다르면 `git archive` 가 빈 트리를 내어 exit 2 다(«not a gzip file» · 원인을 가리키지 않는다).
 - 하네스는 GitHub 에 접속하지 않는다. `status` 의 «이슈 접수» 줄은 설정 값만 보이고 열린 이슈 수를 모른다. git 가드는 `gh` 명령을 보지 않는다. `gh pr merge` 는 푸시 없이 기본 브랜치를 바꾸므로 규칙 `cld-git` 이 금지한다. 더 막으려면 `[guard] extra_deny` 에 정규식을 적는다.
+- `.agents/skills` 와 `.claude/skills` 가 폴더 링크(정션 · 심볼릭 링크)로 같은 곳이면 `init --upgrade-copies` 와 `install.py --codex --force` 가 스킬 본문을 안내 글로 덮는다(0.5.0 · 과제 T-67). `doctor` 는 원인을 알리지 않고 같은 명령을 다시 권한다. 올리기 전에 링크를 끊는다. 이미 덮였으면 링크를 끊고 `--upgrade-copies` 를 다시 돈다.
+- `status` 는 git 출력을 임시 파일로 받는다. 쓸 수 있는 임시 폴더가 없으면 «No usable temporary directory» 로 끝나고 상태를 내지 않는다(과제 T-68). Codex 의 읽기 전용 샌드박스가 그렇다. 그때는 마스터 플랜의 Phase 표와 인수인계 맨 위 항목을 직접 읽는다.
 - 훅은 `python` 을 부른다. PATH 에 Python 3.11+ 가 없으면 가드가 열린다. 훅 셸마다 보이는 것이 다르다. Git Bash 는 exit 127(막지 않는 오류 · 오류 표시)이다. PowerShell 은 PreToolUse 꼬리(`; exit $LASTEXITCODE`) 때문에 exit 0 이 되어 오류 표시도 없다(받아들인 한계 · 사용자 결정 2026-12-11). PowerShell 7.7 과 Windows PowerShell 5.1 이 같다(S10 실측). 세션 시작 · 멈춤 훅은 두 셸 모두 막지 않는 오류로 보인다. Windows 에서 훅은 Git Bash 가 있으면 Git Bash 로, 없으면 PowerShell 로 돈다. Claude Code 는 Git Bash 를 PATH 가 아니라 정한 자리(`CLAUDE_CODE_GIT_BASH_PATH` · `C:\Program Files\Git\bin\bash.exe` · `(x86)` · PATH 의 git 기준 `..\..\bin\bash.exe`)에서 찾고, PowerShell 은 pwsh 7 을 먼저 찾는다(Claude Code 2.1.229 ~ 2.1.233 에서 확인).
 - 복사 설치에서 하네스 사본(`.cld/harness`)이 없으면 PreToolUse 훅은 두 셸 모두 exit 2(막는 오류)다(0.4.1). 셸 도구 · worktree 도구와 모든 Agent 호출(격리하지 않은 것도)이 막히고, 사유(파일을 못 연다)가 보인다. 격리하지 않은 Agent 호출을 일찍 끝내는 판정은 하네스가 열려야 돌기 때문이다. 0.4.0 까지 PowerShell 훅 셸은 그 exit 2 를 1(막지 않는 오류)로 바꿔 가드가 조용히 열렸다. PreToolUse 명령의 꼬리가 exit 코드를 그대로 전한다. 세션 시작 · 멈춤 훅에는 꼬리가 없다(막지 않는 오류로 보인다). `doctor` 의 하네스 판 행이 사본 없음을 알린다.
 - 훅 명령의 경로는 중괄호 꼴(`${CLAUDE_PLUGIN_ROOT}` · `${CLAUDE_PROJECT_DIR}`)이다. Claude Code 는 PowerShell 훅에서 이 꼴을 `${env:…}` 로 바꿔 준다. 0.2.2 까지의 복사 설치는 맨 `$CLAUDE_PROJECT_DIR` 을 썼다. PowerShell 은 맨 꼴을 빈 값으로 읽는다. 그래서 Git Bash 가 없는 Windows 에서는 SessionStart · PreToolUse · Stop 훅이 막지 않는 오류로 조용히 실패하고 가드가 열렸다(0.1.0 부터 · V2 🔴). `--upgrade-copies` 나 `scripts/install.py` 를 다시 돌면 cld 훅 명령을 중괄호 꼴로 고친다. 0.4.1 부터는 PreToolUse 명령 끝에 꼬리 `; exit $LASTEXITCODE` 를 붙이고, 갱신이 맨 꼴과 꼬리를 함께 고친다. 맨 꼴에 꼬리만 붙으면 PowerShell 에서 모든 셸 도구가 막힌다. `doctor` 의 훅 행은 맨 꼴 · 꼬리 없는 cld 명령을 옛 꼴로 알린다.
