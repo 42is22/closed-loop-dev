@@ -4,8 +4,9 @@
     session-start : 설정이 있으면 활성 문서 셋마다 폐루프 상태를 추가 문맥으로 넣는다(``CONTEXT_MAX`` 자 안쪽).
                     설정을 못 읽으면 그 오류를 넣고 사용자 화면(systemMessage)에도 띄운다(T-40 ③).
     pre-bash      : Bash · PowerShell 도구에서 에이전트의 git 쓰기(commit · push · tag 만들기 · reset …)를 거부한다
-                    (설정 guard.git_write). EnterWorktree 도구와 isolation 이 worktree · remote 인 Agent 호출도
-                    거부한다(T-47). 설정이 깨졌으면 기본 규칙(git_write=true · extra_deny 없음)으로 돈다.
+                    (설정 guard.git_write). gh 로 하는 머지도 거부한다. 설정이 연 커밋 · 푸시(allow_commit · push_branches)는
+                    ``gitallow`` 가 명령 전체를 다시 읽어 통과시킨다(0.6.0). EnterWorktree 도구와 isolation 이 worktree · remote 인 Agent 호출도
+                    거부한다(T-47). 설정이 깨졌으면 기본 규칙(git_write=true · 커밋 · 푸시 닫힘 · extra_deny 없음)으로 돈다.
     stop          : 코드가 바뀌었는데 활성 셋의 인수인계가 하나도 안 바뀌었으면 사용자에게 알린다(막지 않는다).
                     추적 중인 인수인계는 git status 로, 추적하지 않거나 저장소 밖인 인수인계는 mtime 으로 본다
                     (바뀐 코드 파일 가운데 가장 이른 mtime 보다 뒤면 고쳤다). 설정을 못 읽으면 세션마다 한 번 알린다.
@@ -23,6 +24,7 @@
 from __future__ import annotations
 
 import bisect
+import itertools
 import json
 import os
 import re
@@ -34,6 +36,7 @@ from dataclasses import dataclass
 from typing import Literal, Optional
 
 from . import config as cfgmod
+from . import gitallow
 from . import status as statusmod
 
 # 에이전트가 하지 않는 git 하위 명령(작업 트리 · 이력 · 원격을 바꾼다)
@@ -145,6 +148,12 @@ MAX_HEAD_ARGS = 50_000       # 한 판에서 셸 낱말 머리들이 훑는 인�
 # (remote 는 원격 환경을 못 쓰면 worktree 로 떨어진다). 매처(hooks.json · copies.NEEDED_MATCHERS)와 함께 고친다
 AGENT_TOOLS = {"Agent"}
 AGENT_ISOLATION = ("worktree", "remote")
+GH_VALUE_OPTS = {"-R", "--repo", "--hostname"}      # 하위 명령 앞에 올 수 있는 gh 의 값 옵션
+GH_METHOD_RE = re.compile(r"(?:-[A-Za-z]*X|--method)=?(.*)", re.S)
+GH_FIELD_RE = re.compile(r"-[fF]|--(?:raw-)?field|--input")
+GH_MERGE_PATH_RE = re.compile(r"(?:^|/)(?:pulls/[^/\s]+/merge|merges)/?(?:\?\S*)?[)}]*$")
+GH_MERGE_SUBST_RE = re.compile(r"(?:^|[/\s])pulls/(?:\$\(.*\)|`.*`)/merge(?![\w/-])", re.S)   # 번호 자리의 치환은 빈칸에서 여러 토큰으로 잘린다
+GH_MERGE_MUTATION_RE = re.compile(r"\b(?:mergePullRequest|enablePullRequestAutoMerge|enqueuePullRequest|mergeBranch)\b")
 CONFIG_WRITE_SUB = {"edit", "set", "unset", "rename-section", "remove-section"}   # git 2.46+ 의 config 하위 명령
 PS_NO_VALUE = {"-noprofile", "-nop", "-noninteractive", "-noni", "-nologo", "-nol", "-noexit", "-noe", "-sta", "-mta", "-login", "-l"}
 PS_MAX_CANDIDATES = 8                # PowerShell 위치 인자 후보 상한. 넘으면 거부한다(닫히는 쪽 · 후보마다 남은 글을 다시 보는 시간을 막는다)
@@ -1190,7 +1199,7 @@ def _heads(toks: list[str], ps: bool = True, strict: bool = False) -> set[int]:
             skip -= 1
             continue
         if wrap:
-            if _exe(t) == "git" or _exe(t) in words:
+            if _exe(t) in ("git", "gh") or _exe(t) in words:
                 out.add(i)
             continue
         if expect and _redirect_span(t):
@@ -1469,6 +1478,10 @@ def _scan(toks: list[str], origin: list[int], raw: list[str], bare: list[str], d
                 reason = git_write_reason(inner, depth + 1, SHELL_KIND[name], walk) if inner else None
                 if reason:
                     return reason
+        if name == "gh" and at_head:
+            reason = _gh_reason(raw[origin[i] + 1:origin[i] + 1 + MAX_REST])
+            if reason:
+                return reason
         if name == "git" and at_head:
             # 날 토큰만 건너뛴 판 · 괄호 짝을 맞춘 판 — 어느 쪽이든 걸리면 낸다(닫히는 쪽). 자리가 같으면 한 번만 본다(T-20)
             flat, deep = (_git_sub(toks, origin, bare, i, nested, subs) for nested in (False, True))
@@ -1607,6 +1620,36 @@ def _git_reason(toks: list[str], origin: list[int], bare: list[str], j: int, ps:
     return None
 
 
+def _gh_reason(args: list[str]) -> Optional[str]:
+    """``gh`` 뒤 날 토큰이 머지면 그 사유(0.6.0). ``gh pr merge`` 와 ``gh api`` 의 머지만 본다 — 푸시 없이 기본 브랜치를 바꾼다.
+
+    ``gh api`` 는 엔드포인트(``…/pulls/<번호>/merge`` · ``…/merges``)와 GraphQL 머지 변이를 본다. 읽기(GET)는 통과시킨다.
+    방식을 적지 않으면 gh 는 값(``-f`` · ``-F`` · ``--input``)이 있을 때 POST 로 보낸다. 파일로 준 질의(``-F query=@f``)는 못 본다.
+    값 안의 머지 경로(댓글 본문)도 막는다. 날 토큰으로는 엔드포인트 자리를 가리지 못한다(닫히는 쪽).
+    """
+    args = [a.strip("'\"") for a in itertools.takewhile(lambda a: a not in SEPARATORS, args)]
+    words: list[str] = []
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a.startswith("-"):
+            skip = a in GH_VALUE_OPTS
+        else:
+            words.append(a.rstrip(")}"))
+    if words[:2] == ["pr", "merge"]:
+        return None if args[:3] in (["pr", "merge", "--help"], ["pr", "merge", "-h"]) else "gh pr merge(머지)"
+    if words[:1] != ["api"]:
+        return None
+    if any(a.rstrip(")}").endswith("graphql") for a in args) and any(GH_MERGE_MUTATION_RE.search(a) for a in args):
+        return "gh api(GraphQL 머지)"
+    path = any(GH_MERGE_PATH_RE.search(a) for a in args) or GH_MERGE_SUBST_RE.search(" ".join(args))
+    method = next((m.group(1) or (args[i + 1] if i + 1 < len(args) else "") for i, a in enumerate(args)
+                   for m in [GH_METHOD_RE.fullmatch(a)] if m), "")
+    write = method.upper() not in ("GET", "HEAD") if method else any(GH_FIELD_RE.match(a) for a in args)
+    return "gh api(머지)" if write and path else None
+
+
 def _rest_reason(sub: str, rest: list[str], full: bool) -> Optional[str]:
     """tag · branch · remote · config 의 인자가 쓰기면 그 사유.
 
@@ -1667,6 +1710,36 @@ def _config_for(ev: dict) -> tuple[Optional[str], Optional[cfgmod.Config], str]:
         return root, None, f"{type(e).__name__}: {e}".splitlines()[0][:300]
 
 
+def _open_refusal(ev: dict, root: str, cfg: cfgmod.Config, cmd: str, shell: str) -> Optional[str]:
+    """설정이 연 커밋 · 푸시만 든 명령이면 None, 아니면 까닭(``gitallow.refuse``).
+
+    세션을 연 폴더(``CLAUDE_PROJECT_DIR``)에 다른 설정이 있으면 열지 않는다 — cwd 가 다른 저장소나 다른 워크트리로 옮겨 가도
+    그곳의 설정으로 커밋하지 않게 한다.
+    """
+    session = os.environ.get("CLAUDE_PROJECT_DIR") or root
+    home = cfgmod.find_root(session)
+    try:
+        if home is not None and not os.path.samefile(home, root):
+            return f"지금 폴더의 설정({root})이 세션을 연 폴더({home})의 것이 아니다 — 그 폴더로 돌아가서 한다"
+    except OSError as e:
+        return f"세션을 연 폴더를 읽지 못했다({e})"
+    try:
+        return gitallow.refuse(cmd, shell, ev.get("cwd"), cfg, lambda part: git_write_reason(part, shell=shell), session if home else None)
+    except Exception as e:                    # cli 는 훅 예외를 exit 0 으로 삼킨다. 여기서 새면 막던 명령이 지나간다
+        return f"허용 판정이 멈췄다({type(e).__name__}: {e})"
+
+
+def _deny_text(reason: str, rule: str, cfg: Optional[cfgmod.Config], why: Optional[str]) -> str:
+    """거부 문구의 앞부분. 커밋 · 푸시를 열지 않은 저장소의 문구는 0.5.0 과 같다."""
+    opened = [] if cfg is None else (["사용자가 요청한 커밋(`git commit -F <메시지 파일>`)"] if cfg.guard_allow_commit else []) + (
+        [f"브랜치 {' · '.join(cfg.guard_push_branches)} 의 푸시(`git push -u <원격> <브랜치>`)"] if cfg.guard_push_branches else [])
+    if not opened:
+        return (f"closed-loop-dev 가드: 에이전트는 {reason} 을 실행하지 않는다({rule}). "
+                "읽기 전용 git(status · diff · log · show · blame)은 된다. 커밋 · 푸시 · 태그는 명령 초안만 사용자에게 준다.")
+    return (f"closed-loop-dev 가드: 이 명령은 실행하지 않는다 — {reason}({rule})." + (f" 까닭: {why}." if why else "")
+            + f" 이 저장소가 에이전트에게 연 것: {' · '.join(opened)}. 그 밖의 git 쓰기와 태그 · 머지는 명령 초안만 사용자에게 준다.")
+
+
 def pre_bash() -> int:
     """PreToolUse 가드. 셸 도구(Bash · PowerShell)는 명령의 git 쓰기를, EnterWorktree 와 격리(``AGENT_ISOLATION``)를 건
     Agent 호출은 worktree 만들기를 거부한다(T-47). 격리가 아닌 Agent 호출은 설정을 읽기 전에 끝낸다(Agent 호출마다 훅이 돈다)."""
@@ -1685,17 +1758,19 @@ def pre_bash() -> int:
     git_on = cfg.guard_git if cfg is not None else cfgmod.GUARD_GIT_DEFAULT
     extra = cfg.guard_extra_deny if cfg is not None else ()
     shell = {"Bash": "bash", "PowerShell": "ps"}.get(tool, "")   # 모르면 두 셸을 다 본다
-    git_reason = None
+    git_reason = why = None
     if worktree:
         reason = f"git worktree 만들기({tool} 도구{'' if tool == 'EnterWorktree' else f' · isolation={iso}'})" if git_on else None
     else:
         git_reason = git_write_reason(cmd, shell=shell) if git_on else None
+        if git_reason and cfg is not None and (cfg.guard_allow_commit or cfg.guard_push_branches):
+            why = _open_refusal(ev, root, cfg, cmd, shell)
+            git_reason = git_reason if why else None
         reason = git_reason or _deny_extra(extra, cmd)
     if reason:
         rule = (".claude/rules/cld-git.md" if os.path.isfile(os.path.join(root, ".claude", "rules", "cld-git.md"))
                 else "closed-loop-dev git 가드 · 설정 guard.git_write")
-        text = (f"closed-loop-dev 가드: 에이전트는 {reason} 을 실행하지 않는다({rule}). "
-                "읽기 전용 git(status · diff · log · show · blame)은 된다. 커밋 · 푸시 · 태그는 명령 초안만 사용자에게 준다.")
+        text = _deny_text(reason, rule, cfg, why)
         if worktree:
             text += (" 격리된 사본이 필요하면 `python .cld/harness/cld.py tree <rev> --out <스크래치>` 로 만든 사본에서 돈다"
                      "(에이전트는 읽기 전용으로 띄운다).")
@@ -1722,7 +1797,7 @@ def session_start() -> int:
         return 0
     if cfg is None:         # 모델 문맥과 함께 사용자 화면에도 알린다(T-40 ③ — 0.4.0 까지는 모델 문맥뿐이었다)
         _emit({"systemMessage": _config_error_message(err), "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": (
-            f"[closed-loop-dev] 설정 오류: {err}\n  하네스 명령은 멈춘다. git 가드는 기본 규칙(guard.git_write=true · extra_deny 없음)으로 돈다. "
+            f"[closed-loop-dev] 설정 오류: {err}\n  하네스 명령은 멈춘다. git 가드는 기본 규칙(guard.git_write=true · 커밋과 푸시를 열지 않음 · extra_deny 없음)으로 돈다. "
             ".cld/config.toml 을 고친다.")}})
         mark = _once_marker(ev, "config")
         if mark is not None:            # 이 세션의 Stop 훅이 같은 알림을 다시 띄우지 않게
@@ -1797,7 +1872,7 @@ def _changed(cfg: cfgmod.Config) -> Optional[list[str]]:
 
 def _config_error_message(err: str) -> str:
     """설정을 못 읽었을 때 사용자 화면(systemMessage)에 띄울 글(T-40 ③)."""
-    return (f"[closed-loop-dev] 설정 오류: {err} — git 가드는 기본 규칙(guard.git_write=true · extra_deny 없음)으로 돈다. "
+    return (f"[closed-loop-dev] 설정 오류: {err} — git 가드는 기본 규칙(guard.git_write=true · 커밋과 푸시를 열지 않음 · extra_deny 없음)으로 돈다. "
             "하네스 명령은 멈춘다. .cld/config.toml 을 고친다(`python .cld/harness/cld.py doctor`).")
 
 

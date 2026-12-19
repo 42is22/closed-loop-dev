@@ -14,9 +14,11 @@ from typing import Optional
 from . import __version__, checks, copies, doctor, evidence, ledger
 from . import config as cfgmod
 from . import gates as gatesmod
+from . import githook
 from . import handover as homod
 from . import hooks as hookmod
 from . import initcmd, mdtext, patch, prompt, status, tree, verify
+from . import worktree as wtmod
 
 
 def _utf8_stdout() -> None:
@@ -403,7 +405,7 @@ def _verify_record(a, cfg: cfgmod.Config) -> int:
         _write_keep_eol(path, new, raw)
     except OSError as e:
         raise ValueError(f"검증 장부를 쓰지 못했다: path={path} error={e}") from None
-    print(f"ok {rid} {base[:7]}..{head[:7]} · 게이트 {s.tally} · 🔴 {a.red} · 🟡 {a.yellow} · ⚪ {a.white} → {path}")
+    print(f"ok {rid} {base[:7]}..{head[:7]} · 게이트 {s.tally}{evidence.where(s, cfg.root)} · 🔴 {a.red} · 🟡 {a.yellow} · ⚪ {a.white} → {path}")
     return 0
 
 
@@ -425,6 +427,29 @@ def cmd_doctor(a) -> int:
     cfg = _load(a.root)
     print(doctor.render(cfg, doctor.run(cfg)))
     return 0
+
+
+def cmd_githook(a) -> int:
+    cfg = _load(a.root)
+    if a.action == "status":
+        st = githook.state(cfg.root)
+        print(f"pre-push 훅: {st.state} — {st.path}")
+        return 0 if st.state == "깔림" else 1
+    try:
+        ok, text = (githook.install if a.action == "install" else githook.remove)(cfg.root)
+    except OSError as e:
+        raise tree.TreeError(f"pre-push 훅 파일을 고치지 못했다: {e}") from None
+    print(text, file=sys.stdout if ok else sys.stderr)
+    return 0 if ok else 1
+
+
+def cmd_worktree(a) -> int:
+    try:
+        s = wtmod.setup(a.target or a.root, a.source or None, a.dry_run)
+    except OSError as e:
+        raise tree.TreeError(f"워크트리에 깔지 못했다: {e}") from None
+    print(wtmod.render(s, a.dry_run))
+    return 1 if s.unguarded else 0
 
 
 def cmd_hook(a) -> int:
@@ -543,8 +568,19 @@ def build_parser() -> argparse.ArgumentParser:
                    help="검증 장부 마지막 head 에서 전부 돈 gates run --out 폴더 — --gates 가 --changed <그 head> 실행일 때 짝으로 준다")
     s.set_defaults(fn=cmd_ship)
 
-    s = sub.add_parser("doctor", help="설치 진단(읽기만) — 하네스 판 · 복사본 · 규칙 · Cursor 변환 · 훅 · code_paths · 문서 셋 · Python")
+    s = sub.add_parser("doctor", help="설치 진단(읽기만) — 하네스 판 · 복사본 · 규칙 · Cursor 변환 · 훅 · pre-push 훅 · code_paths · 문서 셋 · Python")
     s.set_defaults(fn=cmd_doctor)
+
+    s = sub.add_parser("githook", help="로컬 pre-push 훅(기본 브랜치로 가는 푸시를 git 이 막는다) — install · remove · status")
+    s.add_argument("action", choices=["install", "remove", "status"])
+    s.set_defaults(fn=cmd_githook)
+
+    s = sub.add_parser("worktree", help="딸린 워크트리에 주 작업 폴더의 .cld · .claude 를 깐다(주 작업 폴더의 하네스로 부른다)")
+    s.add_argument("action", choices=["setup"])
+    s.add_argument("--target", default="", help="깔 워크트리(기본: --root · 지금 폴더)")
+    s.add_argument("--from", dest="source", default="", help="주 작업 폴더의 설정 루트(설정을 하위 폴더에 둔 저장소만)")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(fn=cmd_worktree)
 
     s = sub.add_parser("hook", help="Claude Code 훅 진입점(stdin JSON)")
     s.add_argument("which", choices=["session-start", "pre-bash", "stop", "pre-compact"])

@@ -174,6 +174,50 @@ def place(repo: str) -> Optional[Place]:
     return Place(branch, os.path.dirname(common) if os.path.basename(common) == ".git" else common)
 
 
+@dataclass(frozen=True)
+class Seat:
+    """설정 루트가 저장소의 어디인가. 같은 저장소의 다른 워크트리를 가려낸다(게이트 증거 · A-02)."""
+
+    common: str                  # git 공통 폴더의 절대 경로(워크트리끼리 같다)
+    prefix: str                  # git 최상위 기준 자리(``--show-prefix`` · 최상위면 빈 문자열 · 아니면 «sub/»)
+
+
+def seat(repo: str) -> Optional[Seat]:
+    """``repo`` 의 자리. 읽지 못하면(git 저장소가 아님 · git 없음) None."""
+    try:
+        out = _git(repo, "rev-parse", "--git-common-dir", "--show-prefix", timeout=60).decode("utf-8", "surrogateescape")
+    except TreeError:
+        return None
+    common, prefix = (out.split("\n") + [""])[:2]
+    return Seat(os.path.realpath(os.path.join(repo, common)), prefix)
+
+
+def incomplete(repo: str) -> bool:
+    """작업 트리 지문이 보지 못하는 것이 이 폴더에 있는가: 받지 않은 하위 모듈 · sparse-checkout 이 뺀 파일 · 변경을 숨긴 파일
+    (``assume-unchanged``). git 이 읽지 못하면 있다고 본다."""
+    try:
+        rows = _git(repo, "ls-files", "-s", "-v", "-z", "--", ":/", timeout=60).decode("utf-8", "surrogateescape").split("\0")
+    except TreeError:
+        return True
+    # «<표시> <mode> <해시> <단계>\t<repo 기준 경로>» · S 는 뺀 파일 · 소문자는 변경을 숨긴 파일 · 160000 은 하위 모듈이다
+    return any(r[:1] == "S" or r[:1].islower() or (r[2:8] == "160000" and not os.path.exists(os.path.join(repo, r.partition("\t")[2], ".git")))
+               for r in rows)
+
+
+def same_dir(a: str, b: str) -> bool:
+    """같은 폴더인가 — 철자가 아니라 실체로(8.3 짧은 이름 · 정션 · 심볼릭 링크로 불러도 같다)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:                      # 한쪽이 없다(지운 사본 트리 등) — 실경로 철자로 대 본다
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def same_repo(a: str, b: str) -> bool:
+    """두 폴더가 같은 git 저장소(공통 폴더)의 작업 폴더인가."""
+    one, two = seat(a), seat(b)
+    return one is not None and two is not None and same_dir(one.common, two.common)
+
+
 DIFF_TIMEOUT = 600   # 초 — repo_state 의 git diff HEAD
 
 

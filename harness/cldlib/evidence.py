@@ -16,6 +16,10 @@
 어느 쪽이든 끝나지 않은 실행 · 고른 게이트 0(짝의 HEAD 쪽 밖) · FAIL 이 하나라도 있는 실행은 증거가 아니다. 게이트를 부른 설정 루트
 (``source_root`` · 없으면 ``--tree`` 가 아닌 실행의 ``root``)가 지금 설정 루트여야 한다(한 git 저장소에 설정 루트가 둘이면
 다른 프로젝트의 증거를 받지 않는다). 같은 폴더인지는 철자가 아니라 실체로 본다.
+폴더가 달라도 같은 저장소의 다른 워크트리면 받는다(A-02 · 0.6.0). git 공통 폴더(``git_common_dir``)와 저장소 안 자리
+(``git_prefix``)가 모두 같아야 한다. 이 두 값이 없는 증거(옛 증거 · 하위 모듈이나 sparse-checkout 파일이 빠진 폴더의 실행)는 전처럼
+폴더로만 본다. 게이트를 건너뛴 ``--changed`` 증거도 받지 않는다. ``watches`` 는 정의 지문에 없어 워크트리마다 다를 수 있다.
+무시된 파일(데이터 · 기준선)은 워크트리마다 다를 수 있고 지문에 없으므로, 부르는 쪽이 어느 폴더에서 돌았는지를 출력에 보인다(``where``).
 """
 from __future__ import annotations
 
@@ -24,6 +28,8 @@ import os
 from dataclasses import dataclass
 from typing import Optional
 
+from . import tree
+from .config import strip_git_prefix
 from .tree import RepoState
 
 
@@ -56,6 +62,8 @@ class Summary:
     skipped: int
     changed_base: Optional[str] = None   # --changed 기점을 실행 때 푼 커밋 해시(S8 — 0.4.0 앞 증거에는 없다)
     gates_digest: Optional[str] = None   # 게이트 정의 지문(T-25 ③ — 0.4.1 앞 증거에는 없다)
+    git_common_dir: Optional[str] = None # 부른 설정 루트의 git 공통 폴더(A-02 — 0.6.0 앞 증거에는 없다)
+    git_prefix: Optional[str] = None     # 부른 설정 루트의 저장소 안 자리(최상위면 빈 문자열)
 
     @property
     def passed(self) -> int:
@@ -99,15 +107,33 @@ def load(gates_dir: str) -> Summary:
                    tree=_opt(js, "tree", str, path), overlay=bool(_opt(js, "overlay", bool, path)),
                    finished=_opt(js, "finished", str, path), selected_by=str(js.get("selected_by") or ""),
                    gates=tuple(gates), skipped=len(skipped) if isinstance(skipped, list) else 0,
-                   changed_base=_opt(js, "changed_base", str, path), gates_digest=_opt(js, "gates_digest", str, path))
+                   changed_base=_opt(js, "changed_base", str, path), gates_digest=_opt(js, "gates_digest", str, path),
+                   git_common_dir=_opt(js, "git_common_dir", str, path), git_prefix=_opt(js, "git_prefix", str, path))
 
 
-def _same_dir(a: str, b: str) -> bool:
-    """같은 폴더인가 — 철자가 아니라 실체로(8.3 짧은 이름 · 정션 · 심볼릭 링크로 불러도 같다)."""
-    try:
-        return os.path.samefile(a, b)
-    except OSError:                      # 한쪽이 없다(지운 사본 트리 등) — 실경로 철자로 대 본다
-        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+_same_dir = tree.same_dir
+
+
+def _source(s: Summary) -> Optional[str]:
+    """게이트를 부른 설정 루트. S3 판의 --tree 증거는 남기지 않았다(None — 대 보지 못한다)."""
+    return s.source_root or (s.root if s.tree is None else None)
+
+
+def _other_worktree(s: Summary, root: str) -> bool:
+    """증거가 ``root`` 와 같은 저장소 · 같은 자리의 다른 워크트리 것인가. 자리를 남기지 않은 증거면 거짓."""
+    if s.git_common_dir is None or s.git_prefix is None:
+        return False
+    now = tree.seat(root)
+    return (now is not None and _same_dir(s.git_common_dir, now.common)
+            and strip_git_prefix(s.git_prefix, now.prefix, os.name == "nt") == "")
+
+
+def where(s: Summary, root: str) -> str:
+    """증거가 어느 폴더에서 돌았는지(``check`` 5 · ``ship check`` 5 출력의 꼬리). 폴더를 남기지 않은 증거면 빈 문자열."""
+    src = _source(s)
+    if src is None:
+        return ""
+    return " · 이 폴더에서 돌았다" if _same_dir(src, root) else f" · 다른 워크트리에서 돌았다({src})"
 
 
 def _run_problem(s: Summary, root: Optional[str], allow_empty: bool = False, digest: Optional[str] = None) -> Optional[str]:
@@ -122,9 +148,14 @@ def _run_problem(s: Summary, root: Optional[str], allow_empty: bool = False, dig
     failed = [g.name for g in s.gates if not g.ok]
     if failed:
         return f"FAIL {len(failed)}/{len(s.gates)}: {', '.join(failed[:5])}"
-    src = s.source_root or (s.root if s.tree is None else None)   # S3 판의 --tree 증거는 부른 루트를 남기지 않았다 — 대 보지 못한다
+    src = _source(s)
     if root is not None and src is not None and not _same_dir(src, root):
-        return f"다른 설정 루트에서 돈 증거다: 증거 source_root={src} · 지금 {root}"
+        if not _other_worktree(s, root):
+            tail = "" if s.git_common_dir else "(저장소 자리를 남기지 않았다 — 0.6.0 앞 하네스이거나, 하위 모듈 · sparse-checkout 파일이 빠진 폴더다)"
+            return f"다른 설정 루트에서 돈 증거다: 증거 source_root={src} · 지금 {root}{tail}"
+        if s.skipped and s.selected_by.startswith("changed:"):
+            return (f"다른 워크트리({src})에서 게이트 {s.skipped}개를 건너뛴 --changed 증거다 — 그 폴더의 watches 로 골랐다. "
+                    "이 폴더에서 다시 돈다")
     if root is not None and src is None and s.tree is not None:
         return "부른 설정 루트를 남기지 않은 --tree 증거다(source_root 없음) — 이 하네스로 게이트를 다시 돈다"
     if digest is not None and s.gates_digest is not None and s.gates_digest != digest:   # T-25 ③ — 필드 없는 옛 증거는 호출자가 ℹ
@@ -153,6 +184,9 @@ def worktree_problem(s: Summary, now: RepoState, root: Optional[str] = None, dig
     if s.dirty_digest is None or now.dirty_digest is None:
         why = s.state_error or now.error or "지문 없음"
         return f"작업 트리 지문이 없어 대 보지 못했다: {why}"
+    if s.dirty_digest != now.dirty_digest and root is not None and not _same_dir(_source(s) or root, root):
+        return (f"다른 워크트리({_source(s)})에서 돈 증거인데 미커밋 변경이 여기와 다르다 — 추적하지 않는 파일은 내용이 같아도 "
+                "다른 것으로 본다. 이 폴더에서 게이트를 다시 돈다")
     if s.dirty_digest != now.dirty_digest:
         return ("게이트 뒤 작업 트리가 바뀌었다(dirty_digest 다름) — 코드 · 문서를 다 쓴 뒤 게이트를 마지막으로 다시 돈다"
                 "(게이트가 저장소 안에 산출물을 쓰면 .gitignore 에 넣는다)")

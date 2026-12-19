@@ -7,7 +7,7 @@
 ``gates plan`` 은 돌지 않고 같은 ``select`` 로 고른 것 · 뺀 것 · 이유를 표로 낸다(S8 · T-43). ``--changed`` 에서 ``watches`` 를 단
 게이트가 0 개면 선택에 ⚠ 를 싣는다(``Selection.warnings`` — plan · run 이 같은 글을 낸다).
 출력: ``<out>/<name>.log`` (stdout+stderr) · ``<out>/summary.txt`` (한 줄씩 — 이름 · 판정 · exit · 초 · 마지막 판정 줄) ·
-``<out>/summary.json`` (증거 — 하네스 판 · HEAD · 작업 트리 지문 · 고른 방법 · ``--changed`` 기점 커밋 · 게이트별 결과와 소요).
+``<out>/summary.json`` (증거 — 하네스 판 · HEAD · 작업 트리 지문 · git 공통 폴더와 저장소 안 자리 · 고른 방법 · ``--changed`` 기점 커밋 · 게이트별 결과와 소요).
 게이트 명령은 인자 목록으로 부른다(셸을 거치지 않는다).
 """
 from __future__ import annotations
@@ -239,10 +239,15 @@ def run(cfg: Config, out_dir: str, only: Optional[list[str]] = None, *, sel: Opt
     reasons = [why for _, why in sel.run]
     os.makedirs(out_dir, exist_ok=True)
     summary = os.path.join(out_dir, "summary.txt")
+    seat = treemod.seat(source_root or cfg.root)
+    if (tree_rev is None or overlay) and treemod.incomplete(source_root or cfg.root):
+        seat = None      # 파일이 빠진 폴더의 실행은 그 폴더의 증거로만 쓴다
     evidence = {
         "harness": __version__,
         "root": cfg.root,
         "source_root": source_root or cfg.root,
+        "git_common_dir": seat.common if seat else None,      # 둘이 같으면 다른 워크트리의 증거도 받는다(A-02 · evidence)
+        "git_prefix": seat.prefix if seat else None,
         "tree": tree_rev,
         "eol": (eol or "repo") if tree_rev else None,
         "overlay": overlay,

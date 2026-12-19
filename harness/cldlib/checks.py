@@ -372,7 +372,7 @@ def _gates(cfg: Config, gates_dir: Optional[str]) -> Item:
     if why:
         return Item(5, FAIL, t, why)
     skip = f" · 건너뜀 {s.skipped}" if s.skipped else ""
-    return Item(5, OK, t, f"{s.tally} PASS{skip} · HEAD {str(s.head)[:12]} · 작업 트리 지문 같음")
+    return Item(5, OK, t, f"{s.tally} PASS{skip} · HEAD {str(s.head)[:12]} · 작업 트리 지문 같음{evidence.where(s, cfg.root)}")
 
 
 def _criteria_item(cfg: Config) -> Item:
@@ -551,7 +551,7 @@ def _ship_gates(cfg: Config, gates_dir: Optional[str], base_dir: Optional[str], 
             why += " — --changed 실행은 장부 head 에서 전부 돈 폴더를 --base-gates 로 함께 줄 때만 짝으로 받는다"
         if why:
             return [Item(5, FAIL, t, why)]
-        out = [Item(5, OK, t, f"{s.tally} PASS · {head[:12]}")] + _digest_notes(cfg, (s,))
+        out = [Item(5, OK, t, f"{s.tally} PASS · {head[:12]}{evidence.where(s, cfg.root)}")] + _digest_notes(cfg, (s,))
         if base_dir:
             out.append(Item(5, INFO, t, "--base-gates 는 보지 않았다 — --gates 가 HEAD 에서 전부 돈 실행이다"))
         return out
@@ -580,7 +580,7 @@ def _ship_gates(cfg: Config, gates_dir: Optional[str], base_dir: Optional[str], 
         return [Item(5, FAIL, t, why)]
     skip = f" · 건너뜀 {s.skipped}" if s.skipped else ""
     return [Item(5, OK, t, f"짝 — {last.id} head {since.head[:12]} {base.tally} PASS + HEAD {head[:12]} {s.tally}{skip} · "
-                           "코드 내용 같음")] + _digest_notes(cfg, (base, s))
+                           f"코드 내용 같음 · 장부 head 쪽{evidence.where(base, cfg.root)[2:]} · HEAD 쪽{evidence.where(s, cfg.root)[2:]}")] + _digest_notes(cfg, (base, s))
 
 
 def _digest_notes(cfg: Config, runs: tuple[evidence.Summary, ...]) -> list[Item]:

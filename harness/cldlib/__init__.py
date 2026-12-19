@@ -12,6 +12,9 @@
     tree     — 커밋을 깨끗한 트리로 풀기
     verify   — 검증 범위(커밋 · 바뀐 파일 · 관점 제안)
     hooks    — Claude Code 훅 진입점(세션 시작 · git 가드 · 멈출 때 알림 · 압축 지시)
+    gitallow — 가드가 막은 명령에서 설정이 연 커밋 · 푸시를 가려내기
+    githook  — 로컬 pre-push 훅 깔기 · 지우기 · 상태
+    worktree — 딸린 워크트리에 주 작업 폴더의 cld 설정 깔기
     initcmd  — 대상 저장소에 틀 깔기
     copies   — 복사본(스킬 · 에이전트 · 규칙 · 훅 설정 · 하네스 사본) 대조 · 갱신
     doctor   — 설치 진단(읽기만)

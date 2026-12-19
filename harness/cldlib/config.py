@@ -32,7 +32,7 @@ KNOWN_KEYS: dict[str, tuple[str, ...]] = {
     "plan": ("state_column", "done_regex"),
     "prompt": ("header_max_lines", "ultracode_keyword", "total_warn_lines"),
     "handover": ("max_section_lines", "max_section_chars", "max_head_chars", "require_verdict", "required_lines"),
-    "guard": ("git_write", "extra_deny"),
+    "guard": ("git_write", "allow_commit", "push_branches", "extra_deny"),
     "hooks": ("session_start", "stop_reminder", "code_paths"),
     "verify": ("heavy_processes", "required_lenses", "lenses", "ledger", "evidence_dir", "criteria_paths"),
     "ship": ("version_file",),
@@ -138,6 +138,9 @@ class Config:
     criteria_paths: tuple[str, ...] = DEFAULT_CRITERIA_PATHS     # check 6 — 판정 기준 경로
     ship_version_file: str = "VERSION"                           # ship check 1 — 판 파일
     decisions: str = ""                                          # 0.3.0 — set_name 셋의 결정 기록 문서(비면 마스터 플랜 안의 «결정 기록» 절)
+    # 0.6.0 — 둘 다 없으면 커밋 · 푸시를 모두 막는다(0.5.0 과 같다). git_write = false 면 보지 않는다(gitallow)
+    guard_allow_commit: bool = False                             # 에이전트의 새 커밋을 연다
+    guard_push_branches: tuple[str, ...] = ()                    # 에이전트가 푸시할 수 있는 원격 브랜치 이름의 glob(fnmatch)
     issues_repo: str = ""                                        # 이슈 접수 저장소(스킬 cld-issue). 비면 쓰지 않는다. 하네스는 보이기만 한다
 
     def path(self, rel: str) -> str:
@@ -299,6 +302,12 @@ def parse(data: bytes, root: str, path: str) -> Config:
     git_write = _get(d, "guard.git_write", GUARD_GIT_DEFAULT)
     if not isinstance(git_write, bool):      # "" · [] · 0 을 거짓으로 읽으면 가드가 조용히 꺼진다(T-06)
         raise ConfigError(f"guard.git_write 는 true 또는 false 여야 한다: value={git_write!r} path={path}")
+    allow_commit = _get(d, "guard.allow_commit", False)
+    if not isinstance(allow_commit, bool):   # "false" 를 참으로 읽으면 커밋이 조용히 열린다
+        raise ConfigError(f"guard.allow_commit 은 true 또는 false 여야 한다: value={allow_commit!r} path={path}")
+    lists["guard.push_branches"] = _str_list(d, "guard.push_branches", [], path)
+    if not all(p.strip() for p in lists["guard.push_branches"]):
+        raise ConfigError(f"guard.push_branches 에 빈 이름이 있다: value={lists['guard.push_branches']!r} path={path}")
     verdict = _get(d, "handover.require_verdict", False)
     if not isinstance(verdict, bool):        # T-06 과 같은 꼴 — "" · 0 을 거짓으로 읽어 검사가 조용히 꺼지지 않게
         raise ConfigError(f"handover.require_verdict 는 true 또는 false 여야 한다: value={verdict!r} path={path}")
@@ -463,4 +472,6 @@ def _build(d: dict, root: str, gates_raw: list, lenses_raw: dict, extra_deny: li
         ship_version_file=str(_get(d, "ship.version_file", "VERSION")),
         decisions=str(_get(d, "docs.decisions", "")),
         issues_repo=_get(d, "issues.repo", ""),
+        guard_allow_commit=_get(d, "guard.allow_commit", False),
+        guard_push_branches=tuple(lists["guard.push_branches"]),
     )

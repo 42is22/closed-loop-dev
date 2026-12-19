@@ -47,5 +47,5 @@ disable-model-invocation: true
 3. `.gitignore` 에 넣을 것은 없다(설정 · 하네스는 추적한다). 검증 스크래치는 저장소 밖에 둔다.
 4. `python .cld/harness/cld.py status` 로 상태를 보여 준다.
 5. 다음은 마스터 플랜을 채우는 일이다 — 스킬 `cld-plan`.
-6. 커밋은 사용자가 한다. 새 파일 목록과 명령(`git add docs tasks .claude/rules .cld CHANGELOG.md; git commit -F <메시지 파일>`)과 메시지 초안을 준다.
+6. 커밋은 사용자가 한다(새로 깐 설정은 에이전트의 커밋 · 푸시를 열지 않는다. 여는 법은 README «브랜치 쓰기»). 새 파일 목록과 명령(`git add docs tasks .claude/rules .cld CHANGELOG.md; git commit -F <메시지 파일>`)과 메시지 초안을 준다.
 7. 복사 설치면 사용자에게 알린다. 훅(git 가드 · 세션 시작 문맥 · 멈춤 알림)은 설치한 폴더에서 연 세션에만 실린다. 하위 폴더에서 연 세션에는 훅이 없다.
